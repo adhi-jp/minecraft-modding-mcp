@@ -41,7 +41,7 @@ const ALIAS_NAME_PATTERN = new RegExp(
  * `artifact-resolve` takes.
  */
 const EIGHT_X_INPUTS =
-  /\bvalue\s*[}:]|\b(?:queryNamespace|atNamespace|sourceMapping|targetMapping|preferProjectVersion|strictVersion|sourcePriority|gradleUserHome|executionMode)\b|member\.name|\btask=|\binclude:/;
+  /\bvalue\s*[}:]|\b(?:queryNamespace|atNamespace|sourceMapping|targetMapping|preferProjectVersion|strictVersion|sourcePriority|gradleUserHome|executionMode|includeData)\b|member\.name|\btask=|\binclude:/;
 
 type Envelope = {
   result?: Record<string, any>;

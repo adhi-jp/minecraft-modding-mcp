@@ -878,6 +878,45 @@ test("registry-read fails like get-registry-data on an unknown registry", async 
   }
 });
 
+test("registry-read answers an unknown registry with a hint that lists the registry names through registry-read", async () => {
+  const legacy = (await eightX("get-registry-data", { version: NEW, registry: "nope" })).envelope.error!;
+  assert.match(legacy.hints.join(" "), /includeData: false/, "positive control: the service hint names the 8.x input");
+
+  const { envelope, text } = await catalog("registry-read", { version: NEW, registry: "nope" });
+  assert.equal(envelope.error?.code, "ERR_SOURCE_NOT_FOUND");
+  assert.equal(envelope.error?.detail, legacy.detail, "the message is unchanged");
+  const hints: string = (envelope.error?.hints ?? []).join(" ");
+  assert.match(hints, /registry-read/, "the hint names registry-read");
+  assert.equal(text.includes("includeData"), false, `no 8.x input in the reply: ${text}`);
+  assert.equal(text.includes("get-registry-data"), false);
+
+  const tags = await catalog("registry-read", { version: NEW, registry: "tags/item" });
+  assert.equal(tags.envelope.error?.code, "ERR_SOURCE_NOT_FOUND");
+  const tagHints: string = (tags.envelope.error?.hints ?? []).join(" ");
+  assert.match(tagHints, /registry-read/);
+  assert.match(tagHints, /file-read/, "a tag is read with file-read");
+  assert.match(tagHints, /`data\/<namespace>\/tags\/<registry>\/<name>\.json`/);
+  assert.equal(tags.text.includes("includeData"), false);
+});
+
+test("registry-read answers an unknown registry with the registry-read call that lists the registry names", async () => {
+  const legacy = (await eightX("get-registry-data", { version: NEW, registry: "nope" })).envelope.error!;
+  assert.deepEqual(
+    legacy.suggestedCall,
+    { tool: "get-registry-data", params: { version: NEW, includeData: false } },
+    "positive control: the service suggests the 8.x listing call"
+  );
+
+  const { envelope } = await catalog("registry-read", { version: NEW, registry: "nope" });
+  assert.deepEqual(envelope.meta.nextActions, [{ tool: "registry-read", params: { version: NEW } }]);
+  const listing = await catalog("registry-read", envelope.meta.nextActions![0]!.params);
+  assert.equal(listing.isError, false, "the next action runs as given");
+  assert.ok(
+    listing.envelope.result!.registries.some((entry: { name: string }) => entry.name === "minecraft:block"),
+    "the next action lists the registry names"
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Strict input
 // ---------------------------------------------------------------------------

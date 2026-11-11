@@ -957,8 +957,19 @@ test("a workspace whose sources omit net.minecraft warns, for a class-like query
   assert.deepEqual(modHitOnly.result!.hits!.map((hit) => hit.filePath), ["d/LevelData.java"]);
   assert.deepEqual(modHitOnly.meta.warnings, [coverageWarning], "hits in mod classes only still get the warning");
 
+  const modText = await run({ target: modOnly, query: "registerModItems", intent: "text" });
+  assert.equal(modText.result!.status, "not_found");
+  assert.equal(modText.meta.warnings?.length, 1, "a text search for mod content: one warning");
+  const [emptyTextWarning] = modText.meta.warnings!;
+  assert.equal(emptyTextWarning!.code, "general");
+  assert.equal(emptyTextWarning!.severity, "info");
+  assert.match(
+    emptyTextWarning!.message,
+    /queryMode: "literal"/,
+    "a text search for mod content: the empty indexed text search names the literal scan, not the coverage"
+  );
+
   for (const [label, args] of [
-    ["a text search for mod content", { target: modOnly, query: "registerModItems", intent: "text" }],
     ["a path search", { target: modOnly, query: "com/example/", intent: "path" }],
     ["a hit in the Minecraft namespace", { target: { kind: "workspace", projectPath: "/workspace/with-vanilla" }, query: "Item" }],
     ["a version target", { target: { kind: "version", version: VERSION }, query: "Item" }]

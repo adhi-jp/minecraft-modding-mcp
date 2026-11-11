@@ -275,7 +275,10 @@ export const SERVICE_HINT_TRANSLATIONS: Readonly<Record<string, ServiceCallTrans
     ["mapping", "allowDecompile", "mode", "startLine", "endLine", "maxLines", "maxChars"],
     { includeProvenance: "withProvenance" }
   ),
-  "get-registry-data": dropServiceCall,
+  "get-registry-data": (call) => ({
+    tool: "registry-read",
+    params: pick(call.params, ["version"])
+  }),
   "inspect-minecraft": dropServiceCall,
   "json-to-nbt": dropServiceCall,
   "list-artifact-files": targetedTranslator("file-list", ["prefix", "limit", "cursor"]),
@@ -446,6 +449,18 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
       `A deobfuscated name like "${className}" is usually found by resolving the target with artifact-resolve and ` +
       'mapping: "mojang" and passing the returned artifactId as target: { kind: "artifact", artifactId }, ' +
       "or by translating it to its obfuscated name with symbol-map."
+  },
+  {
+    // An unknown registry name (src/registry-service.ts); only registry-read
+    // receives it. The service asks for includeData: false, which
+    // registry-read does not take: its withData is off by default, so a call
+    // without registry already lists the names and their entry counts. A
+    // sentence about tags may follow this one.
+    id: "registry-listing",
+    service:
+      "List the registry names by calling get-registry-data for this version without `registry`, with `includeData: false`.",
+    catalog:
+      "List the registry names and their entry counts by calling registry-read for this version without `registry`."
   },
   // Source search with a query namespace other than the artifact's
   // (src/source/search.ts). The service names its `queryNamespace` input,
