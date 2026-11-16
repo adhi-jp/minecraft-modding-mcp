@@ -1,4 +1,4 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, dirname, relative, resolve as resolvePath } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
@@ -910,7 +910,7 @@ function mixinSourceRefusal(sourcePath: string, reason: string): AppError {
  * when it may be. The validator quotes the names it finds, so a source is read
  * only when, with symbolic links resolved, it is a regular file inside the
  * project directory, as for the access files a project's descriptors name. A
- * path that cannot be resolved is left to the read, which reports it as before.
+ * path with nothing at it is left to the read, which reports it as before.
  */
 async function refuseMixinSourceOutside(projectRoot: string, sourcePath: string): Promise<AppError | undefined> {
   // Checked before any file system call, so the answer for a path outside the
@@ -918,21 +918,26 @@ async function refuseMixinSourceOutside(projectRoot: string, sourcePath: string)
   if (!isInsideDirectory(projectRoot, sourcePath)) {
     return mixinSourceRefusal(sourcePath, "it is outside the project directory");
   }
+  const unresolved = "it does not resolve to a file inside the project directory";
   let realSource: string;
   try {
     realSource = await realpath(sourcePath);
   } catch {
-    return undefined;
+    // An entry that is there but has no real path can still be opened: a link
+    // to a pipe, to a deleted file some process holds open, or to the server's
+    // own input. Only a path with nothing at it is left to the read.
+    const entry = await lstat(sourcePath).catch(() => undefined);
+    return entry === undefined ? undefined : mixinSourceRefusal(sourcePath, unresolved);
   }
   const realRoot = await realpath(projectRoot).catch(() => projectRoot);
   if (!isInsideDirectory(realRoot, realSource)) {
     return mixinSourceRefusal(sourcePath, "it is outside the project directory");
   }
   const stats = await stat(realSource).catch(() => undefined);
-  if (stats !== undefined && !stats.isFile()) {
-    return mixinSourceRefusal(sourcePath, "it is not a regular file");
+  if (stats === undefined) {
+    return mixinSourceRefusal(sourcePath, unresolved);
   }
-  return undefined;
+  return stats.isFile() ? undefined : mixinSourceRefusal(sourcePath, "it is not a regular file");
 }
 
 /**

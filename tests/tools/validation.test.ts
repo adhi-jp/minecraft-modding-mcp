@@ -25,7 +25,7 @@
  *    stubbed validation service through `runCatalogTool`.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdir, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdir, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test, { after, before } from "node:test";
@@ -371,9 +371,19 @@ writeFileSync(join(MIXIN_CONFINED, "build.gradle"), "dependencies {\n  mappings 
 writeFileSync(join(confinedMixinDir, "GoodMixin.java"), GOOD_MIXIN);
 symlinkSync(join(OUTSIDE_MIXINS, "notes"), join(confinedMixinDir, "LinkedNotes.java"));
 mkdirSync(join(confinedMixinDir, "Folder.java"));
+// A link whose target has no path but can still be opened: an open descriptor of a deleted file.
+// (A link to /proc/self/fd/0 is the same shape and would read the server's own input.) Where
+// /proc is absent the link dangles, which is refused the same way.
+writeFileSync(
+  join(OUTSIDE_MIXINS, "deleted"),
+  GOOD_MIXIN.replace("class GoodMixin", "class Unresolvable").replace("private int d;", `private int field_${MIXIN_SECRET.replaceAll("-", "_")};`)
+);
+const deletedMixinDescriptor = openSync(join(OUTSIDE_MIXINS, "deleted"), "r");
+unlinkSync(join(OUTSIDE_MIXINS, "deleted"));
+symlinkSync(`/proc/self/fd/${deletedMixinDescriptor}`, join(confinedMixinDir, "Unresolvable.java"));
 symlinkSync(OUTSIDE_MIXINS, join(MIXIN_CONFINED, "src", "main", "java", "com", "example", "linked"));
 const CONFINED_MIXIN_CONFIGS: Record<string, { package?: string; mixins: string[] }> = {
-  local: { package: "com.example.mixin", mixins: ["GoodMixin", "LinkedNotes", "Folder"] },
+  local: { package: "com.example.mixin", mixins: ["GoodMixin", "LinkedNotes", "Folder", "Unresolvable"] },
   absolute: { package: OUTSIDE_MIXINS, mixins: ["Escaped"] },
   // Dots become separators, so a leading `..` turns the entry into an absolute path.
   climb: { mixins: [`..${OUTSIDE_MIXINS.slice(1).replaceAll("/", ".")}.Escaped`] },
@@ -1442,7 +1452,8 @@ test("mixin validation reads no mixin source outside the project, behind a link 
     [outsideEscaped, outside],
     [join(MIXIN_CONFINED, "src", "main", "java", "com", "example", "linked", "Escaped.java"), outside],
     [join(confinedMixinDir, "LinkedNotes.java"), outside],
-    [join(confinedMixinDir, "Folder.java"), "it is not a regular file"]
+    [join(confinedMixinDir, "Folder.java"), "it is not a regular file"],
+    [join(confinedMixinDir, "Unresolvable.java"), "it does not resolve to a file inside the project directory"]
   ];
   const sentence = (path: string, reason: string) => `The mixin source "${path}" was not read because ${reason}.`;
 
