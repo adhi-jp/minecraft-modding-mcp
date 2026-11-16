@@ -17,7 +17,7 @@ import type {
 } from "../source-service.js";
 import { clampLimit, normalizePathStyle, rememberCachedRegex } from "./shared-utils.js";
 import { declarationClassNames, isProvenUnobfuscatedArtifact, type DeclarationClassName } from "./class-source.js";
-import { findEnclosingSymbol } from "./declaration-ranges.js";
+import { enclosingSymbolFinder, findEnclosingSymbol, type EnclosingSymbol } from "./declaration-ranges.js";
 import { TYPE_SYMBOL_KINDS } from "./did-you-mean.js";
 
 type SearchIntent = "symbol" | "text" | "path";
@@ -429,8 +429,26 @@ const SHELL_WARNING_NAMED_JARS = 3;
  * declares a field or method. The name is left out when the source does not
  * establish it (a declaration in a local or anonymous-body class). The default
  * keeps the indexed row's name, the file's top-level class.
+ *
+ * `matchesPerFile` makes each content hit of a text search also carry
+ * `matchCount`, the number of distinct lines of its file on which the query
+ * matches, and `matches`, the first `matchesPerFile` of those lines in line
+ * order. Without it a content hit reports its first matching line only.
  */
-export type SearchClassSourceRequest = SearchClassSourceInput & { classNameForm?: "binary" };
+export type SearchClassSourceRequest = SearchClassSourceInput & { classNameForm?: "binary"; matchesPerFile?: number };
+
+/** One line of a file on which a text query matches, as a content hit reports its first one. */
+export type ContentLineMatch = {
+  line: number;
+  context: string;
+  enclosingSymbol?: EnclosingSymbol;
+};
+
+/** A hit of a request with `matchesPerFile`; see `SearchClassSourceRequest`. */
+export type SearchHitWithMatches = SearchSourceHit & {
+  matchCount?: number;
+  matches?: ContentLineMatch[];
+};
 
 /** Rewrites the page's symbol hits to the binary names of their declaring classes; see `SearchClassSourceRequest`. */
 function nameDeclaringClasses(svc: SourceService, artifactId: string, page: SearchSourceHit[]): void {
@@ -741,9 +759,18 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
 
     const finalizedHits = accumulator.finalize();
     const page: SearchSourceHit[] = finalizedHits.page;
+    // Lines are listed for the returned page only, from the content its hits already hold.
+    const matchesPerFile = intent === "text" ? input.matchesPerFile : undefined;
+    const linePattern = matchesPerFile !== undefined && regexPattern
+      ? new RegExp(regexPattern.source, `${regexPattern.flags}g`)
+      : undefined;
     for (const hit of page) {
       const content = hitContents.get(hit);
       if (content === undefined) {
+        continue;
+      }
+      if (matchesPerFile !== undefined) {
+        listMatchingLines(hit, content, query, match, linePattern, matchesPerFile);
         continue;
       }
       const enclosingSymbol = findEnclosingSymbol(hit.filePath, content, hit.line!);
@@ -966,6 +993,95 @@ export function contentMatchLocation(content: string, contentIndex: number): { l
     line: lineIndex + 1,
     context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd)
   };
+}
+
+/**
+ * The next match at or after `from` under the rule of findContentMatchIndex, or -1.
+ * `globalPattern` is the search's regular expression with the `g` flag added.
+ */
+function contentMatchScanner(
+  content: string,
+  query: string,
+  match: SearchMatch,
+  globalPattern: RegExp | undefined
+): (from: number) => number {
+  if (!query) {
+    return () => -1;
+  }
+  if (match === "regex") {
+    if (!globalPattern) {
+      return () => -1;
+    }
+    return (from) => {
+      globalPattern.lastIndex = from;
+      return globalPattern.exec(content)?.index ?? -1;
+    };
+  }
+  if (match === "exact") {
+    return (from) => content.indexOf(query, from);
+  }
+  const normalizedContent = toLower(content);
+  const normalizedQuery = toLower(query);
+  return (from) => normalizedContent.indexOf(normalizedQuery, from);
+}
+
+/**
+ * Sets `matchCount` and `matches` on a content hit (see `SearchClassSourceRequest`). A
+ * match counts on the line where it starts, and the search for the next one resumes at
+ * the following line, so a line holding several matches counts once. Each listed line
+ * has the line number and context contentMatchLocation gives, and the declarations of
+ * the file are analysed once for all of them.
+ */
+function listMatchingLines(
+  hit: SearchHitWithMatches,
+  content: string,
+  query: string,
+  match: SearchMatch,
+  globalPattern: RegExp | undefined,
+  keep: number
+): void {
+  const nextMatch = contentMatchScanner(content, query, match, globalPattern);
+  const listed: Array<{ line: number; context: string }> = [];
+  let count = 0;
+  let lineNumber = 1;
+  let lineStart = 0;
+  let previousLineStart = 0;
+  let from = 0;
+  for (let index = nextMatch(from); index >= 0; index = nextMatch(from)) {
+    for (
+      let newline = content.indexOf("\n", lineStart);
+      newline !== -1 && newline < index;
+      newline = content.indexOf("\n", lineStart)
+    ) {
+      lineNumber += 1;
+      previousLineStart = lineStart;
+      lineStart = newline + 1;
+    }
+    count += 1;
+    const lineEnd = content.indexOf("\n", lineStart);
+    if (listed.length < keep) {
+      const nextLineEnd = lineEnd === -1 ? -1 : content.indexOf("\n", lineEnd + 1);
+      listed.push({
+        line: lineNumber,
+        context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd)
+      });
+    }
+    if (lineEnd === -1) {
+      break;
+    }
+    from = lineEnd + 1;
+  }
+
+  const enclosingSymbolAt = enclosingSymbolFinder(hit.filePath, content);
+  hit.matchCount = count;
+  hit.matches = listed.map(({ line, context }) => {
+    const enclosingSymbol = enclosingSymbolAt(line);
+    return enclosingSymbol ? { line, context, enclosingSymbol } : { line, context };
+  });
+  const firstEnclosing = hit.matches[0]?.enclosingSymbol;
+  if (firstEnclosing) {
+    hit.enclosingSymbol = firstEnclosing;
+  }
 }
 
 /**

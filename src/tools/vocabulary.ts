@@ -98,6 +98,7 @@ export const CATALOG_PROPERTY_VOCABULARY: ReadonlySet<string> = new Set([
   "olderThan",
   // paging and verbosity
   "limit",
+  "matchesPerFile",
   "cursor",
   "detail",
   "withLibraries",

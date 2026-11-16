@@ -196,7 +196,7 @@ With one class, `meta.pagination.nextCursor` and the `member-list` call in `meta
 }
 ```
 
-The default `intent: "symbol"` matches declaration names; `result.status` is `ok` or `not_found`. While `meta.pagination.hasMore` is `true`, the `source-search` call in `meta.nextActions` reads the next page. `detail: "summary"` drops each content hit's `context`; `detail: "full"` adds `score` and `reasonCodes`.
+The default `intent: "symbol"` matches declaration names; `result.status` is `ok` or `not_found`. While `meta.pagination.hasMore` is `true`, the `source-search` call in `meta.nextActions` reads the next page. `detail: "summary"` drops the `context` of each match a content hit lists; `detail: "full"` adds `score` and `reasonCodes`.
 
 ### Search file text, then scan it literally
 
@@ -214,7 +214,7 @@ The default `intent: "symbol"` matches declaration names; `result.status` is `ok
 }
 ```
 
-Each content hit carries its `line` and `context`. The index splits text at `.`, `_` and `$`, so when such a query finds nothing, `meta.nextActions` offers the same search with `queryMode: "literal"`, which checks every file for the query as a substring (ignoring case with the default `match`).
+Each content hit is one file: `matchCount` is the number of its lines that match, and `matches` lists the first five of them in line order, each with its `line`, `context` and `enclosingSymbol`; set `matchesPerFile` (1–50) to list more or fewer, and `meta.truncation` names `hits[].matches` when a file has more matching lines than it lists. The index splits text at `.`, `_` and `$`, so when such a query finds nothing, `meta.nextActions` offers the same search with `queryMode: "literal"`, which checks every file for the query as a substring (ignoring case with the default `match`).
 
 ### Search with a class name from another namespace
 

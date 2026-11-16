@@ -291,6 +291,90 @@ const SYMBOL_WINDOW_ARTIFACT: ArtifactSeed = {
   }))
 };
 
+/**
+ * Files whose text holds `hurtAndBreak` on several lines. In Many.java line 5
+ * holds it twice, line 10 in another case, and line 12 inside a longer name;
+ * Sixty.java holds it on 60 lines. Sixty.java sorts last, so a literal scan
+ * reads it within the 1024-byte scan budget.
+ */
+const MANY_PATH = "lines/Many.java";
+const MANY_SOURCE = [
+  "package lines;", //                                            1
+  "", //                                                          2
+  "public class Many {", //                                       3
+  "  void first() {", //                                          4
+  "    stack.hurtAndBreak(1); stack.hurtAndBreak(2);", //         5
+  "  }", //                                                       6
+  "  void second() {", //                                         7
+  "    stack.hurtAndBreak(3);", //                                8
+  "    other();", //                                              9
+  "    stack.HurtAndBreak(4);", //                                10
+  "  }", //                                                       11
+  "  int hurtAndBreakCount = 0;", //                              12
+  "}", //                                                         13
+  ""
+].join("\n");
+const SIXTY_PATH = "lines/Sixty.java";
+const SIXTY_SOURCE = [
+  "package lines;",
+  "",
+  "public class Sixty {",
+  "  void many() {",
+  ...Array.from({ length: 60 }, (_, index) => `    s.hurtAndBreak(${index});`),
+  "  }",
+  "}",
+  ""
+].join("\n");
+const LINES_ARTIFACT: ArtifactSeed = {
+  artifactId: "search-lines",
+  origin: "local-jar",
+  requestedMapping: "mojang",
+  mappingApplied: "mojang",
+  qualityFlags: [],
+  files: [
+    { filePath: MANY_PATH, content: MANY_SOURCE },
+    { filePath: "lines/One.java", content: "package lines;\n\nclass One {\n  void only() { s.hurtAndBreak(0); }\n}\n" },
+    { filePath: SIXTY_PATH, content: SIXTY_SOURCE }
+  ],
+  symbols: []
+};
+
+/** The matching lines of Many.java, with the line before and after each and the declaration around it. */
+const MANY_MATCHES = {
+  5: {
+    line: 5,
+    context: "  void first() {\n    stack.hurtAndBreak(1); stack.hurtAndBreak(2);\n  }",
+    enclosingSymbol: { symbolKind: "method", symbolName: "first", startLine: 4, endLine: 6 }
+  },
+  8: {
+    line: 8,
+    context: "  void second() {\n    stack.hurtAndBreak(3);\n    other();",
+    enclosingSymbol: { symbolKind: "method", symbolName: "second", startLine: 7, endLine: 11 }
+  },
+  10: {
+    line: 10,
+    context: "    other();\n    stack.HurtAndBreak(4);\n  }",
+    enclosingSymbol: { symbolKind: "method", symbolName: "second", startLine: 7, endLine: 11 }
+  },
+  12: {
+    line: 12,
+    context: "  }\n  int hurtAndBreakCount = 0;\n}",
+    enclosingSymbol: { symbolKind: "field", symbolName: "hurtAndBreakCount", startLine: 12, endLine: 12 }
+  }
+} as const;
+
+const MATCHES_CUT = { field: "hits[].matches", limitedBy: "matchesPerFile" };
+
+/**
+ * A source-search content hit for an 8.x hit of a file that matches on one
+ * line: the 8.x line, context and enclosing declaration become its only match.
+ */
+function asSingleLineContentHit(hit: Hit): Hit {
+  if (hit.matchedIn !== "content") return hit;
+  const { line, context, enclosingSymbol, ...rest } = hit;
+  return { ...rest, matchCount: 1, matches: [{ line, context, ...(enclosingSymbol !== undefined ? { enclosingSymbol } : {}) }] };
+}
+
 const ALIAS_NAME_PATTERN = new RegExp(
   `(?<![A-Za-z0-9_-])(${ALIAS_TOOL_INVENTORY.map((entry) => entry.name).join("|")})(?![A-Za-z0-9_-])`
 );
@@ -326,6 +410,7 @@ before(async () => {
     SHELL_WITH_OWN_CLASS,
     BUDGET_ARTIFACT,
     SYMBOL_WINDOW_ARTIFACT,
+    LINES_ARTIFACT,
     windowArtifact()
   ]) {
     seedIndexedArtifact(sourceService, seed);
@@ -419,7 +504,9 @@ test("source-search matches search-class-source for each intent and query mode",
     const label = JSON.stringify(request);
     assert.equal(full.isError, false, label);
     assert.equal(full.envelope.result!.status, "ok", label);
-    assert.deepEqual(full.envelope.result!.hits, legacy.hits, `${label}: hits equal at detail full`);
+    // Each file of this fixture matches a text query on one line.
+    const expected = legacy.hits.map(asSingleLineContentHit);
+    assert.deepEqual(full.envelope.result!.hits, expected, `${label}: hits equal at detail full`);
     assert.deepEqual(full.envelope.result!.artifactContents, legacy.artifactContents, label);
     assert.deepEqual(full.envelope.result!.artifact, {
       artifactId: MOJANG_ARTIFACT.artifactId,
@@ -430,7 +517,7 @@ test("source-search matches search-class-source for each intent and query mode",
     assert.equal(full.envelope.meta.nextActions, undefined, `${label}: no follow-up`);
 
     const standard = await search(args);
-    assert.deepEqual(standard.envelope.result!.hits, withoutRanking(legacy.hits), `${label}: hits equal at the default detail`);
+    assert.deepEqual(standard.envelope.result!.hits, withoutRanking(expected), `${label}: hits equal at the default detail`);
   }
 });
 
@@ -553,7 +640,7 @@ test("a cursor of another search is ignored with a cursor-ignored warning", asyn
   assert.equal("cursorIgnored" in envelope.result!, false);
 });
 
-test("every detail level keeps hits and status; context from standard, ranking and contents only at full", async () => {
+test("every detail level keeps hits and status; match context from standard, ranking and contents only at full", async () => {
   const text = { target: artifactTarget(MOJANG_ARTIFACT.artifactId), query: "getCount", intent: "text" };
   const translated = { target: artifactTarget(OBFUSCATED_ARTIFACT.artifactId), query: "com.mojang.NamedClass", mapping: "mojang" };
   for (const detail of DETAIL_LEVELS) {
@@ -563,9 +650,14 @@ test("every detail level keeps hits and status; context from standard, ranking a
     for (const hit of envelope.result!.hits!) {
       assert.equal(typeof hit.filePath, "string", `${detail}: filePath`);
       assert.equal(hit.matchedIn, "content", `${detail}: matchedIn`);
-      assert.equal(typeof hit.line, "number", `${detail}: line`);
-      assert.ok("enclosingSymbol" in hit, `${detail}: enclosingSymbol`);
-      assert.equal("context" in hit, detail !== "summary", `${detail}: context`);
+      assert.equal(hit.matchCount, 1, `${detail}: matchCount`);
+      for (const key of ["line", "context", "enclosingSymbol"]) {
+        assert.equal(key in hit, false, `${detail}: ${key} is reported per match`);
+      }
+      const [match] = hit.matches as Array<Record<string, unknown>>;
+      assert.equal(typeof match!.line, "number", `${detail}: line`);
+      assert.ok("enclosingSymbol" in match!, `${detail}: enclosingSymbol`);
+      assert.equal("context" in match!, detail !== "summary", `${detail}: context`);
       assert.equal("score" in hit, detail === "full", `${detail}: score`);
       assert.equal("reasonCodes" in hit, detail === "full", `${detail}: reasonCodes`);
     }
@@ -811,7 +903,7 @@ test("an incomplete search is partial and names its limit in meta.truncation", a
     const { envelope } = await search(request);
     const label = `${request.intent} ${limitedBy}`;
     assert.equal(envelope.result!.status, "partial", label);
-    assert.deepEqual(envelope.result!.hits, withoutRanking(legacy.result!.hits), label);
+    assert.deepEqual(envelope.result!.hits, withoutRanking(legacy.result!.hits.map(asSingleLineContentHit)), label);
     assert.deepEqual(envelope.meta.truncation, [{ field: "hits", limitedBy }], label);
     assert.ok(messages(envelope).includes(serviceSentence), `${label}: the service sentence stays a warning`);
   }
@@ -902,7 +994,7 @@ test("a text search without hits for a query with a separator offers the same se
   const literal = await search(retry);
   const legacyLiteral = (await eightX("search-class-source", legacyRequest(retry))).envelope.result!;
   assert.equal(literal.envelope.result!.status, "ok");
-  assert.deepEqual(literal.envelope.result!.hits, withoutRanking(legacyLiteral.hits));
+  assert.deepEqual(literal.envelope.result!.hits, withoutRanking(legacyLiteral.hits.map(asSingleLineContentHit)));
   assert.deepEqual(literal.envelope.result!.hits!.map((hit) => hit.filePath), ["net/minecraft/world/item/Item.java"]);
   assert.equal(literal.envelope.meta.nextActions, undefined, "the literal scan is not offered again");
 
@@ -1204,4 +1296,129 @@ test("an untranslated-query sentence is rewritten only as the whole text", () =>
   const embedded = `Earlier note. ${sentence}`;
   assert.equal(serviceSentenceId(embedded), undefined);
   assert.equal(translateToolNamesInText(embedded, "source-search"), embedded, "a sentence inside other text keeps its words");
+});
+
+const linesTarget = artifactTarget(LINES_ARTIFACT.artifactId);
+
+/** The hit of `filePath` in a source-search reply. */
+function hitOf(envelope: Envelope, filePath: string): Hit {
+  const hit = envelope.result!.hits!.find((candidate) => candidate.filePath === filePath);
+  assert.ok(hit, `a hit for ${filePath}: ${JSON.stringify(envelope.result)}`);
+  return hit;
+}
+
+test("a text hit counts the lines of its file that match and lists them in line order, each with its declaration", async () => {
+  const cases: Array<{ label: string; request: Record<string, unknown>; lines: Array<keyof typeof MANY_MATCHES> }> = [
+    // The default match ignores case and finds the query inside a longer name.
+    { label: "default match", request: { query: "hurtAndBreak" }, lines: [5, 8, 10, 12] },
+    { label: "literal scan", request: { query: "hurtAndBreak", queryMode: "literal" }, lines: [5, 8, 10, 12] },
+    { label: "exact match", request: { query: "hurtAndBreak", match: "exact" }, lines: [5, 8, 12] },
+    { label: "regular expression", request: { query: "hurtAndBreak\\(\\d\\)", match: "regex" }, lines: [5, 8, 10] }
+  ];
+  for (const { label, request, lines } of cases) {
+    const args = { target: linesTarget, intent: "text", fileGlob: MANY_PATH, ...request };
+    const { envelope } = await search(args);
+    assert.equal(envelope.result!.status, "ok", label);
+    assert.deepEqual(
+      envelope.result!.hits,
+      [{ filePath: MANY_PATH, matchedIn: "content", matchCount: lines.length, matches: lines.map((line) => MANY_MATCHES[line]) }],
+      `${label}: line 5 holds the query twice and counts once`
+    );
+    assert.equal(envelope.meta.truncation, undefined, `${label}: every matching line is listed`);
+
+    // The first match is the one the 8.x search reports for the file.
+    const legacy = (await eightX("search-class-source", legacyRequest(args))).envelope.result!;
+    const { line, context, enclosingSymbol } = legacy.hits[0];
+    assert.deepEqual(envelope.result!.hits![0]!.matches[0], { line, context, enclosingSymbol }, `${label}: first match`);
+  }
+});
+
+test("matchesPerFile caps the listed lines, and a cut is named in meta.truncation without making the search partial", async () => {
+  const many = await search({ target: linesTarget, query: "hurtAndBreak", intent: "text", fileGlob: MANY_PATH, matchesPerFile: 2 });
+  assert.equal(many.envelope.result!.status, "ok");
+  assert.deepEqual(many.envelope.result!.hits, [
+    { filePath: MANY_PATH, matchedIn: "content", matchCount: 4, matches: [MANY_MATCHES[5], MANY_MATCHES[8]] }
+  ]);
+  assert.deepEqual(many.envelope.meta.truncation, [MATCHES_CUT]);
+
+  const all = await search({ target: linesTarget, query: "hurtAndBreak", intent: "text" });
+  assert.equal(all.envelope.result!.status, "ok");
+  assert.deepEqual(all.envelope.meta.truncation, [MATCHES_CUT], "one entry for the page");
+  const sixty = hitOf(all.envelope, SIXTY_PATH);
+  assert.equal(sixty.matchCount, 60);
+  assert.deepEqual(sixty.matches.map((match: { line: number }) => match.line), [5, 6, 7, 8, 9], "five lines by default");
+  assert.equal(hitOf(all.envelope, MANY_PATH).matches.length, 4);
+  assert.deepEqual(hitOf(all.envelope, "lines/One.java").matchCount, 1);
+
+  const fifty = await search({ target: linesTarget, query: "hurtAndBreak", intent: "text", fileGlob: SIXTY_PATH, matchesPerFile: 50 });
+  assert.equal(hitOf(fifty.envelope, SIXTY_PATH).matches.length, 50);
+  assert.deepEqual(fifty.envelope.meta.truncation, [MATCHES_CUT]);
+  const sixtyAll = hitOf(fifty.envelope, SIXTY_PATH).matches as Array<{ line: number; enclosingSymbol: unknown }>;
+  assert.deepEqual(sixtyAll.map((match) => match.line), Array.from({ length: 50 }, (_, index) => index + 5));
+  for (const match of sixtyAll) {
+    assert.deepEqual(match.enclosingSymbol, { symbolKind: "method", symbolName: "many", startLine: 4, endLine: 65 });
+  }
+});
+
+test("matchesPerFile is an integer from 1 to 50, accepted only with intent text", async () => {
+  const text = { target: linesTarget, query: "hurtAndBreak", intent: "text" };
+  for (const accepted of [1, 50, "3"]) {
+    const reply = await search({ ...text, matchesPerFile: accepted });
+    assert.equal(reply.envelope.error, undefined, JSON.stringify(accepted));
+    assert.equal(hitOf(reply.envelope, SIXTY_PATH).matches.length, Number(accepted));
+  }
+  for (const rejected of [0, 51, 2.5, "many"]) {
+    const reply = await search({ ...text, matchesPerFile: rejected });
+    assert.equal(reply.envelope.error?.code, "ERR_INVALID_INPUT", JSON.stringify(rejected));
+    assert.deepEqual(reply.envelope.error?.fieldErrors?.map((entry) => entry.path), ["matchesPerFile"], JSON.stringify(rejected));
+  }
+  for (const intent of ["symbol", "path"]) {
+    const reply = await search({ target: linesTarget, query: "Many", intent, matchesPerFile: 3 });
+    assert.equal(reply.envelope.error?.code, "ERR_INVALID_INPUT", intent);
+    assert.deepEqual(reply.envelope.error?.fieldErrors?.map((entry) => entry.path), ["matchesPerFile"], intent);
+  }
+});
+
+test("a text search pages by file, and the next-page call repeats matchesPerFile when the caller set it", async () => {
+  const first = { target: linesTarget, query: "hurtAndBreak", intent: "text", limit: 2, matchesPerFile: 3 };
+  const page1 = await search(first);
+  assert.equal(page1.envelope.result!.hits!.length, 2, "limit counts files");
+  assert.equal(page1.envelope.meta.pagination?.hasMore, true);
+  const next = page1.envelope.meta.nextActions?.[0];
+  assert.equal(next?.params.matchesPerFile, 3);
+  assert.ok(next?.params.cursor);
+
+  const page2 = await search(next!.params);
+  assert.equal(page2.envelope.result!.hits!.length, 1);
+  assert.deepEqual(page2.envelope.meta.pagination, { hasMore: false });
+  const files = [...page1.envelope.result!.hits!, ...page2.envelope.result!.hits!].map((hit) => hit.filePath).sort();
+  assert.deepEqual(files, [MANY_PATH, "lines/One.java", SIXTY_PATH], "every file once across the pages");
+  for (const hit of [...page1.envelope.result!.hits!, ...page2.envelope.result!.hits!]) {
+    assert.ok(hit.matches.length <= 3, hit.filePath);
+  }
+
+  const { matchesPerFile: _unset, ...withoutCap } = first;
+  const unset = await search(withoutCap);
+  assert.equal("matchesPerFile" in unset.envelope.meta.nextActions![0]!.params, false, "an unset cap is not added");
+});
+
+test("a text hit lists its matches without context at detail summary and adds ranking at detail full", async () => {
+  const request = { target: linesTarget, query: "hurtAndBreak", intent: "text", fileGlob: MANY_PATH };
+  const summary = await search({ ...request, detail: "summary" });
+  assert.deepEqual(summary.envelope.result!.hits, [
+    {
+      filePath: MANY_PATH,
+      matchedIn: "content",
+      matchCount: 4,
+      matches: [5, 8, 10, 12].map((line) => {
+        const { context: _context, ...match } = MANY_MATCHES[line as keyof typeof MANY_MATCHES];
+        return match;
+      })
+    }
+  ]);
+  const full = await search({ ...request, detail: "full" });
+  const [hit] = full.envelope.result!.hits!;
+  assert.equal(typeof hit!.score, "number");
+  assert.ok(Array.isArray(hit!.reasonCodes));
+  assert.deepEqual(hit!.matches, Object.values(MANY_MATCHES));
 });

@@ -5,7 +5,7 @@ import {
   hitTargetsVanillaNamespace,
   looksLikeClassQuery
 } from "../../entry-tools/inspect-minecraft/internal.js";
-import type { SearchClassSourceRequest } from "../../source/search.js";
+import type { SearchClassSourceRequest, SearchHitWithMatches } from "../../source/search.js";
 import type { SearchClassSourceOutput, SearchScope } from "../../source-service.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget } from "../artifact-target.js";
 import { defined } from "../items.js";
@@ -31,6 +31,10 @@ const ALL_TARGET_KINDS = ["artifact", "version", "jar", "coordinate", "workspace
 /** The most hits one page returns, and the lower cap of a regular-expression search (the search service's limits). */
 const MAX_HITS = 200;
 const MAX_REGEX_HITS = 100;
+
+/** The matching lines a text hit lists by default, and at most. */
+const DEFAULT_MATCHES_PER_FILE = 5;
+const MAX_MATCHES_PER_FILE = 50;
 
 const sourceSearchInput = z
   .strictObject({
@@ -60,6 +64,9 @@ const sourceSearchInput = z
     limit: numericInput(z.number().int().min(1).max(MAX_HITS))
       .default(20)
       .describe(`Hits per page; default 20, at most ${MAX_REGEX_HITS} with match "regex".`),
+    matchesPerFile: numericInput(z.number().int().min(1).max(MAX_MATCHES_PER_FILE))
+      .optional()
+      .describe(`Text intent: matching lines listed per file; default ${DEFAULT_MATCHES_PER_FILE}.`),
     cursor: nonEmptyString.optional().describe("meta.pagination.nextCursor of the same search."),
     detail: detailSchema("standard").describe("summary drops context; full adds score, reasonCodes, artifactContents.")
   })
@@ -69,6 +76,13 @@ const sourceSearchInput = z
         code: "custom",
         path: ["symbolKind"],
         message: '"symbolKind" is accepted only with intent "symbol".'
+      });
+    }
+    if (value.matchesPerFile !== undefined && value.intent !== "text") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["matchesPerFile"],
+        message: '"matchesPerFile" is accepted only with intent "text".'
       });
     }
     if (value.intent === "text" && value.queryMode === "token" && value.match === "regex") {
@@ -187,32 +201,45 @@ function searchStatus(
   return untranslated ? "unavailable" : "not_found";
 }
 
-type ServiceHit = SearchClassSourceOutput["hits"][number];
+/** The search runs with `matchesPerFile`, so a content hit carries its matching lines. */
+type ServiceHit = SearchHitWithMatches;
 
 /**
  * What `source-search` does with each field of a service hit. The map is
  * checked against the service's hit type, so a field the search service adds
  * fails the type check until it is kept or left out here on purpose, instead
- * of disappearing from the reply unnoticed.
+ * of disappearing from the reply unnoticed. A content hit reports its first
+ * line, context and enclosing declaration as the first entry of `matches`.
  */
 const HIT_FIELDS = {
   filePath: "keep",
   matchedIn: "keep",
   symbol: "keep",
-  line: "keep",
-  context: "keep",
+  line: "drop",
+  context: "drop",
   score: "keep",
   reasonCodes: "keep",
-  enclosingSymbol: "keep"
+  enclosingSymbol: "drop",
+  matchCount: "keep",
+  matches: "keep"
 } as const satisfies Record<keyof ServiceHit, "keep" | "drop">;
 
-function catalogHit(hit: ServiceHit): Record<string, unknown> {
+/** The detail projection reaches the fields of a hit only, so `summary` drops each match's context here. */
+function catalogHit(hit: ServiceHit, detail: SourceSearchInput["detail"]): Record<string, unknown> {
   const kept: Record<string, unknown> = {};
   for (const [field, disposition] of Object.entries(HIT_FIELDS)) {
     const value = hit[field as keyof ServiceHit];
     if (disposition === "keep" && value !== undefined) kept[field] = value;
   }
+  if (detail === "summary" && hit.matches !== undefined) {
+    kept.matches = hit.matches.map(({ context: _context, ...match }) => match);
+  }
   return kept;
+}
+
+/** True when a hit of the page matches on more lines than it lists. */
+function matchesCut(hits: readonly ServiceHit[]): boolean {
+  return hits.some((hit) => hit.matchCount !== undefined && hit.matches !== undefined && hit.matchCount > hit.matches.length);
 }
 
 /** The search service's warning for a scope that matches no indexed path: no file was searched. */
@@ -242,7 +269,8 @@ function followUp(
       packagePrefix: input.packagePrefix,
       fileGlob: input.fileGlob,
       symbolKind: input.symbolKind,
-      mapping: input.mapping
+      mapping: input.mapping,
+      matchesPerFile: input.matchesPerFile
     }),
     limit: input.limit,
     detail: input.detail
@@ -312,9 +340,11 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
       queryMode: input.queryMode,
       limit: input.limit,
       classNameForm: "binary",
+      ...(input.intent === "text" ? { matchesPerFile: input.matchesPerFile ?? DEFAULT_MATCHES_PER_FILE } : {}),
       ...defined({ scope: searchScope(input), cursor: input.cursor, queryNamespace: input.mapping })
     };
     const output = await call.services.searchClassSource(request);
+    const hits: readonly ServiceHit[] = output.hits;
     const artifact = withMappingApplied(shared.artifact, output.mappingApplied);
     const sameNamespace = input.mapping !== undefined && input.mapping === artifact.mappingApplied;
     const serviceWarnings = (output.warnings ?? []).filter(
@@ -346,10 +376,12 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
       });
     }
     const nextAction = followUp(input, shared.artifactId, output, call.config.indexedSearchEnabled !== false);
+    // A cut list of lines leaves the search complete, so it does not make the status partial.
+    const linesCut: CatalogTruncation[] = matchesCut(hits) ? [{ field: "hits[].matches", limitedBy: "matchesPerFile" }] : [];
     return {
       result: {
         status: searchStatus(input, output, truncation, sameNamespace),
-        hits: output.hits.map(catalogHit),
+        hits: hits.map((hit) => catalogHit(hit, input.detail)),
         ...(output.translatedQuery !== undefined ? { translatedQuery: output.translatedQuery } : {}),
         artifact,
         ...(input.detail === "full" ? { artifactContents: output.artifactContents } : {})
@@ -360,7 +392,7 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
         hasMore: output.nextCursor !== undefined,
         ...(output.nextCursor !== undefined ? { nextCursor: output.nextCursor } : {})
       },
-      truncation
+      truncation: [...truncation, ...linesCut]
     };
   }
 };

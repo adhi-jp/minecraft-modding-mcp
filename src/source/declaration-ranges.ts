@@ -94,24 +94,36 @@ function scanDeclaration(code: readonly string[], startIndex: number, kind: Symb
  * declaration contains the line, e.g. on the package line, an import or a header comment.
  */
 export function findEnclosingSymbol(filePath: string, content: string, line: number): EnclosingSymbol | undefined {
+  return enclosingSymbolFinder(filePath, content)(line);
+}
+
+/**
+ * `findEnclosingSymbol` for many lines of one file: the file is lexed and its declarations
+ * extracted once, and each declaration's range is scanned at most once across all lines.
+ */
+export function enclosingSymbolFinder(filePath: string, content: string): (line: number) => EnclosingSymbol | undefined {
   const code = stripJavaNoise(content.split(/\r?\n/));
-  const symbols = extractSymbolsFromCode(filePath, code);
-  // Only a declaration starting at or above the line can contain it. Sorting by descending
-  // start line (stable, so extractor order breaks ties) puts inner declarations first.
-  const candidates = symbols.filter((symbol) => symbol.line <= line);
-  if (candidates.length === 0) {
-    return undefined;
-  }
-  candidates.sort((left, right) => right.line - left.line);
+  // Sorting by descending start line (stable, so extractor order breaks ties) puts inner
+  // declarations first; filtering the sorted list keeps that order.
+  const symbols = extractSymbolsFromCode(filePath, code).sort((left, right) => right.line - left.line);
+  const scans = new Map<ExtractedSymbol, DeclarationScan>();
+  const scanOf = (symbol: ExtractedSymbol): DeclarationScan => {
+    let scan = scans.get(symbol);
+    if (scan === undefined) {
+      scan = scanDeclaration(code, symbol.line - 1, symbol.symbolKind);
+      scans.set(symbol, scan);
+    }
+    return scan;
+  };
 
   // A record header runs from the record's line through the line of its body's "{"; the
-  // extractor reports the record's components as fields on those lines.
-  const recordScans = new Map<ExtractedSymbol, DeclarationScan>();
+  // extractor reports the record's components as fields on those lines. A header that
+  // starts below a line cannot hold a field at or above it, so every record's header
+  // answers each line alike.
   const recordHeaders: Array<{ start: number; end: number }> = [];
-  for (const symbol of candidates) {
+  for (const symbol of symbols) {
     if (symbol.symbolKind === "record") {
-      const scan = scanDeclaration(code, symbol.line - 1, symbol.symbolKind);
-      recordScans.set(symbol, scan);
+      const scan = scanOf(symbol);
       recordHeaders.push({ start: symbol.line, end: (scan.bodyIndex >= 0 ? scan.bodyIndex : scan.endIndex) + 1 });
     }
   }
@@ -119,24 +131,29 @@ export function findEnclosingSymbol(filePath: string, content: string, line: num
     symbol.symbolKind === "field"
     && recordHeaders.some((header) => symbol.line >= header.start && symbol.line <= header.end);
 
-  let best: { symbol: ExtractedSymbol; endLine: number } | undefined;
-  for (const symbol of candidates) {
-    if (best && symbol.line < best.symbol.line) {
-      break;
+  return (line) => {
+    // Only a declaration starting at or above the line can contain it.
+    let best: { symbol: ExtractedSymbol; endLine: number } | undefined;
+    for (const symbol of symbols) {
+      if (symbol.line > line) {
+        continue;
+      }
+      if (best && symbol.line < best.symbol.line) {
+        break;
+      }
+      if (isRecordComponent(symbol)) {
+        continue;
+      }
+      const endLine = scanOf(symbol).endIndex + 1;
+      if (endLine >= line && (!best || endLine < best.endLine)) {
+        best = { symbol, endLine };
+      }
     }
-    if (isRecordComponent(symbol)) {
-      continue;
-    }
-    const scan = recordScans.get(symbol) ?? scanDeclaration(code, symbol.line - 1, symbol.symbolKind);
-    const endLine = scan.endIndex + 1;
-    if (endLine >= line && (!best || endLine < best.endLine)) {
-      best = { symbol, endLine };
-    }
-  }
-  return best && {
-    symbolKind: best.symbol.symbolKind,
-    symbolName: best.symbol.symbolName,
-    startLine: best.symbol.line,
-    endLine: best.endLine
+    return best && {
+      symbolKind: best.symbol.symbolKind,
+      symbolName: best.symbol.symbolName,
+      startLine: best.symbol.line,
+      endLine: best.endLine
+    };
   };
 }
