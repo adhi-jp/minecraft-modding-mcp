@@ -11,7 +11,10 @@ import {
   discoverWorkspaceMixins,
   type ValidateProjectInput
 } from "../../entry-tools/validate-project-service.js";
-import { handleProjectSummary } from "../../entry-tools/validate-project/cases/project-summary.js";
+import {
+  checkDiscoveredProjectFile,
+  handleProjectSummary
+} from "../../entry-tools/validate-project/cases/project-summary.js";
 import { buildEarlyTasksForBlocked, type ValidateProjectDeps } from "../../entry-tools/validate-project/internal.js";
 import { VerifyMixinTargetService } from "../../entry-tools/verify-mixin-target-service.js";
 import { createError, ERROR_CODES, isAppError, type ErrorCode } from "../../errors.js";
@@ -190,6 +193,13 @@ function catalogServiceError(caught: unknown): unknown {
 // Shared pieces
 // ---------------------------------------------------------------------------
 
+/**
+ * The service's batch forms (paths, configs, discovery) aggregate each class's
+ * warnings into counts that the summary and compact reports then drop; the
+ * full mode keeps them as text, so every form's warnings reach meta.warnings.
+ */
+const MIXIN_WARNING_MODE = "full" as const;
+
 /** How each `detail` level asks the mixin service to report. */
 const MIXIN_REPORT: Readonly<Record<DetailLevel, { reportMode: "summary-first" | "compact" | "full"; explain: boolean }>> = {
   summary: { reportMode: "summary-first", explain: false },
@@ -272,19 +282,16 @@ function mappingMissingWarning(reason: string | undefined): CatalogWarning {
 }
 
 /**
- * The namespace a discovered access widener is checked in. An explicit
- * `mapping` wins over every header. A `named` header means the project's
- * development names, so it takes the project's mapping (given or read from the
- * build); `official`, `intermediary` and the other headers keep their own
- * namespace (undefined lets the service read the header).
+ * The namespace a discovered access widener is checked in. A `named` header
+ * means the project's development names, so it takes the project's mapping,
+ * given or read from the build, by the same rule either way; so does a file
+ * whose header names no namespace. `official`, `intermediary` and the other
+ * headers keep their own namespace (undefined lets the service read the
+ * header), so passing the mapping the build declares changes no verdict.
  */
-function widenerMapping(
-  content: string,
-  explicit: SourceMapping | undefined,
-  project: SourceMapping | undefined
-): SourceMapping | undefined {
-  if (explicit !== undefined) return explicit;
-  return parseAccessWidener(content).namespace.trim().toLowerCase() === "named" ? project : undefined;
+function widenerMapping(content: string, project: SourceMapping | undefined): SourceMapping | undefined {
+  const header = parseAccessWidener(content).namespace.trim().toLowerCase();
+  return header === "named" || header === "" ? project : undefined;
 }
 
 const PLACEHOLDERS = { version: "<minecraft-version>", mapping: "<mapping>" } as const;
@@ -406,10 +413,14 @@ function mixinItem(
     });
     return failedItem({ source }, failure, call, followUps, () => "error");
   }
+  const status = mixinResultStatus(entry.result);
+  // A passing class has no issues (any one would make it partial), so at
+  // summary its name and status say everything; its warnings are in meta.warnings.
+  if (detail === "summary" && status === "ok") return { source, status, className: entry.result.className };
   const { valid: _valid, validationStatus: _validationStatus, warnings, issues, quickSummary, ...rest } = entry.result;
   return {
     source,
-    status: mixinResultStatus(entry.result),
+    status,
     ...rest,
     ...(quickSummary !== undefined ? { quickSummary: catalogServiceText(quickSummary) } : {}),
     issues: issuesWithoutSuggestions(issues, followUps),
@@ -499,7 +510,8 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
           mapping,
           ...defined({ scope: input.scope, projectPath }),
           reportMode: report.reportMode,
-          explain: report.explain
+          explain: report.explain,
+          warningMode: MIXIN_WARNING_MODE
         },
         call.stageEmitter !== undefined ? { stageEmitter: call.stageEmitter } : {}
       );
@@ -614,7 +626,7 @@ function errorMessage(caught: unknown): string {
   return translateToolNamesInText(catalogServiceText(caught instanceof Error ? caught.message : String(caught)), "project-validate");
 }
 
-/** One mixin config: its status from its classes, the errors at every level, the issues from `standard`. */
+/** One mixin config: its status from its classes, its definite errors at every level, the issues from `standard`. */
 function mixinConfigItem(
   path: string,
   record: FileRecord | undefined,
@@ -641,8 +653,10 @@ function mixinConfigItem(
     }
     const result = entry.result;
     statuses.push(mixinResultStatus(result));
+    // Only definite failures, as for access files: an uncertain one (a name
+    // that could not be mapped) leaves the class partial and stays in `issues`.
     for (const issue of result.issues) {
-      if (issue.severity === "error") errors.push(`${result.className}: ${issue.message}`);
+      if (issue.severity === "error" && issue.confidence !== "uncertain") errors.push(`${result.className}: ${issue.message}`);
     }
     for (const issue of issuesWithoutSuggestions(result.issues, followUps)) {
       issues.push({ className: result.className, ...issue });
@@ -918,7 +932,7 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
         record(opening["access-widener"], () =>
           services.validateAccessWidener({
             ...awInput,
-            mapping: widenerMapping(awInput.content, input.mapping, mapping)
+            mapping: widenerMapping(awInput.content, mapping)
           }) as unknown as Promise<Record<string, unknown>>
         ),
       validateAccessTransformer: (atInput) =>
@@ -947,6 +961,7 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
       minSeverity: "all",
       hideUncertain: false,
       explain: report.explain,
+      warningMode: MIXIN_WARNING_MODE,
       treatInfoAsWarning: true,
       includeIssues: true,
       reportMode: report.reportMode
@@ -999,14 +1014,32 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
       };
     }
 
+    // An access file the project service refused to read has no record; the
+    // same check gives the sentence saying why. Keyed by kind as well, since
+    // one path can be named as both a widener and a transformer.
+    const refusals = new Map<string, FileRecord>();
+    const accessKinds = [
+      ["access-widener", "access widener", discovered["access-wideners"]],
+      ["access-transformer", "access transformer", discovered["access-transformers"]]
+    ] as const;
+    for (const [kind, label, paths] of accessKinds) {
+      for (const path of paths) {
+        if (records.has(path)) continue;
+        const refused = await checkDiscoveredProjectFile(projectPath, path, label).then(() => undefined, (caught: unknown) => caught);
+        if (isAppError(refused)) refusals.set(`${kind} ${path}`, { error: refused });
+      }
+    }
+    const accessRecord = (kind: "access-widener" | "access-transformer", path: string) =>
+      refusals.get(`${kind} ${path}`) ?? records.get(path);
+
     const followUps = new FollowUps(call.tool);
     const items: ProjectItem[] = [
       ...discovered.mixins.map((path) => mixinConfigItem(path, records.get(path), input.detail, followUps)),
       ...discovered["access-wideners"].map((path) =>
-        accessFileItem(path, "access-widener", records.get(path), input.detail)
+        accessFileItem(path, "access-widener", accessRecord("access-widener", path), input.detail)
       ),
       ...discovered["access-transformers"].map((path) =>
-        accessFileItem(path, "access-transformer", records.get(path), input.detail)
+        accessFileItem(path, "access-transformer", accessRecord("access-transformer", path), input.detail)
       )
     ];
     const status = overallStatus(items.map((item) => item.status));

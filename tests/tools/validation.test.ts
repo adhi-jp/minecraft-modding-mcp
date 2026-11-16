@@ -25,9 +25,9 @@
  *    stubbed validation service through `runCatalogTool`.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdir, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdir, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test, { after, before } from "node:test";
 
 import fastGlob from "fast-glob";
@@ -135,10 +135,22 @@ const MISSING_TARGET_MIXIN = [
   "public abstract class MissingMixin {}",
   ""
 ].join("\n");
+/** An injector without `method`, which the parser warns about and the validator cannot check. */
+const NO_METHOD_MIXIN = [
+  ...MIXIN_IMPORTS,
+  "@Mixin(C.class)",
+  "public abstract class NoMethodMixin {",
+  "  @Shadow private int d;",
+  '  @Inject(at = @At("HEAD"))',
+  "  private void onTick() {}",
+  "}",
+  ""
+].join("\n");
 const MIXIN_SOURCES: Record<string, string> = {
   GoodMixin: GOOD_MIXIN,
   BadMixin: BAD_MIXIN,
-  MissingMixin: MISSING_TARGET_MIXIN
+  MissingMixin: MISSING_TARGET_MIXIN,
+  NoMethodMixin: NO_METHOD_MIXIN
 };
 
 type ProjectSpec = {
@@ -214,6 +226,8 @@ const NO_VERSION = writeProject("no-version", { mojangMappings: true, mixins: ["
 const BARE = writeProject("bare", { mixins: ["GoodMixin"] });
 /** A version but no mapping declared, and only a valid access widener. */
 const WIDENER_ONLY = writeProject("widener-only", { version: OBF_VERSION, accessWidener: "valid" });
+/** 1.21.10, no mapping declared, one mixin whose injector names no method. */
+const NO_METHOD = writeProject("no-method", { version: OBF_VERSION, mixins: ["NoMethodMixin"] });
 /** Version and mapping declared, nothing to validate. */
 const EMPTY = writeProject("empty", { version: MOJ_VERSION, mojangMappings: true });
 
@@ -239,12 +253,12 @@ for (const [name, content] of Object.entries(WIDENER_FILES)) {
 /**
  * One project with two access wideners checked as intermediary names: one
  * whose only failures are classes that cannot be mapped, one that adds a rule
- * violation, a rejected line and a header the mapping overrides.
+ * violation, a rejected line and a `named` header, which the mapping overrides.
  */
 const UNMAPPED_CASES = join(root, "projects", "unmapped-cases");
 const UNMAPPED_FILES: Record<string, string> = {
   uncertain: "accessWidener v2 intermediary\naccessible class net/minecraft/class_9999\naccessible field a/b/C nope I\n",
-  mixed: "accessWidener v2 official\naccessible class net/minecraft/class_9999\nextendable field a/b/C d I\nbogus field a/b/C d I\n"
+  mixed: "accessWidener v2 named\naccessible class net/minecraft/class_9999\nextendable field a/b/C d I\nbogus field a/b/C d I\n"
 };
 mkdirSync(UNMAPPED_CASES, { recursive: true });
 writeFileSync(join(UNMAPPED_CASES, "gradle.properties"), `minecraft_version=${OBF_VERSION}\n`);
@@ -262,13 +276,15 @@ const unmappedFile = (name: string) => join(UNMAPPED_CASES, name, RESOURCES, `${
 /**
  * A 1.21.9 project declaring Mojang mappings with two access wideners that
  * name the same Mojang class and field: one under a `named` header (the
- * project's development names), one under an `intermediary` header.
+ * project's development names), one under an `intermediary` header; and a
+ * third under an `official` header naming that class and field as the jar does.
  */
 const HEADER_CASES = join(root, "projects", "header-cases");
 const MOJANG_ENTRIES = "accessible class com/mojang/NamedClass\naccessible field com/mojang/NamedClass namedField I\n";
 const HEADER_FILES: Record<string, string> = {
   named: `accessWidener v2 named\n${MOJANG_ENTRIES}`,
-  intermediary: `accessWidener v2 intermediary\n${MOJANG_ENTRIES}`
+  intermediary: `accessWidener v2 intermediary\n${MOJANG_ENTRIES}`,
+  official: "accessWidener v2 official\naccessible class a/b/C\naccessible field a/b/C d I\n"
 };
 mkdirSync(HEADER_CASES, { recursive: true });
 writeFileSync(join(HEADER_CASES, "gradle.properties"), `minecraft_version=${MAPPED_VERSION}\n`);
@@ -282,6 +298,50 @@ for (const [name, content] of Object.entries(HEADER_FILES)) {
   );
   writeFileSync(join(resources, `${name}.accesswidener`), content);
 }
+/**
+ * One project whose descriptors name access files that must not be read: a
+ * file outside the project reached with `..` (by a widener and by a
+ * transformer), an in-tree symbolic link to that file, a widener over the size
+ * limit, and a directory; beside them an ordinary widener. The outside file
+ * and the oversized widener hold a marker that the parsers would quote back
+ * if they read them.
+ */
+const SECRET = "TOP-SECRET-MARKER-7f3a";
+const OUTSIDE_FILE = join(root, "outside", "credentials");
+mkdirSync(dirname(OUTSIDE_FILE), { recursive: true });
+writeFileSync(OUTSIDE_FILE, `[default]\nsecret = ${SECRET}\n`);
+const CONFINED = join(root, "projects", "confined");
+mkdirSync(CONFINED, { recursive: true });
+writeFileSync(join(CONFINED, "gradle.properties"), `minecraft_version=${OBF_VERSION}\n`);
+writeFileSync(join(CONFINED, "build.gradle"), "dependencies {\n}\n");
+const confinedResources = (name: string) => join(CONFINED, name, RESOURCES);
+const CONFINED_WIDENERS: Record<string, string> = {
+  dotdot: relative(confinedResources("dotdot"), OUTSIDE_FILE),
+  link: "link.accesswidener",
+  large: "large.accesswidener",
+  directory: ".",
+  control: "control.accesswidener"
+};
+for (const [name, accessWidener] of Object.entries(CONFINED_WIDENERS)) {
+  mkdirSync(confinedResources(name), { recursive: true });
+  writeFileSync(
+    join(confinedResources(name), "fabric.mod.json"),
+    JSON.stringify({ schemaVersion: 1, id: name, version: "1.0.0", accessWidener })
+  );
+}
+symlinkSync(OUTSIDE_FILE, join(confinedResources("link"), "link.accesswidener"));
+writeFileSync(
+  join(confinedResources("large"), "large.accesswidener"),
+  `accessWidener v2 official\nbogus ${SECRET}\n# ${"x".repeat(1024 * 1024)}\n`
+);
+writeFileSync(join(confinedResources("control"), "control.accesswidener"), "accessWidener v2 official\naccessible class a/b/C\n");
+const confinedTransformerDir = join(CONFINED, "transformer", RESOURCES, "META-INF");
+mkdirSync(confinedTransformerDir, { recursive: true });
+writeFileSync(
+  join(confinedTransformerDir, "mods.toml"),
+  `[[accessTransformers]]\nfile = "${relative(confinedTransformerDir, OUTSIDE_FILE)}"\n`
+);
+
 /** A config that lists a mixin whose source file does not exist. */
 const ABSENT = join(root, "projects", "absent");
 mkdirSync(join(ABSENT, RESOURCES), { recursive: true });
@@ -420,11 +480,12 @@ function expectedStatus(result: { valid: boolean; validationStatus: string }): s
 }
 
 /**
- * A mixin-validate `validation` block holds the same per-source results as
- * the 8.x validate-mixin result: the same sources in the same order, each
- * result unchanged except for the verdict flags (reported as `status`) and its
- * warnings (reported in `meta.warnings`), the same provenance, and counts that
- * agree with the item statuses and carry the service's issue totals.
+ * A mixin-validate `validation` block at `summary` holds the same per-source
+ * results as the 8.x validate-mixin result: the same sources in the same
+ * order, each result unchanged except for the verdict flags (reported as
+ * `status`) and its warnings (reported in `meta.warnings`), a passing result
+ * reduced to its class name, the same provenance, and counts that agree with
+ * the item statuses and carry the service's issue totals.
  */
 function assertSameValidation(validation: Record<string, any>, legacy: Record<string, any>, label: string): void {
   const statuses: string[] = validation.items.map((item: Record<string, any>) => item.status);
@@ -454,6 +515,10 @@ function assertSameValidation(validation: Record<string, any>, legacy: Record<st
     }
     const { valid: _valid, validationStatus: _validationStatus, warnings: _warnings, ...legacyRest } = entry.result;
     assert.equal(status, expectedStatus(entry.result), `${label}: status of ${entry.result.className}`);
+    if (status === "ok") {
+      assert.deepEqual(rest, { className: entry.result.className }, `${label}: a passing item at summary names its class only`);
+      return;
+    }
     assert.deepEqual(withoutTimings(rest), withoutTimings(legacyRest), `${label}: result of ${entry.result.className}`);
   });
 }
@@ -525,6 +590,27 @@ test("mixin-validate matches validate-mixin for inline source, files, configs an
     configs.items[1].issues.map((issue: Record<string, any>) => issue.kind).sort(),
     ["field-not-found", "method-not-found"]
   );
+});
+
+test("a mixin's own warnings reach meta.warnings in every input form and at every detail level", async () => {
+  const warning = "Line 10: @Inject missing method attribute.";
+  const forms: Array<[string, string, Record<string, unknown>]> = [
+    ["source", "mixin-validate", { source: NO_METHOD_MIXIN }],
+    ["paths", "mixin-validate", { paths: [mixinPath(NO_METHOD, "NoMethodMixin")] }],
+    ["configPaths", "mixin-validate", { configPaths: [configOf(NO_METHOD)], projectPath: NO_METHOD }],
+    ["discover", "mixin-validate", { discover: true, projectPath: NO_METHOD }],
+    ["project", "project-validate", { projectPath: NO_METHOD, scope: "vanilla" }]
+  ];
+  for (const detail of DETAIL_LEVELS) {
+    for (const [label, tool, form] of forms) {
+      const { envelope } = await catalog(tool, { ...form, version: OBF_VERSION, mapping: "obfuscated", detail });
+      assert.equal(envelope.error, undefined, `${label} ${detail}: ${JSON.stringify(envelope.error)}`);
+      assert.ok(
+        envelope.meta.warnings?.some((entry) => entry.message === warning),
+        `${label} ${detail}: the parser's warning is in meta.warnings; got ${JSON.stringify(envelope.meta.warnings?.map((entry) => entry.message))}`
+      );
+    }
+  }
 });
 
 test("mixin-validate reads an omitted version and mapping from projectPath, and an explicit one wins", async () => {
@@ -703,11 +789,74 @@ test("mixin-validate standard turns the in-result suggestions into symbol-check 
     "the missing target class is checked in the request's version and namespace"
   );
   assert.ok(
-    actions.some((action) => action.tool === "source-read" && action.params.classes[0] === "C" && action.params.mode === "metadata"),
-    "the class of a missing method is outlined"
+    actions.some((action) => action.tool === "source-read" && action.params.classes[0] === "a.b.C" && action.params.mode === "metadata"),
+    "the class of a missing method is outlined by the name the mixin imports"
+  );
+  const fieldChecks = actions.filter((action) => action.tool === "symbol-check" && action.params.symbols[0].kind === "field");
+  assert.deepEqual(
+    fieldChecks.map((action) => [action.params.symbols[0].className, action.params.symbols[0].memberName]),
+    [["a.b.C", "nope"]],
+    "the missing field is checked in the class the mixin imports"
   );
   const issues = envelope.result!.validation.items[1].issues;
   assert.ok(issues.every((issue: Record<string, unknown>) => typeof issue.explanation === "string"), "standard explains each issue");
+});
+
+test("the symbol-check offered for a missing Mojang field names the imported class and finds a field that exists", async () => {
+  const named = [
+    "package com.example.mixin;",
+    "import org.spongepowered.asm.mixin.Mixin;",
+    "import org.spongepowered.asm.mixin.Shadow;",
+    "import com.mojang.NamedClass;",
+    "@Mixin(NamedClass.class)",
+    "public abstract class NamedMixin {",
+    "  @Shadow private int namedField;",
+    "  @Shadow private int namedFieldTypo;",
+    "}",
+    ""
+  ].join("\n");
+  const { envelope } = await catalog("mixin-validate", { source: named, version: MAPPED_VERSION, mapping: "mojang", detail: "standard" });
+  const checks = (envelope.meta.nextActions ?? []).filter((action) => action.tool === "symbol-check");
+  assert.deepEqual(
+    checks.map((action) => [action.params.symbols[0].className, action.params.symbols[0].memberName]),
+    [["com.mojang.NamedClass", "namedFieldTypo"]]
+  );
+  const existing = await catalog("symbol-check", {
+    ...checks[0]!.params,
+    symbols: [{ ...checks[0]!.params.symbols[0], memberName: "namedField" }]
+  });
+  assert.equal(existing.envelope.result!.items[0].status, "ok", "the offered call, asked about a field that exists, finds it");
+});
+
+test("mixin-validate offers no lookup for a target class its source does not qualify", async () => {
+  const unqualified = [
+    "package com.example.mixin;",
+    "import org.spongepowered.asm.mixin.Mixin;",
+    "import org.spongepowered.asm.mixin.Shadow;",
+    "@Mixin(C.class)",
+    "public abstract class UnqualifiedMixin {",
+    "  @Shadow private int nope;",
+    "}",
+    ""
+  ].join("\n");
+  const { envelope } = await catalog("mixin-validate", { source: unqualified, version: OBF_VERSION, mapping: "obfuscated", detail: "standard" });
+  const item = envelope.result!.validation.items[0];
+  assert.deepEqual(item.issues.map((issue: Record<string, any>) => [issue.kind, issue.target]), [["target-not-found", "C"]]);
+  assert.equal(envelope.meta.nextActions, undefined, "no lookup by the simple name C, which answers not found whatever exists");
+});
+
+test("mixin-validate reduces a passing item at summary to what names it and its status", async () => {
+  const request = { configPaths: [configOf(MOJ)], projectPath: MOJ };
+  const summary = (await catalog("mixin-validate", request)).envelope.result!.validation;
+  const passing = summary.items[0];
+  assert.deepEqual(Object.keys(passing).sort(), ["className", "source", "status"]);
+  assert.deepEqual([passing.className, passing.status, passing.source.path], ["GoodMixin", "ok", mixinPath(MOJ, "GoodMixin")]);
+  for (const item of summary.items.slice(1)) {
+    assert.equal(item.status, "invalid", "positive control: the failing items");
+    assert.ok(item.issues.length > 0 && item.summary && item.quickSummary, `a failing item keeps its issues and summary: ${JSON.stringify(item)}`);
+  }
+  const standard = (await catalog("mixin-validate", { ...request, detail: "standard" })).envelope.result!.validation;
+  assert.ok(standard.items[0].summary && standard.items[0].targets, "standard keeps a passing item's detail");
 });
 
 test("mixin-validate offers the explained call once at summary when an item is invalid, and nothing when all pass", async () => {
@@ -843,6 +992,61 @@ test("an uncertain error is partial, a failed source is an error item, and servi
   assert.deepEqual(validation.items[0].warnings, [rewritten], "full keeps each source's warnings, rewritten");
   assert.deepEqual(envelope.meta.warnings?.map((warning) => warning.message), [rewritten, `${rewritten} Retry failed: offline`]);
   assert.doesNotMatch(text, /sourcePriority=|mixinConfigPath/);
+});
+
+test("a project-validate mixin config lists only definite failures under errors", async () => {
+  const classResult = (className: string, confidence: "uncertain" | undefined) => ({
+    className,
+    targets: ["a.b.C"],
+    valid: confidence === "uncertain",
+    validationStatus: "invalid",
+    issues: [
+      {
+        severity: "error",
+        kind: "method-not-found",
+        annotation: "@Inject",
+        target: "a.b.C#tick",
+        message: `Method "tick" not found in target class "a.b.C".`,
+        ...(confidence !== undefined ? { confidence, confidenceReason: 'Mapping fallback: requested "mojang" but applied "obfuscated".' } : {})
+      }
+    ],
+    summary: { ...STUB_SUMMARY, definiteErrors: confidence === "uncertain" ? 0 : 1, uncertainErrors: confidence === "uncertain" ? 1 : 0 },
+    warnings: []
+  });
+  const run = async (classes: Array<ReturnType<typeof classResult>>, detail: string) => {
+    const services = {
+      validateMixin: async () => ({
+        mode: "config",
+        results: classes.map((result) => ({ source: { kind: "config", label: result.className, path: `/m/${result.className}.java` }, result })),
+        summary: { ...EMPTY_COUNTS, total: classes.length },
+        warnings: []
+      }),
+      probeMinecraftArtifact: async () => ({ artifactId: "stub", mappingApplied: "mojang", warnings: [] }),
+      workspaceMappingService: {
+        detectProjectMinecraftVersion: async () => MOJ_VERSION,
+        detectCompileMapping: async () => ({ resolved: true, mappingApplied: "mojang", evidence: [], warnings: [] })
+      }
+    } as unknown as CatalogServices;
+    const reply = await runCatalogTool(projectValidateSpec, { projectPath: GOOD, discover: ["mixins"], detail }, { ...stubRuntime({}), services });
+    const envelope = reply.structuredContent as Envelope;
+    checkReply("project-validate", { envelope, text: (reply.content as Array<{ text: string }>)[0]!.text });
+    return envelope.result!.project.items[0] as Record<string, any>;
+  };
+
+  const uncertain = await run([classResult("Uncertain", "uncertain")], "summary");
+  assert.equal(uncertain.status, "partial");
+  assert.equal(uncertain.errors, undefined, "an uncertain method-not-found is not a failure");
+
+  const both = await run([classResult("Uncertain", "uncertain"), classResult("Definite", undefined)], "summary");
+  assert.equal(both.status, "invalid");
+  assert.deepEqual(both.errors, ['Definite: Method "tick" not found in target class "a.b.C".'], "positive control: a definite failure is listed");
+
+  const standard = await run([classResult("Uncertain", "uncertain"), classResult("Definite", undefined)], "standard");
+  assert.deepEqual(
+    standard.issues.map((issue: Record<string, any>) => [issue.className, issue.confidence]),
+    [["Uncertain", "uncertain"], ["Definite", undefined]],
+    "the uncertain issue stays visible in issues"
+  );
 });
 
 test("mixin-validate hands its call's stage emitter to the validation service", async () => {
@@ -997,7 +1201,7 @@ test("project-validate matches validate-project project-summary and names each d
   })).envelope.result!;
   const expectedErrors = perConfig.results.flatMap((entry: Record<string, any>) =>
     entry.result.issues
-      .filter((issue: Record<string, any>) => issue.severity === "error")
+      .filter((issue: Record<string, any>) => issue.severity === "error" && issue.confidence !== "uncertain")
       .map((issue: Record<string, any>) => `${entry.result.className}: ${issue.message}`)
   );
   assert.deepEqual(project.items[0].errors, expectedErrors);
@@ -1161,6 +1365,54 @@ test("an invalid access widener says why, also when no entry fails", async () =>
   }
 });
 
+test("project-validate reads no access file outside the project, behind a link out of it, oversized or not a file", async () => {
+  const link = join(confinedResources("link"), "link.accesswidener");
+  const large = join(confinedResources("large"), "large.accesswidener");
+  const control = join(confinedResources("control"), "control.accesswidener");
+  for (const detail of DETAIL_LEVELS) {
+    const { envelope, text } = await catalog("project-validate", {
+      projectPath: CONFINED,
+      discover: ["access-wideners", "access-transformers"],
+      scope: "vanilla",
+      detail
+    });
+    assert.equal(text.includes(SECRET), false, `${detail}: nothing of the refused files is in the reply`);
+    const items = new Map(
+      envelope.result!.project.items.map((item: Record<string, any>) => [`${item.kind} ${item.path}`, item])
+    );
+    const refused: Array<[string, RegExp]> = [
+      [`access-widener ${OUTSIDE_FILE}`, /^The access widener ".+" was not read because it is outside the project directory\.$/],
+      [`access-widener ${link}`, /^The access widener ".+" was not read because it is outside the project directory\.$/],
+      [`access-widener ${large}`, /^The access widener ".+" was not read because it is larger than 1 MiB\.$/],
+      [`access-widener ${confinedResources("directory")}`, /^The access widener ".+" was not read because it is not a regular file\.$/],
+      [`access-transformer ${OUTSIDE_FILE}`, /^The access transformer ".+" was not read because it is outside the project directory\.$/]
+    ];
+    for (const [key, reason] of refused) {
+      const item = items.get(key) as Record<string, any> | undefined;
+      assert.ok(item, `${detail}: ${key} is reported as its own item; items: ${[...items.keys()].join(", ")}`);
+      assert.equal(item.status, "error", `${detail}: ${key}`);
+      assert.equal(item.errors.length, 1, `${detail}: ${key} says why in one sentence`);
+      assert.match(item.errors[0], reason, `${detail}: ${key}`);
+    }
+    assert.equal((items.get(`access-widener ${control}`) as Record<string, any>)?.status, "ok", `${detail}: positive control: an ordinary widener validates`);
+  }
+
+  const legacy = await eightX("validate-project", {
+    task: "project-summary",
+    subject: { kind: "workspace", projectPath: CONFINED, discover: ["access-wideners", "access-transformers"] },
+    scope: "vanilla",
+    detail: "full"
+  });
+  assert.equal(legacy.isError, false, JSON.stringify(legacy.envelope.error));
+  assert.equal(legacy.text.includes(SECRET), false, "validate-project reads none of the refused files either");
+  assert.ok(
+    legacy.envelope.meta.warnings?.includes(
+      `The access widener "${OUTSIDE_FILE}" was not read because it is outside the project directory.`
+    ),
+    `validate-project says why: ${JSON.stringify(legacy.envelope.meta.warnings)}`
+  );
+});
+
 test("project-validate marks access entries, statuses and errors as access-validate does", async () => {
   const { envelope } = await catalog("project-validate", {
     projectPath: UNMAPPED_CASES,
@@ -1199,7 +1451,7 @@ test("project-validate marks access entries, statuses and errors as access-valid
   assert.deepEqual(project.counts, { total: 2, ok: 0, partial: 1, invalid: 1, error: 0, blocked: 0 }, "counts follow the item statuses");
   assert.equal(project.status, "invalid");
   const warnings = envelope.meta.warnings!.map((warning) => warning.message);
-  assert.ok(warnings.includes('Using mapping override "intermediary" instead of header namespace "official".'), "other warnings stay in meta.warnings");
+  assert.ok(warnings.includes('Using mapping override "intermediary" instead of header namespace "named".'), "other warnings stay in meta.warnings");
   assert.ok(warnings.some((warning) => /^(Could not map class|Mapping lookup failed for class) "net\.minecraft\.class_9999"/.test(warning)));
 
   for (const name of ["uncertain", "mixed"]) {
@@ -1381,6 +1633,19 @@ test("project-validate reads a named widener in the project's mapping and keeps 
     explicit.envelope.result!.project.items.map((item: Record<string, any>) => [fileName(item), item])
   );
   assert.equal(explicitItems["named.accesswidener"].status, "partial", "an explicit mapping still overrides a named header");
+});
+
+test("project-validate applies a given mapping to wideners as it applies the mapping read from the build", async () => {
+  const outcomes = async (request: Record<string, unknown>) => {
+    const { envelope } = await catalog("project-validate", { projectPath: HEADER_CASES, scope: "vanilla", detail: "standard", ...request });
+    return Object.fromEntries(
+      envelope.result!.project.items.map((item: Record<string, any>) => [item.path.split("/").at(-1), [item.status, item.errors]])
+    );
+  };
+  const read = await outcomes({});
+  assert.deepEqual(read["official.accesswidener"], ["ok", undefined], "positive control: an official header is read as the jar's names");
+  assert.deepEqual(read["named.accesswidener"], ["ok", undefined], "positive control: a named header is read in the build's mapping");
+  assert.deepEqual(await outcomes({ mapping: "mojang" }), read, "passing the build's own mapping changes no verdict");
 });
 
 test("project-validate reports nothing to validate in catalog terms", async () => {

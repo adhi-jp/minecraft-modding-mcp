@@ -1,7 +1,9 @@
-import { readFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
 import { mapWithConcurrencyLimit } from "../../../concurrency.js";
 import { buildEntryToolResult, createSummarySubject, type DetailLevel } from "../../response-contract.js";
-import { ERROR_CODES, createError, isAppError } from "../../../errors.js";
+import { ERROR_CODES, createError, isAppError, type AppError } from "../../../errors.js";
 import type { StageEmitter } from "../../../stage-emitter.js";
 import type { ValidateProjectInput } from "../../validate-project-service.js";
 import { buildEarlyTasksForBlocked, buildFullTaskStatusReport, type ValidateProjectDeps } from "../internal.js";
@@ -22,6 +24,72 @@ async function safeEmit(
     await emitter(stage, payload);
   } catch {
     // swallow telemetry failure
+  }
+}
+
+/** Largest access widener or transformer a project's descriptors may name; real ones are a few KiB. */
+const DISCOVERED_FILE_MAX_BYTES = 1024 * 1024;
+
+type DiscoveredFileKind = "access widener" | "access transformer";
+
+function isInside(root: string, path: string): boolean {
+  const fromRoot = relative(root, path);
+  return fromRoot === "" || (!fromRoot.startsWith("..") && !isAbsolute(fromRoot));
+}
+
+function refusal(kind: DiscoveredFileKind, filePath: string, reason: string): AppError {
+  return createError({
+    code: ERROR_CODES.INVALID_INPUT,
+    message: `The ${kind} "${filePath}" was not read because ${reason}.`
+  });
+}
+
+/**
+ * Checks an access file a project's descriptors or build scripts name before
+ * it is read. The project is untrusted: its descriptors can name any path, and
+ * the parsers quote the lines they reject, so a file may be read only when,
+ * with symbolic links resolved, it is a regular file inside the project
+ * directory and no larger than the cap. A file that fails throws an
+ * INVALID_INPUT error whose message is the one sentence saying why; a file
+ * that cannot be resolved throws the file system's error. Nothing is opened.
+ */
+export async function checkDiscoveredProjectFile(
+  projectPath: string,
+  filePath: string,
+  kind: DiscoveredFileKind
+): Promise<{ realFile: string; stats: Stats }> {
+  const root = resolve(projectPath);
+  // Checked before any file system call, so the answer for a path outside the
+  // project does not depend on whether something exists there.
+  if (!isInside(root, resolve(filePath))) throw refusal(kind, filePath, "it is outside the project directory");
+  const realRoot = await realpath(root).catch(() => root);
+  const realFile = await realpath(filePath);
+  if (!isInside(realRoot, realFile)) throw refusal(kind, filePath, "it is outside the project directory");
+  const stats = await stat(realFile);
+  if (!stats.isFile()) throw refusal(kind, filePath, "it is not a regular file");
+  if (stats.size > DISCOVERED_FILE_MAX_BYTES) throw refusal(kind, filePath, "it is larger than 1 MiB");
+  return { realFile, stats };
+}
+
+/** Reads a discovered access file that passes {@link checkDiscoveredProjectFile}. */
+export async function readDiscoveredProjectFile(
+  projectPath: string,
+  filePath: string,
+  kind: DiscoveredFileKind
+): Promise<string> {
+  const { realFile, stats: before } = await checkDiscoveredProjectFile(projectPath, filePath, kind);
+  // The checks are repeated on the opened handle so a file swapped after
+  // them is not read; O_NONBLOCK keeps a swapped-in FIFO from blocking open.
+  const handle = await open(realFile, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw refusal(kind, filePath, "it changed while it was being checked");
+    }
+    if (opened.size > DISCOVERED_FILE_MAX_BYTES) throw refusal(kind, filePath, "it is larger than 1 MiB");
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
   }
 }
 
@@ -383,7 +451,7 @@ for (const [awIndex, awPath] of accessWideners.entries()) {
       filePath: awPath
     });
     const output = await deps.validateAccessWidener({
-      content: await readFile(awPath, "utf8"),
+      content: await readDiscoveredProjectFile(projectPath, awPath, "access widener"),
       version: validationVersion,
       mapping: input.mapping,
       sourcePriority: input.sourcePriority,
@@ -437,7 +505,7 @@ for (const [atIndex, atPath] of accessTransformers.entries()) {
       });
     }
     const output = await deps.validateAccessTransformer({
-      content: await readFile(atPath, "utf8"),
+      content: await readDiscoveredProjectFile(projectPath, atPath, "access transformer"),
       version: validationVersion,
       atNamespace: input.atNamespace,
       sourcePriority: input.sourcePriority,

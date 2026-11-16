@@ -28,6 +28,23 @@ import {
   validateShadow
 } from "./annotation-validators.js";
 
+/**
+ * The fully qualified name of a target class as the mixin wrote it, resolved
+ * through the file's imports as the target lookup resolves it; undefined when
+ * the source does not establish it (a simple name, or a nested class of an
+ * outer class, that nothing imports). A lookup offered by that unqualified name
+ * would answer not found even for a class that exists.
+ */
+function qualifiedTargetName(written: string, imports: ReadonlyMap<string, string> | undefined): string | undefined {
+  if (!written.includes(".")) return imports?.get(written);
+  const [first, ...rest] = written.split(".");
+  if (first !== undefined && /^[A-Z]/.test(first)) {
+    const outer = imports?.get(first);
+    return outer !== undefined ? `${outer}$${rest.join("$")}` : undefined;
+  }
+  return written;
+}
+
 export function validateParsedMixin(
   parsed: ParsedMixin,
   targetMembers: Map<string, ResolvedTargetMembers>,
@@ -255,13 +272,15 @@ export function validateParsedMixin(
     };
 
     for (const issue of issues) {
+      // Every lookup names the class by its qualified name, or is not offered.
+      const targetClass = qualifiedTargetName(issue.target.split("#")[0] ?? issue.target, parsed.imports);
       switch (issue.kind) {
         case "target-not-found":
           issue.explanation = `The class "${issue.target}" was not found in the game jar. It may be misspelled, from a different version, or use a different mapping namespace.`;
-          if (version && mapping) {
+          if (version && mapping && targetClass) {
             assignSuggested(issue, "check-symbol-exists", {
               kind: "class",
-              name: issue.target,
+              name: targetClass,
               version,
               sourceMapping: mapping,
               nameMode: "auto",
@@ -271,9 +290,9 @@ export function validateParsedMixin(
           break;
         case "validation-incomplete":
           issue.explanation = `Target metadata for "${issue.target}" could not be loaded reliably, so validation was only partial. This usually indicates a tool or environment limitation rather than a confirmed code error.`;
-          if (version) {
+          if (version && targetClass) {
             assignSuggested(issue, "get-class-source", {
-              className: issue.target,
+              className: targetClass,
               target: { kind: "version" as const, value: version },
               ...(mapping ? { mapping } : {}),
               mode: "metadata",
@@ -283,10 +302,10 @@ export function validateParsedMixin(
           break;
         case "target-mapping-failed":
           issue.explanation = `Mapping lookup failed for "${issue.target}". The class may exist under a different name in the target namespace.`;
-          if (version && mapping) {
+          if (version && mapping && targetClass) {
             assignSuggested(issue, "check-symbol-exists", {
               kind: "class",
-              name: issue.target,
+              name: targetClass,
               version,
               sourceMapping: mapping,
               nameMode: "auto",
@@ -295,12 +314,10 @@ export function validateParsedMixin(
           }
           break;
         case "method-not-found": {
-          const parts = issue.target.split("#");
-          const className = parts[0] ?? issue.target;
           issue.explanation = `The method was not found in the target class. It may be named differently in the current mapping, or might not exist in this version.`;
-          if (version) {
+          if (version && targetClass) {
             assignSuggested(issue, "get-class-source", {
-              className,
+              className: targetClass,
               target: { kind: "version" as const, value: version },
               ...(mapping ? { mapping } : {}),
               mode: "metadata",
@@ -310,14 +327,12 @@ export function validateParsedMixin(
           break;
         }
         case "field-not-found": {
-          const parts = issue.target.split("#");
-          const ownerName = parts[0] ?? issue.target;
-          const fieldName = parts[1] ?? issue.target;
+          const fieldName = issue.target.split("#")[1] ?? issue.target;
           issue.explanation = `The field "${fieldName}" was not found in the target class. Verify the field name matches the expected mapping namespace.`;
-          if (version && mapping) {
+          if (version && mapping && targetClass) {
             assignSuggested(issue, "check-symbol-exists", {
               kind: "field",
-              owner: ownerName,
+              owner: targetClass,
               name: fieldName,
               version,
               sourceMapping: mapping,

@@ -26,7 +26,10 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
   }> = [
     {
       name: "target-not-found adds class lookup guidance",
-      parsed: makeParsedMixin({ targets: [{ className: "MissingClass" }] }),
+      parsed: makeParsedMixin({
+        targets: [{ className: "MissingClass" }],
+        imports: new Map([["MissingClass", "net.minecraft.MissingClass"]])
+      }),
       targetMembers: new Map<string, ResolvedTargetMembers>(),
       provenance: makeProvenance(),
       verify: (issue) => {
@@ -35,7 +38,7 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
         assert.ok(issue.suggestedCall);
         assert.equal(issue.suggestedCall!.tool, "check-symbol-exists");
         assert.equal(issue.suggestedCall!.params.kind, "class");
-        assert.equal(issue.suggestedCall!.params.name, "MissingClass");
+        assert.equal(issue.suggestedCall!.params.name, "net.minecraft.MissingClass");
         assert.equal(issue.suggestedCall!.params.version, "1.21");
         assert.equal(issue.suggestedCall!.params.sourceMapping, "mojang");
         assert.equal(issue.suggestedCall!.params.nameMode, "auto");
@@ -44,7 +47,8 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
     {
       name: "method-not-found adds class source lookup guidance",
       parsed: makeParsedMixin({
-        injections: [{ annotation: "Inject", method: "missing", line: 5 }]
+        injections: [{ annotation: "Inject", method: "missing", line: 5 }],
+        imports: new Map([["PlayerEntity", "net.minecraft.entity.PlayerEntity"]])
       }),
       targetMembers: new Map<string, ResolvedTargetMembers>([
         ["PlayerEntity", makeTargetMembers("PlayerEntity", { methods: ["tick"] })]
@@ -55,6 +59,7 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
         assert.ok(issue.explanation);
         assert.ok(issue.suggestedCall);
         assert.equal(issue.suggestedCall!.tool, "get-class-source");
+        assert.equal(issue.suggestedCall!.params.className, "net.minecraft.entity.PlayerEntity");
         assert.equal(issue.suggestedCall!.params.mode, "metadata");
         assert.deepEqual(issue.suggestedCall!.params.target, {
           kind: "version",
@@ -68,7 +73,8 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
     {
       name: "field-not-found omits signatureMode",
       parsed: makeParsedMixin({
-        shadows: [{ kind: "field", name: "missingField", line: 5 }]
+        shadows: [{ kind: "field", name: "missingField", line: 5 }],
+        imports: new Map([["PlayerEntity", "net.minecraft.entity.PlayerEntity"]])
       }),
       targetMembers: new Map<string, ResolvedTargetMembers>([
         ["PlayerEntity", makeTargetMembers("PlayerEntity", { fields: ["health"] })]
@@ -80,6 +86,8 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
         assert.ok(issue.suggestedCall);
         assert.equal(issue.suggestedCall!.tool, "check-symbol-exists");
         assert.equal(issue.suggestedCall!.params.kind, "field");
+        assert.equal(issue.suggestedCall!.params.owner, "net.minecraft.entity.PlayerEntity");
+        assert.equal(issue.suggestedCall!.params.name, "missingField");
         assert.equal(issue.suggestedCall!.params.signatureMode, undefined);
         assert.equal(issue.suggestedCall!.params.version, "1.21");
         assert.equal(issue.suggestedCall!.params.sourceMapping, "mojang");
@@ -125,6 +133,55 @@ test("validateParsedMixin explain mode adds representative guidance and suggeste
   }
 });
 
+test("validateParsedMixin suggests no lookup for a target class the source does not qualify", () => {
+  // Without an import the written simple name is all the source says, and a
+  // lookup by that name answers not found even for a class that exists.
+  const cases: Array<{ name: string; parsed: ParsedMixin; targetMembers: Map<string, ResolvedTargetMembers>; kind: string }> = [
+    {
+      name: "target-not-found",
+      parsed: makeParsedMixin({ targets: [{ className: "MissingClass" }] }),
+      targetMembers: new Map<string, ResolvedTargetMembers>(),
+      kind: "target-not-found"
+    },
+    {
+      name: "method-not-found",
+      parsed: makeParsedMixin({ injections: [{ annotation: "Inject", method: "missing", line: 5 }] }),
+      targetMembers: new Map([["PlayerEntity", makeTargetMembers("PlayerEntity", { methods: ["tick"] })]]),
+      kind: "method-not-found"
+    },
+    {
+      name: "field-not-found",
+      parsed: makeParsedMixin({ shadows: [{ kind: "field", name: "missingField", line: 5 }] }),
+      targetMembers: new Map([["PlayerEntity", makeTargetMembers("PlayerEntity", { fields: ["health"] })]]),
+      kind: "field-not-found"
+    },
+    {
+      name: "nested class of an unimported outer class",
+      parsed: makeParsedMixin({ targets: [{ className: "Outer.Inner" }] }),
+      targetMembers: new Map<string, ResolvedTargetMembers>(),
+      kind: "target-not-found"
+    }
+  ];
+  for (const testCase of cases) {
+    const result = validateParsedMixin(testCase.parsed, testCase.targetMembers, [], makeProvenance(), undefined, undefined, true);
+    assert.equal(result.issues.length, 1, testCase.name);
+    assert.equal(result.issues[0].kind, testCase.kind, testCase.name);
+    assert.ok(result.issues[0].explanation, `${testCase.name}: the issue is still explained`);
+    assert.equal(result.issues[0].suggestedCall, undefined, testCase.name);
+  }
+
+  const nested = validateParsedMixin(
+    makeParsedMixin({ targets: [{ className: "Outer.Inner" }], imports: new Map([["Outer", "net.minecraft.Outer"]]) }),
+    new Map<string, ResolvedTargetMembers>(),
+    [],
+    makeProvenance(),
+    undefined,
+    undefined,
+    true
+  );
+  assert.equal(nested.issues[0].suggestedCall?.params.name, "net.minecraft.Outer$Inner", "a nested class of an imported class is qualified");
+});
+
 test("validateParsedMixin explain mode filters suggestedCall context by target tool schema", () => {
   const cases: Array<{
     name: string;
@@ -141,7 +198,7 @@ test("validateParsedMixin explain mode filters suggestedCall context by target t
   }> = [
     {
       name: "check-symbol-exists drops unsupported context fields",
-      parsed: makeParsedMixin({ targets: [{ className: "MissingClass" }] }),
+      parsed: makeParsedMixin({ targets: [{ className: "net.minecraft.MissingClass" }] }),
       targetMembers: new Map<string, ResolvedTargetMembers>(),
       provenance: makeProvenance(),
       validationContext: {
@@ -163,7 +220,8 @@ test("validateParsedMixin explain mode filters suggestedCall context by target t
     {
       name: "get-class-source keeps supported context fields",
       parsed: makeParsedMixin({
-        injections: [{ annotation: "Inject", method: "missing", line: 5 }]
+        injections: [{ annotation: "Inject", method: "missing", line: 5 }],
+        imports: new Map([["PlayerEntity", "net.minecraft.entity.PlayerEntity"]])
       }),
       targetMembers: new Map<string, ResolvedTargetMembers>([
         ["PlayerEntity", makeTargetMembers("PlayerEntity", { methods: ["tick"] })]
