@@ -300,11 +300,17 @@ test("resolveArtifact collects the runtime-jar proof without opening the archive
   assert.equal(provenOpens, 2, "reading version.json must ride the existing archive walk, not a separate open");
 
   // The subject-scan stage alone: one open, and that walk already carries the proof.
+  // A jar not inspected before, since an unchanged one is answered from memory.
+  const scanRoot = await mkdtemp(join(tmpdir(), "unobf-jar-open-count-scan-"));
+  const scanJar = await writeRuntimeJar(scanRoot, {
+    "version.json": JSON.stringify({ id: "26.2" }),
+    [SHARED_CONSTANTS]: CLASS_BYTES
+  });
   __resetZipOpenCount();
   let opensWhenScanned: number | undefined;
   let scan: JavaSourceScan | undefined;
   await resolveSourceTarget(
-    { kind: "jar", value: provenJar },
+    { kind: "jar", value: scanJar },
     {
       allowDecompile: true,
       onSubjectJarScanned: (subjectScan) => {
@@ -312,7 +318,7 @@ test("resolveArtifact collects the runtime-jar proof without opening the archive
         scan = subjectScan;
       }
     },
-    buildTestConfig(provenRoot)
+    buildTestConfig(scanRoot)
   );
   assert.equal(opensWhenScanned, 1);
   assert.equal(scan?.hasJavaSources, false);

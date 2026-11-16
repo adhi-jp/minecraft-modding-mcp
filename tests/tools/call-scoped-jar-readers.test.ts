@@ -15,7 +15,7 @@ import { z } from "zod";
 import { __getOpenZipHandleCount, __getZipOpenCount } from "../../src/source-jar-reader.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
-import { memberListSpec } from "../../src/tools/families/source.ts";
+import { memberListSpec, sourceReadSpec } from "../../src/tools/families/source.ts";
 import { symbolCheckSpec } from "../../src/tools/families/symbol.ts";
 import { mixinValidateSpec } from "../../src/tools/families/validation.ts";
 import { runCatalogTool } from "../../src/tools/runner.ts";
@@ -211,6 +211,100 @@ test("a call that fails while a sibling read is in flight lets the read finish a
   assert.equal(envelope.error?.code, "ERR_INTERNAL");
   assert.equal(__getOpenZipHandleCount(), 0);
   assert.deepEqual((await sibling).fields.map((field) => field.name), ["field0"]);
+});
+
+/**
+ * A service whose artifact holds the sources of Gen0..Gen5 only, and whose
+ * binary fallback (counted) resolves to a decompiled artifact that also holds
+ * Gen10 and Gen11. The fallback answers after a pause, so classes read at the
+ * same time overlap while it is pending.
+ */
+function serviceWithBinaryFallback(): { service: SourceService; artifactId: string; fallbackCalls: () => number } {
+  const { service, artifactId } = artifactService(runtimeJar);
+  const fallbackId = `${artifactId}-decompiled`;
+  const extraFiles = [10, 11].map((index) => ({
+    filePath: `${internalName(index)}.java`,
+    content: `package net.minecraft.gen;\n\npublic class Gen${index} {\n  public int decompiled;\n}\n`
+  }));
+  const provenance = {
+    target: { kind: "jar", value: runtimeJar },
+    resolvedAt: "2026-11-16",
+    resolvedFrom: { origin: "decompiled", binaryJarPath: runtimeJar },
+    transformChain: []
+  };
+  seedIndexedArtifact(service, {
+    artifactId: fallbackId,
+    origin: "decompiled",
+    requestedMapping: "obfuscated",
+    mappingApplied: "obfuscated",
+    qualityFlags: ["decompiled"],
+    version: "1.21.10",
+    binaryJarPath: runtimeJar,
+    isDecompiled: true,
+    files: extraFiles,
+    symbols: extraFiles.map((file, offset) => ({
+      filePath: file.filePath,
+      symbolKind: "class",
+      symbolName: `Gen${10 + offset}`,
+      qualifiedName: fqnOf(10 + offset),
+      line: 3
+    })),
+    provenance
+  });
+  let calls = 0;
+  (service as unknown as { resolveBinaryFallbackArtifact: unknown }).resolveBinaryFallbackArtifact = async () => {
+    calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return {
+      artifactId: fallbackId,
+      artifactSignature: "decompiled-signature",
+      origin: "decompiled" as const,
+      binaryJarPath: runtimeJar,
+      version: "1.21.10",
+      requestedMapping: "obfuscated" as const,
+      mappingApplied: "obfuscated" as const,
+      provenance,
+      qualityFlags: ["decompiled", "binary-fallback"],
+      isDecompiled: true,
+      resolvedAt: "2026-11-16"
+    };
+  };
+  return { service, artifactId, fallbackCalls: () => calls };
+}
+
+test("source-read resolves the binary fallback once for every class missing from the sources", async () => {
+  await buildRuntimeJar(runtimeJar);
+  const { service, artifactId, fallbackCalls } = serviceWithBinaryFallback();
+  const classes = [fqnOf(10), fqnOf(0), "net.minecraft.gen.Absent", fqnOf(11), fqnOf(1)];
+  const envelope = await run(
+    sourceReadSpec,
+    { target: { kind: "artifact", artifactId }, classes, mode: "full" },
+    service
+  );
+  assert.equal(envelope.error, undefined, JSON.stringify(envelope.error));
+  assert.equal(fallbackCalls(), 1);
+  const items = envelope.result!.items as Array<{ className: string; status: string; sourceText?: string }>;
+  assert.deepEqual(items.map((item) => item.status), ["ok", "ok", "not_found", "ok", "ok"]);
+  // Each missing class reads the fallback; each present class still reads its own source.
+  assert.match(items[0]!.sourceText!, /public int decompiled;/);
+  assert.match(items[1]!.sourceText!, /public int field0;/);
+  assert.match(items[3]!.sourceText!, /public int decompiled;/);
+  assert.match(items[4]!.sourceText!, /public int field0;/);
+  const warnings = JSON.stringify(envelope.meta.warnings ?? []);
+  for (const className of [fqnOf(10), fqnOf(11)]) {
+    assert.ok(warnings.includes(`source coverage for \\"${className}\\" was incomplete`), `${className} warns on its own: ${warnings}`);
+  }
+  assert.ok(!warnings.includes(`source coverage for \\"${fqnOf(0)}\\"`), warnings);
+});
+
+test("outside a catalog call every class resolves the binary fallback on its own", async () => {
+  await buildRuntimeJar(runtimeJar);
+  const { service, artifactId, fallbackCalls } = serviceWithBinaryFallback();
+  for (const className of [fqnOf(10), fqnOf(11)]) {
+    const output = await service.getClassSource({ artifactId, className, mode: "full" });
+    assert.match(output.sourceText, /public int decompiled;/);
+  }
+  assert.equal(fallbackCalls(), 2);
 });
 
 test("a jar rewritten between two calls is read fresh by the second", async () => {

@@ -1,3 +1,4 @@
+import { shareWithinCall } from "../call-scope.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { type AppError, ERROR_CODES, createError, isAppError } from "../errors.js";
 import type {
@@ -1363,7 +1364,7 @@ export async function getClassSource(
       return false;
     }
 
-    const fallbackResolved = await svc.resolveBinaryFallbackArtifact({
+    const fallbackInput = {
       binaryJarPath: normalizedBinaryJarPath,
       version,
       coordinate,
@@ -1420,7 +1421,14 @@ export async function getClassSource(
       outerArtifactId: shellArtifactId,
       inventory,
       className: lookupClassName
-    });
+    };
+    // Every class of a batch read that misses its source asks for the same
+    // resolution; within one call it runs once, and each class still applies
+    // the outcome to its own state below.
+    const fallbackResolved = await shareWithinCall(
+      `binary-fallback\u0000${JSON.stringify(fallbackInput)}`,
+      () => svc.resolveBinaryFallbackArtifact(fallbackInput)
+    );
     if (!match) {
       return false;
     }

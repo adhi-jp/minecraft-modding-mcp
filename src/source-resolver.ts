@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
 
@@ -120,7 +121,78 @@ async function scanSubjectJarForJavaSources(jarPath: string): Promise<JavaSource
   if (!hasExistingJar(jarPath)) {
     return { hasJavaSources: false };
   }
-  return await scanJarForJavaSources(jarPath);
+  return await rememberedJarInspection(javaSourceScans, jarPath, scanJarForJavaSources);
+}
+
+/**
+ * Jars a resolve inspects remembered per file: every call whose target is not
+ * a reused artifact id resolves its jar again, and each inspection walks the
+ * whole central directory (about 130 ms on a Minecraft-sized jar) to learn
+ * something that cannot change while the file does not.
+ *
+ * An observation is served only while the file still has the size, mtime,
+ * inode and ctime it had when the walk started (ctime is in the stamp because
+ * a write moves it and `utimes` cannot put it back). The stamp is taken before
+ * the walk, so bytes replaced during a walk are recorded against a stamp they
+ * no longer have and are walked again on the next call. What this cannot see:
+ * a replacement that keeps size, mtime and inode on a file system that does
+ * not advance ctime on a write. Nothing is persisted and no file stays open.
+ */
+const MAX_REMEMBERED_JAR_INSPECTIONS = 32;
+
+interface RememberedJarInspection<T> {
+  stamp: string;
+  observation: Promise<T>;
+}
+
+type JarInspectionMemo<T> = Map<string, RememberedJarInspection<T>>;
+
+const javaSourceScans: JarInspectionMemo<JavaSourceScan> = new Map();
+const jarArchiveObservations: JarInspectionMemo<JarArchiveObservation | undefined> = new Map();
+
+function jarFileStamp(jarPath: string): string | undefined {
+  try {
+    const stats = statSync(jarPath);
+    return `${stats.size}:${stats.mtimeMs}:${stats.ino}:${stats.ctimeMs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The result of `inspect` on `jarPath`, from memory while the file is
+ * unchanged. Concurrent requests for an unchanged file share one walk; a walk
+ * that fails is forgotten, so its error reaches every caller that shared it
+ * and the next call walks again.
+ */
+function rememberedJarInspection<T>(
+  memo: JarInspectionMemo<T>,
+  jarPath: string,
+  inspect: (jarPath: string) => Promise<T>
+): Promise<T> {
+  const key = resolvePath(jarPath);
+  const stamp = jarFileStamp(key);
+  if (stamp === undefined) {
+    return inspect(jarPath);
+  }
+  const remembered = memo.get(key);
+  if (remembered !== undefined) {
+    memo.delete(key);
+    if (remembered.stamp === stamp) {
+      memo.set(key, remembered);
+      return remembered.observation;
+    }
+  }
+  const entry: RememberedJarInspection<T> = { stamp, observation: inspect(jarPath) };
+  memo.set(key, entry);
+  if (memo.size > MAX_REMEMBERED_JAR_INSPECTIONS) {
+    const oldest = memo.keys().next().value as string;
+    memo.delete(oldest);
+  }
+  entry.observation.catch(() => {
+    if (memo.get(key) === entry) memo.delete(key);
+  });
+  return entry.observation;
 }
 
 function resolveExactJarSourceCandidate(inputJarPath: string): string {
@@ -382,6 +454,16 @@ interface BinaryJarArchive {
  * metadata alone - no entry is opened, read or inflated at any point.
  */
 async function inspectJarArchive(jarPath: string): Promise<BinaryJarArchive | undefined> {
+  const observation = await rememberedJarInspection(jarArchiveObservations, jarPath, walkJarArchive);
+  return observation ? { jarPath, hasClassEntries: observation.hasClassEntries } : undefined;
+}
+
+/** What {@link inspectJarArchive} learns from the walk; `undefined` when no entry is admitted. */
+interface JarArchiveObservation {
+  hasClassEntries: boolean;
+}
+
+async function walkJarArchive(jarPath: string): Promise<JarArchiveObservation | undefined> {
   let sawEntry = false;
   let sawClassEntry = false;
   await hasAnyJarEntry(jarPath, (entryPath) => {
@@ -396,7 +478,7 @@ async function inspectJarArchive(jarPath: string): Promise<BinaryJarArchive | un
     return true;
   });
 
-  return sawEntry ? { jarPath, hasClassEntries: sawClassEntry } : undefined;
+  return sawEntry ? { hasClassEntries: sawClassEntry } : undefined;
 }
 
 /**

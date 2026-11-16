@@ -113,6 +113,8 @@ async function useOwnReader<T>(jarPath: string, task: (reader: JarEntryReader) =
 export class CallScope {
   private readonly collected: CallScopeWarning[] = [];
   readonly jarReaders = new JarReaderPool();
+  /** Work started once per call and awaited by every part of it that asks, by key. */
+  readonly sharedWork = new Map<string, Promise<unknown>>();
 
   /** Warnings registered so far, in registration order. */
   get warnings(): readonly CallScopeWarning[] {
@@ -165,4 +167,22 @@ export function withJarEntryReader<T>(
 ): Promise<T> {
   const scope = storage.getStore();
   return scope !== undefined ? scope.jarReaders.use(jarPath, identity, task) : useOwnReader(jarPath, task);
+}
+
+/**
+ * Inside a call, the outcome of the first `task` started under `key`, which
+ * every later request for the same key in that call awaits instead of
+ * starting its own; outside a call, `task` itself. The key must name
+ * everything the outcome depends on, and the outcome is shared as it is, so
+ * nobody may change it.
+ */
+export function shareWithinCall<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const scope = storage.getStore();
+  if (scope === undefined) return task();
+  let shared = scope.sharedWork.get(key) as Promise<T> | undefined;
+  if (shared === undefined) {
+    shared = task();
+    scope.sharedWork.set(key, shared);
+  }
+  return shared;
 }
