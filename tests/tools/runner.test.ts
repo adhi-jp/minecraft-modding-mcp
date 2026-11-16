@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 
+import type { ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 import { buildSuggestedCall } from "../../src/build-suggested-call.ts";
@@ -567,7 +568,7 @@ test("catalog calls are counted in the per-tool runtime metrics, successes and f
   assert.equal(countOf(), before + 3);
 });
 
-test("heavy catalog calls share the 8.x tools' heavy-tool gate and light calls bypass it", async () => {
+test("heavy catalog calls share the 8.x tools' heavy-tool gate: 8.x calls keep their two-call queue, catalog calls wait, light calls bypass it", async () => {
   const runtime: CatalogRuntime = {
     heavyGate: heavyToolExecutionGate,
     isHeavy: (tool) => tool === "probe-heavy",
@@ -594,26 +595,32 @@ test("heavy catalog calls share the 8.x tools' heavy-tool gate and light calls b
     name: "probe-light",
     handler: async () => ({ result: { light: true } })
   };
-  // One running and two queued fill the shared gate (1 running, queue 2).
+  // One running and two waiting: the most an 8.x heavy call is admitted behind.
   const held = [1, 2, 3].map(() => runCatalogTool(blockingSpec, {}, runtime));
   await new Promise((resolve) => setTimeout(resolve, 20));
 
   const eightX = envelopeOf(await session.callTool("get-registry-data", { version: "1.21.10" }));
-  assert.equal(eightX.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "an 8.x heavy call overflows the shared queue");
+  assert.equal(eightX.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "an 8.x heavy call overflows behind two waiting calls");
+  assert.equal(eightX.envelope.error?.detail, 'Heavy tool queue is full; "get-registry-data" was not started.');
+  assert.match(String(eightX.envelope.error?.hints?.[0]), /^Retry after the current heavy analysis request completes\./);
 
-  const overflow = await runCatalogTool(blockingSpec, {}, runtime);
-  const overflowEnvelope = overflow.structuredContent as Envelope;
-  assert.equal(overflowEnvelope.error?.code, "ERR_LIMIT_EXCEEDED", "a fourth heavy catalog call overflows too");
-  assert.equal(JSON.stringify(overflowEnvelope).includes("batch-mappings"), false);
+  // A catalog heavy call is admitted to the same queue and waits its turn.
+  let fourthAnswered = false;
+  const fourth = runCatalogTool(blockingSpec, {}, runtime).then((reply) => {
+    fourthAnswered = true;
+    return reply;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(fourthAnswered, false, "a fourth heavy catalog call waits instead of overflowing");
 
-  // While the gate is still saturated, a light call runs at once instead of overflowing.
+  // While the gate is busy, a light call runs at once.
   const light = await runCatalogTool(lightSpec, {}, runtime);
   assert.deepEqual((light.structuredContent as Envelope).result, { light: true }, "a non-heavy call bypasses the gate");
   const lightThroughServer = await call({ scenario: "ok" });
   assert.equal(lightThroughServer.isError, false, "a non-heavy catalog tool on the server bypasses the gate");
 
   release();
-  for (const reply of await Promise.all(held)) {
+  for (const reply of await Promise.all([...held, fourth])) {
     assert.deepEqual((reply.structuredContent as Envelope).result, { done: true });
   }
 });
@@ -774,4 +781,137 @@ test("a call queued behind a heavy call collects its warnings in its own scope",
   assert.deepEqual(((await first).structuredContent as Envelope).meta.warnings, [versionMismatch("1.21.4", "1.21.3")]);
   assert.deepEqual(((await queued).structuredContent as Envelope).meta.warnings, [versionMismatch("1.21.6", "1.21.5")]);
   assert.equal(((await queuedExact).structuredContent as Envelope).meta.warnings, undefined);
+});
+
+/** A heavy probe on its own gate whose handler logs when each numbered call starts and ends. */
+function numberedHeavyProbe(gate: ToolExecutionGate) {
+  const events: string[] = [];
+  let release!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const runtime: CatalogRuntime = {
+    heavyGate: gate,
+    isHeavy: (tool) => tool === "probe-heavy",
+    recordToolCall: () => {},
+    sqlitePath: process.env.MCP_SQLITE_PATH!,
+    services: {} as CatalogServices
+  };
+  const spec: CatalogToolSpec<{ n: number }> = {
+    ...(probeSpec as unknown as CatalogToolSpec<{ n: number }>),
+    name: "probe-heavy",
+    inputSchema: z.strictObject({ n: z.number().int() }),
+    examples: [{ n: 0 }],
+    handler: async ({ n }) => {
+      events.push(`start ${n}`);
+      if (n === 0) {
+        await opened;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      events.push(`end ${n}`);
+      return { result: { n } };
+    }
+  };
+  return {
+    events,
+    release,
+    run: (n: number, serverContext?: ServerContext) => runCatalogTool(spec, { n }, runtime, serverContext)
+  };
+}
+
+/** The reply when it arrives within `ms`; undefined when it is still pending. */
+async function answeredWithin<T>(reply: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const answered = await Promise.race([
+    reply,
+    new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), ms);
+    })
+  ]);
+  clearTimeout(timer);
+  return answered;
+}
+
+function cancellableContext(): { controller: AbortController; context: ServerContext } {
+  const controller = new AbortController();
+  return { controller, context: { mcpReq: { signal: controller.signal } } as unknown as ServerContext };
+}
+
+test("six heavy catalog calls sent at once all succeed, one at a time, in the order they were sent", async () => {
+  const probe = numberedHeavyProbe(new ToolExecutionGate());
+  const replies = [0, 1, 2, 3, 4, 5].map((n) => probe.run(n));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  probe.release();
+  const results = (await Promise.all(replies)).map((reply) => reply.structuredContent as Envelope);
+  assert.deepEqual(
+    results.map((envelope) => envelope.error?.code ?? envelope.result),
+    [0, 1, 2, 3, 4, 5].map((n) => ({ n }))
+  );
+  assert.deepEqual(
+    probe.events,
+    [0, 1, 2, 3, 4, 5].flatMap((n) => [`start ${n}`, `end ${n}`]),
+    "each call starts after the one before it ended"
+  );
+});
+
+test("a heavy catalog call behind 32 waiting calls is refused with a hint to wait for the replies already sent", async () => {
+  const probe = numberedHeavyProbe(new ToolExecutionGate());
+  const admitted = Array.from({ length: 33 }, (_, n) => probe.run(n));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const refused = await probe.run(33);
+  const envelope = refused.structuredContent as Envelope;
+  assert.equal(refused.isError, true);
+  assert.equal(envelope.error?.code, "ERR_LIMIT_EXCEEDED");
+  assert.equal(envelope.error?.detail, 'Heavy tool queue is full; "probe-heavy" was not started.');
+  assert.deepEqual(envelope.error?.hints, [
+    "32 heavy calls are already waiting. Wait for the replies to the heavy calls you have already sent before sending more; up to 32 wait their turn instead of failing."
+  ]);
+  assert.doesNotMatch(JSON.stringify(envelope), ALIAS_NAME_PATTERN);
+
+  probe.release();
+  const results = await Promise.all(admitted);
+  assert.equal(results.filter((reply) => reply.isError === true).length, 0, "the 33 admitted calls all ran");
+});
+
+test("a waiting heavy catalog call whose request is cancelled never runs, and the calls behind it still run", async () => {
+  const probe = numberedHeavyProbe(new ToolExecutionGate());
+  const cancelled = cancellableContext();
+  const first = probe.run(0);
+  const second = probe.run(1, cancelled.context);
+  const third = probe.run(2, cancellableContext().context);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  cancelled.controller.abort();
+  const cancelledReply = await answeredWithin(second, 2_000);
+  if (cancelledReply === undefined) {
+    probe.release();
+    await Promise.all([first, second, third]);
+    assert.fail("the cancelled call is answered before the running call ends");
+  }
+  assert.equal(cancelledReply.isError, true);
+  assert.match(String((cancelledReply.structuredContent as Envelope).error?.detail), /cancelled/);
+
+  probe.release();
+  const replies = await Promise.all([first, third]);
+  assert.deepEqual(replies.map((reply) => (reply.structuredContent as Envelope).result), [{ n: 0 }, { n: 2 }]);
+  assert.deepEqual(probe.events, ["start 0", "end 0", "start 2", "end 2"], "the cancelled call's handler never ran");
+});
+
+test("a heavy catalog call whose request was cancelled before it had to wait is not queued", async () => {
+  const probe = numberedHeavyProbe(new ToolExecutionGate());
+  const first = probe.run(0);
+  const cancelled = cancellableContext();
+  cancelled.controller.abort();
+  const pending = probe.run(1, cancelled.context);
+  const reply = await answeredWithin(pending, 2_000);
+  if (reply === undefined) {
+    probe.release();
+    await Promise.all([first, pending]);
+    assert.fail("an already-cancelled call is answered at once instead of waiting");
+  }
+  assert.equal(reply.isError, true);
+  probe.release();
+  await first;
+  assert.deepEqual(probe.events, ["start 0", "end 0"]);
 });

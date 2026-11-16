@@ -394,9 +394,7 @@ test("the catalog tools behind the shared heavy-tool gate match an independent o
   // listed independently of the inventory.
   assert.deepEqual([...CATALOG_HEAVY_TOOL_NAMES].sort(), [
     "class-diff",
-    "class-mappings",
     "registry-read",
-    "symbol-map",
     "symbol-trace",
     "version-compare"
   ]);

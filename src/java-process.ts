@@ -14,6 +14,21 @@ export const JAVA_PROCESS_KILL_GRACE_MS = 3_000;
 let javaAvailabilitySpawn: typeof spawn = spawn;
 let javaAvailabilityPromise: Promise<void> | undefined;
 
+// One Java subprocess runs at a time process-wide: a decompile of a Minecraft
+// jar alone takes gigabytes of memory and most cores, so a second one at the
+// same moment finishes no sooner and can exhaust the machine. Each request
+// waits for the request queued before it to give the slot back.
+let javaProcessSlot: Promise<void> = Promise.resolve();
+
+function takeJavaProcessSlot(): Promise<() => void> {
+  const previousHolder = javaProcessSlot;
+  let giveBack!: () => void;
+  javaProcessSlot = new Promise<void>((resolve) => {
+    giveBack = resolve;
+  });
+  return previousHolder.then(() => giveBack);
+}
+
 export interface JavaProcessOptions {
   jarPath: string;
   args: string[];
@@ -117,7 +132,23 @@ export function resetJavaAvailabilityCacheForTests(
   javaAvailabilitySpawn = spawnHook;
 }
 
-export function runJavaProcess(options: JavaProcessOptions): Promise<JavaProcessResult> {
+export async function runJavaProcess(options: JavaProcessOptions): Promise<JavaProcessResult> {
+  const giveSlotBack = await takeJavaProcessSlot();
+  try {
+    return startJavaProcess(options, giveSlotBack);
+  } catch (error) {
+    giveSlotBack();
+    throw error;
+  }
+}
+
+/**
+ * Spawns the process that holds the Java slot. The slot is given back when
+ * the child has exited (`close`), or when it never started (`error` without
+ * a pid) — not when the timeout rejects, because a timed-out JVM is still
+ * running until the kill lands.
+ */
+function startJavaProcess(options: JavaProcessOptions, giveSlotBack: () => void): Promise<JavaProcessResult> {
   const {
     jarPath,
     args,
@@ -137,9 +168,15 @@ export function runJavaProcess(options: JavaProcessOptions): Promise<JavaProcess
   const spawnArgs = [...jvmArgs, "-jar", normalizedJar, ...processedArgs];
 
   return new Promise((resolve, reject) => {
-    const proc = spawn("java", spawnArgs, {
-      stdio: ["ignore", "pipe", "pipe"]
-    });
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn("java", spawnArgs, {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch (error) {
+      giveSlotBack();
+      throw error;
+    }
 
     let stdout = "";
     let stderr = "";
@@ -178,6 +215,9 @@ export function runJavaProcess(options: JavaProcessOptions): Promise<JavaProcess
     proc.once("error", (error) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      if (proc.pid === undefined) {
+        giveSlotBack();
+      }
       reject(
         createError({
           code: ERROR_CODES.JAVA_PROCESS_FAILED,
@@ -193,6 +233,7 @@ export function runJavaProcess(options: JavaProcessOptions): Promise<JavaProcess
     proc.once("close", (code) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      giveSlotBack();
       resolve({
         exitCode: code ?? -1,
         stdoutTail: limitStdio(stdout),

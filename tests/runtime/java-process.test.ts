@@ -464,3 +464,118 @@ test("normalizeArgs handles empty array and empty string entries safely", () => 
   // Empty string is not an option arg and not absolute → passed through unchanged.
   assert.deepEqual(normalizeArgs([""]), [""]);
 });
+
+/**
+ * Installs a fake `java` on PATH that logs `start <label>` and `end <label>`
+ * lines. Its program arguments (after `-jar <jar>`) are the label, how long it
+ * runs, and how long it keeps running after SIGTERM before it exits.
+ */
+async function installLoggingFakeJava(): Promise<{ binDir: string; logPath: string; events: () => string[] }> {
+  const root = await mkdtemp(join(tmpdir(), "java-process-slot-"));
+  const binDir = join(root, "bin");
+  const logPath = join(root, "events.log");
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(logPath, "", "utf8");
+  writeFileSync(
+    join(binDir, "java"),
+    `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const [label, runMs, termDelayMs] = process.argv.slice(4);
+const log = (event) => appendFileSync(${JSON.stringify(logPath)}, event + " " + label + "\\n");
+log("start");
+process.on("SIGTERM", () => {
+  setTimeout(() => {
+    log("end");
+    process.exit(143);
+  }, Number(termDelayMs));
+});
+setTimeout(() => {
+  log("end");
+  process.exit(0);
+}, Number(runMs));
+`,
+    "utf8"
+  );
+  chmodSync(join(binDir, "java"), 0o755);
+  return {
+    binDir,
+    logPath,
+    events: () => readFileSync(logPath, "utf8").split("\n").filter((line) => line.length > 0)
+  };
+}
+
+test("runJavaProcess runs one Java process at a time and starts the next once the first has exited", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const fake = await installLoggingFakeJava();
+  const originalPath = process.env.PATH ?? "";
+  process.env.PATH = `${fake.binDir}${delimiter}${originalPath}`;
+  try {
+    const results = await Promise.all([
+      runJavaProcess({ jarPath: "/tmp/tool.jar", args: ["first", "300", "0"], timeoutMs: 10_000 }),
+      runJavaProcess({ jarPath: "/tmp/tool.jar", args: ["second", "300", "0"], timeoutMs: 10_000 })
+    ]);
+    assert.deepEqual(results.map((result) => result.exitCode), [0, 0]);
+    assert.deepEqual(fake.events(), ["start first", "end first", "start second", "end second"]);
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});
+
+test("runJavaProcess gives the Java slot back after a failed start", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const fake = await installLoggingFakeJava();
+  const emptyBin = join(fake.binDir, "..", "empty-bin");
+  mkdirSync(emptyBin, { recursive: true });
+  const originalPath = process.env.PATH ?? "";
+  try {
+    process.env.PATH = emptyBin;
+    await assert.rejects(
+      () => runJavaProcess({ jarPath: "/tmp/tool.jar", args: [], timeoutMs: 2_000 }),
+      expectAppErrorCode(ERROR_CODES.JAVA_PROCESS_FAILED)
+    );
+
+    process.env.PATH = `${fake.binDir}${delimiter}${originalPath}`;
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      runJavaProcess({ jarPath: "/tmp/tool.jar", args: ["after", "50", "0"], timeoutMs: 5_000 }),
+      new Promise<"stuck">((resolve) => {
+        timer = setTimeout(() => resolve("stuck"), 5_000);
+      })
+    ]);
+    clearTimeout(timer);
+    assert.notEqual(outcome, "stuck", "a failed start must not keep the Java slot");
+    assert.deepEqual(fake.events(), ["start after", "end after"]);
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});
+
+test("runJavaProcess keeps the Java slot until a timed-out process has exited and times the next one from its own start", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const fake = await installLoggingFakeJava();
+  const originalPath = process.env.PATH ?? "";
+  process.env.PATH = `${fake.binDir}${delimiter}${originalPath}`;
+  try {
+    // The first process outlives its 300 ms timeout by 1.5 s after SIGTERM.
+    const timedOut = runJavaProcess({ jarPath: "/tmp/tool.jar", args: ["slow", "30000", "1500"], timeoutMs: 300 });
+    // The second waits about 1.8 s for the slot; its 1.2 s timeout only fits
+    // when it is counted from its own start.
+    const next = runJavaProcess({ jarPath: "/tmp/tool.jar", args: ["next", "100", "0"], timeoutMs: 1_200 });
+
+    await assert.rejects(timedOut, (error: unknown) => {
+      assert.equal((error as { details?: { reason?: string } }).details?.reason, "timeout");
+      return true;
+    });
+    const result = await next;
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(fake.events(), ["start slow", "end slow", "start next", "end next"]);
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});

@@ -141,6 +141,10 @@ export class MappingService {
   private readonly fetchFn: typeof fetch;
   private readonly graphCache = new Map<string, LoadedGraph>();
   private readonly buildLocks = new Map<string, Promise<LoadedGraph>>();
+  // One cold graph build runs at a time across keys: a build holds every
+  // mapping file of its version in memory while it parses. Each new build
+  // waits for the one queued before it to settle.
+  private graphBuildTurn: Promise<void> = Promise.resolve();
   private readonly resolutionCache = new Map<string, { result: FindMappingOutput; cachedAt: number }>();
   private static readonly RESOLUTION_CACHE_MAX = 512;
   private static readonly RESOLUTION_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -1568,7 +1572,9 @@ export class MappingService {
       return existingLock;
     }
 
-    const buildPromise = this.buildGraph(version, priority, mode, effectiveProjectPath, effectiveGradleUserHome);
+    // The lock is registered before the turn is awaited, so a caller for the
+    // same key joins this build instead of queueing a second one.
+    const buildPromise = this.buildGraphInTurn(version, priority, mode, effectiveProjectPath, effectiveGradleUserHome);
     this.buildLocks.set(cacheKey, buildPromise);
     try {
       const built = await buildPromise;
@@ -1581,6 +1587,26 @@ export class MappingService {
       return built;
     } finally {
       this.buildLocks.delete(cacheKey);
+    }
+  }
+
+  private async buildGraphInTurn(
+    version: string,
+    priority: MappingSourcePriority,
+    mode: GraphLoadMode,
+    projectPath?: string,
+    gradleUserHome?: string
+  ): Promise<LoadedGraph> {
+    const previousBuild = this.graphBuildTurn;
+    let giveTurnBack!: () => void;
+    this.graphBuildTurn = new Promise<void>((resolve) => {
+      giveTurnBack = resolve;
+    });
+    await previousBuild;
+    try {
+      return await this.buildGraph(version, priority, mode, projectPath, gradleUserHome);
+    } finally {
+      giveTurnBack();
     }
   }
 

@@ -1572,52 +1572,60 @@ test("class-mappings ignores a cursor from another listing with a cursor-ignored
   assert.ok(other.envelope.result!.rows.length > 0, "the rows start from the first row");
 });
 
-test("heavy catalog tools queue on the server's shared heavy-tool gate with the 8.x heavy tools", async () => {
-  const held = [
-    session.callTool("class-mappings", { version: HELD_VERSION, className: "a.b.C", mapping: "obfuscated" }),
+test("symbol-map and class-mappings answer while heavy calls hold the shared heavy-tool gate, and heavy calls wait in it", async () => {
+  const gate = heavyToolExecutionGate as unknown as { queue: unknown[] };
+  const findMappingOn = (version: string) =>
     session.callTool("find-mapping", {
-      version: HELD_VERSION,
+      version,
       kind: "class",
       name: "a.b.C",
       sourceMapping: "obfuscated",
       targetMapping: "mojang"
-    }),
-    session.callTool("symbol-map", {
-      target: { kind: "version", version: HELD_VERSION },
-      mapping: "obfuscated",
-      toMapping: "mojang",
-      symbols: [{ kind: "class", className: "a.b.C" }]
-    })
-  ];
-  // One call runs (held on the version document) and the other two wait in the queue.
+    });
+  const symbolMapArgs = {
+    target: versionTarget(),
+    mapping: "obfuscated",
+    toMapping: "mojang",
+    symbols: [{ kind: "class", className: "a.b.C" }]
+  };
+  const classMappingsArgs = { version: VERSION, className: "a.b.C", mapping: "obfuscated" };
+  // Warm the graphs first: a cold build takes its turn behind the held one.
+  await catalog("symbol-map", symbolMapArgs);
+  await catalog("class-mappings", classMappingsArgs);
+
+  // An 8.x heavy call runs, held on the version document; two more 8.x heavy calls wait.
+  const held = [findMappingOn(HELD_VERSION)];
   await heldRequested;
-  const queue = (heavyToolExecutionGate as unknown as { queue: unknown[] }).queue;
-  for (let waited = 0; queue.length < 2 && waited < 5_000; waited += 10) {
+  held.push(findMappingOn(VERSION), findMappingOn(VERSION));
+  for (let waited = 0; gate.queue.length < 2 && waited < 5_000; waited += 10) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  assert.equal(queue.length, 2, "the two other heavy calls wait in the shared queue");
+  assert.equal(gate.queue.length, 2, "two 8.x heavy calls wait in the shared queue");
 
-  const fourth = session.callTool("symbol-trace", {
-    symbol: { kind: "method", className: "a.b.C", memberName: "e" },
-    mapping: "obfuscated",
-    fromVersion: OLDER_VERSION,
-    toVersion: VERSION
-  });
-  let timer: NodeJS.Timeout | undefined;
-  const answered = await Promise.race([
-    fourth.then((frame) => envelopeOf(frame)),
-    new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), 5_000);
+  const refused = envelopeOf(await findMappingOn(VERSION));
+  assert.equal(refused.isError, true);
+  assert.equal(refused.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "an 8.x heavy call is refused behind two waiting calls");
+  assert.match(refused.envelope.error?.detail ?? "", /Heavy tool queue is full; "find-mapping" was not started\./);
+
+  // A heavy catalog call is admitted behind the same two and waits its turn.
+  held.push(
+    session.callTool("symbol-trace", {
+      symbol: { kind: "method", className: "a.b.C", memberName: "e" },
+      mapping: "obfuscated",
+      fromVersion: OLDER_VERSION,
+      toVersion: VERSION
     })
-  ]);
-  clearTimeout(timer);
-  assert.ok(answered, "a fourth heavy call is answered at once instead of waiting in the queue");
-  assert.equal(answered.isError, true);
-  assert.equal(answered.envelope.meta.tool, "symbol-trace");
-  assert.equal(answered.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "a fourth heavy call overflows the shared queue");
-  assert.match(answered.envelope.error?.detail ?? "", /"symbol-trace" was not started/);
-  assert.doesNotMatch(answered.text, ALIAS_NAME_PATTERN);
+  );
+  for (let waited = 0; gate.queue.length < 3 && waited < 5_000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(gate.queue.length, 3, "the heavy catalog call waits instead of overflowing");
 
+  // The lookups that are no longer gated answer at once from the warm graph.
+  const mapped = await catalog("symbol-map", symbolMapArgs);
+  assert.equal(mapped.envelope.result!.items![0]!.status, "ok", "symbol-map is not heavy and runs at once");
+  const classRows = await catalog("class-mappings", classMappingsArgs);
+  assert.ok(classRows.envelope.result!.rows.length > 0, "class-mappings is not heavy and runs at once");
   const light = await catalog("symbol-check", {
     target: versionTarget(),
     mapping: "obfuscated",
@@ -1626,9 +1634,8 @@ test("heavy catalog tools queue on the server's shared heavy-tool gate with the 
   assert.equal(light.envelope.result!.items![0]!.status, "ok", "symbol-check is not heavy and runs at once");
 
   releaseHeld();
-  await fourth;
   const replies = (await Promise.all(held)).map(envelopeOf);
   for (const reply of replies) {
-    assert.notEqual(reply.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "the held and queued calls ran");
+    assert.notEqual(reply.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "the held and waiting calls ran");
   }
 });

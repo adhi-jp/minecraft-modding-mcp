@@ -80,7 +80,10 @@ export async function runCatalogTool<TInput>(
     const runHandler = () => runInCallScope(scope, () => spec.handler(input, call));
     const output = await (
       runtime.isHeavy(tool)
-        ? runtime.heavyGate.run(tool, runHandler)
+        ? runtime.heavyGate.run(tool, runHandler, {
+            caller: "catalog",
+            signal: serverContext?.mcpReq?.signal
+          })
         : runHandler()
     );
     const durationMs = Date.now() - startedAt;
