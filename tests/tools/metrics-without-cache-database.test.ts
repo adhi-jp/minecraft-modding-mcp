@@ -2,7 +2,8 @@
  * Counting a tool call does not open the cache database: the NBT tools and
  * cache-manage limited to file-backed kinds leave a database file they do not
  * need untouched, even one the server would back up and recreate on open.
- * `server-metrics` still counts those calls.
+ * `server-metrics` counts those calls and, while nothing has needed the
+ * source service yet, answers without opening the database either.
  *
  * Fixture: a cache database file holding bytes that are not SQLite, which
  * opening it would rename to `source-cache.db.corrupted.<timestamp>` and
@@ -50,7 +51,7 @@ async function call(name: string, args: unknown): Promise<Envelope> {
   return (frame.result as { structuredContent: Envelope }).structuredContent;
 }
 
-test("NBT and file-backed cache-manage calls leave the cache database unopened while their calls are counted", async () => {
+test("NBT, file-backed cache-manage and server-metrics calls leave the cache database unopened while the calls are counted", async () => {
   const decoded = await call("nbt-decode", { nbtBase64: PAYLOAD_BASE64 });
   assert.equal(decoded.error, undefined, JSON.stringify(decoded.error));
   const encoded = await call("nbt-encode", { typedJson: decoded.result!.typedJson });
@@ -61,11 +62,18 @@ test("NBT and file-backed cache-manage calls leave the cache database unopened w
   assert.equal(readFileSync(sqlitePath, "utf8"), NOT_SQLITE, "the database file is untouched");
   assert.deepEqual(readdirSync(cacheDir).filter((name) => name.startsWith("source-cache.db")), ["source-cache.db"], "no backup was made");
 
-  // server-metrics reads the source service, so it opens (and here recreates) the database.
   const metrics = await call("server-metrics", {});
   assert.equal(metrics.error, undefined, JSON.stringify(metrics.error));
-  const calls = JSON.stringify(metrics.result!.metrics);
+  const counts = metrics.result!.metrics.tool_call_counts;
   for (const tool of ["nbt-decode", "nbt-encode", "cache-manage"]) {
-    assert.ok(calls.includes(`"${tool}"`), `${tool} was counted before the service existed: ${calls}`);
+    assert.equal(counts[tool], 1, `${tool} was counted before the service existed: ${JSON.stringify(counts)}`);
   }
+
+  // server-metrics reads the process-wide counters, not the source service.
+  assert.equal(readFileSync(sqlitePath, "utf8"), NOT_SQLITE, "the database file is still untouched");
+  assert.deepEqual(
+    readdirSync(cacheDir).filter((name) => name.startsWith("source-cache.db")),
+    ["source-cache.db"],
+    "server-metrics made no backup and recreated nothing"
+  );
 });

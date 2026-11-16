@@ -212,6 +212,19 @@ function recordToolCallBestEffort(tool: string, durationMs: number): void {
   }
 }
 
+// The catalog's view of the source service. server-metrics reads the
+// process-wide counters while nothing has constructed the service yet, so it
+// never opens, checks or recreates the cache database on its own; once the
+// service exists it answers through it, with the cache statistics it adds.
+const catalogServices = new Proxy({} as SourceService, {
+  get(_target, property, _receiver) {
+    if (property === "getRuntimeMetrics" && sourceServiceInstance === undefined) {
+      return () => runtimeMetrics.snapshot();
+    }
+    return Reflect.get(sourceService, property);
+  }
+});
+
 // Catalog calls share the 8.x tools' heavy-tool gate (one queue protects one
 // machine) and record per-tool call metrics through the same path.
 const catalogRuntime: CatalogRuntime = {
@@ -219,7 +232,7 @@ const catalogRuntime: CatalogRuntime = {
   isHeavy: (tool) => CATALOG_HEAVY_TOOL_NAMES.has(tool),
   recordToolCall: recordToolCallBestEffort,
   sqlitePath: config.sqlitePath,
-  services: sourceService,
+  services: catalogServices,
   config,
   stageEmitterFor: (ctx) => makeStageEmitter(ctx !== undefined ? stageEmitterExtraFromCtx(ctx) : undefined)
 };

@@ -2,7 +2,7 @@
  * The NBT tools and cache-manage answer while the cache database cannot be
  * opened, as their 8.x counterparts do: they read the server's loaded
  * configuration, never the source service, whose construction opens the
- * database.
+ * database. server-metrics answers too, from the process-wide counters.
  *
  * Fixture: a cache database whose `cache_meta.schema_version` is newer than
  * the server supports, so opening it fails with ERR_DB_FAILURE, one cached
@@ -126,4 +126,13 @@ test("mod-remap applies like remap-mod-jar when the database cannot be opened", 
   assert.equal(applied.result!.remap.fromMapping, legacy.result!.fromMapping);
   assert.deepEqual(readFileSync(catalogOutput), readFileSync(legacyOutput), "the written jars are identical");
   assert.deepEqual(fetchedUrls, [], "no network");
+});
+
+test("server-metrics answers with its call counts when the database cannot be opened", async () => {
+  await call("nbt-decode", { nbtBase64: PAYLOAD_BASE64 });
+  const metrics = await call("server-metrics", {});
+  assert.equal(metrics.error, undefined, JSON.stringify(metrics.error));
+  const counts = metrics.result!.metrics.tool_call_counts;
+  assert.ok(counts["nbt-decode"] >= 1, JSON.stringify(counts));
+  assert.ok(counts["file-list"] >= 1, `the failed call is counted too: ${JSON.stringify(counts)}`);
 });
