@@ -43,6 +43,7 @@ import { DETAIL_LEVELS } from "../../src/tools/schemas.ts";
 import { serviceSentenceId, translateToolNamesInText } from "../../src/tools/translation.ts";
 import type { CatalogRuntime, CatalogServices } from "../../src/tools/types.ts";
 import { TEST_MOJANG_CLIENT_MAPPINGS } from "../helpers/mapping-service-fixtures.ts";
+import { extractSymbolsFromSource } from "../../src/symbols/symbol-extractor.ts";
 import { seedIndexedArtifact, type ArtifactSeed } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { startCatalogSession, type CatalogSession, type SessionFrame } from "./catalog-session.ts";
@@ -442,6 +443,55 @@ test("a symbol search reads indexed declarations of every kind with their lines"
       symbol: { symbolKind: "field", symbolName: "STICK", line: 4 }
     }
   ]);
+});
+
+test("a symbol hit names the class that declares it by its binary name", async () => {
+  const filePath = "com/example/Holder.java";
+  const content = [
+    "package com.example;",
+    "",
+    "public class Holder {",
+    "  public int outerCount() { return 0; }",
+    "  public static class Properties {",
+    "    public Properties stacksTo(int n) { return this; }",
+    "    public static class Deep {",
+    "      int depth;",
+    "    }",
+    "  }",
+    "  Runnable task = new Runnable() {",
+    "    public void run() {}",
+    "  };",
+    "}",
+    ""
+  ].join("\n");
+  const { sourceService } = await import("../../src/index.ts");
+  seedIndexedArtifact(sourceService, {
+    artifactId: "search-nested",
+    origin: "local-jar",
+    requestedMapping: "obfuscated",
+    mappingApplied: "obfuscated",
+    qualityFlags: [],
+    files: [{ filePath, content }],
+    // The rows the indexer stores: every row carries the file's top-level class.
+    symbols: extractSymbolsFromSource(filePath, content).map((symbol) => ({ filePath, ...symbol }))
+  });
+  const target = artifactTarget("search-nested");
+  const declaringClass = async (query: string) => {
+    const { envelope } = await search({ target, query, match: "exact" });
+    assert.equal(envelope.result!.hits!.length, 1, query);
+    return envelope.result!.hits![0]!.symbol.qualifiedName as string | undefined;
+  };
+  assert.equal(await declaringClass("Properties"), "com.example.Holder$Properties");
+  assert.equal(await declaringClass("stacksTo"), "com.example.Holder$Properties");
+  assert.equal(await declaringClass("Deep"), "com.example.Holder$Properties$Deep");
+  assert.equal(await declaringClass("depth"), "com.example.Holder$Properties$Deep");
+  assert.equal(await declaringClass("outerCount"), "com.example.Holder");
+  assert.equal(await declaringClass("Holder"), "com.example.Holder");
+  assert.equal(await declaringClass("run"), undefined, "an anonymous class has no name the source states");
+
+  const legacy = (await eightX("search-class-source", { artifactId: "search-nested", query: "Properties", match: "exact" }))
+    .envelope.result!;
+  assert.equal(legacy.hits[0].symbol.qualifiedName, "com.example.Holder", "the 8.x search keeps the file's class");
 });
 
 test("source-search pages with cursor through meta.pagination and a next-page call", async () => {

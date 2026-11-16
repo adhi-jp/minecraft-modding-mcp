@@ -37,7 +37,8 @@ import { remapAndCountMembers, sliceMembersWithLimit, projectMembersForWire, pro
 import { collectDidYouMeanCandidates, fqnOfRow, TYPE_SYMBOL_KINDS, type DidYouMeanCandidate } from "./did-you-mean.js";
 import { matchesMemberPattern } from "./member-pattern.js";
 import { findNestedJarClasses, resolveUniqueNestedJarForClass } from "./nested-jars.js";
-import { extractSymbolsFromSource } from "../symbols/symbol-extractor.js";
+import { stripJavaNoise } from "../symbols/java-lexer.js";
+import { extractSymbolsFromCode, extractSymbolsFromSource } from "../symbols/symbol-extractor.js";
 import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "../page-cursor.js";
 import {
   dedupeQualityFlags,
@@ -47,6 +48,7 @@ import {
   normalizeOptionalString,
   normalizePathStyle
 } from "./shared-utils.js";
+import { hasAnyJarEntry } from "../source-jar-reader.js";
 import { writeSourceToOutputFile } from "../text-truncate.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
 
@@ -720,6 +722,183 @@ function projectDecompiledFallback(fallback: DecompiledFallback, level: MemberPr
 }
 
 /**
+ * A `findClass` request. `classNameForm: "binary"` names every match by its
+ * binary name (`a.b.Outer$Inner`), the form the bytecode tools accept, with
+ * `enclosingClass` the top-level class; a nested type whose binary name the
+ * source does not establish (a local or anonymous-body type) is left out. The
+ * default keeps the dotted source form (`a.b.Outer.Inner`).
+ */
+export type FindClassRequest = FindClassInput & { classNameForm?: "binary" };
+
+/**
+ * The binary class name a declaration of a Java source file belongs to: a
+ * type's own name, or the type that directly declares a field or method.
+ * `topLevelClassName` is the file's top-level type that holds it. Both are
+ * absent when the source does not establish them.
+ */
+export type DeclarationClassName = {
+  symbolKind: string;
+  symbolName: string;
+  line: number;
+  className?: string;
+  topLevelClassName?: string;
+};
+
+const IDENTIFIER_CHARACTER = /[\w$]/;
+
+/** Column of `word` as a whole identifier in `text` at or after `from`, or -1. */
+function identifierColumn(text: string, word: string, from: number): number {
+  for (let at = text.indexOf(word, from); at >= 0; at = text.indexOf(word, at + 1)) {
+    const before = at > 0 ? text[at - 1]! : " ";
+    const after = text[at + word.length] ?? " ";
+    if (!IDENTIFIER_CHARACTER.test(before) && !IDENTIFIER_CHARACTER.test(after)) return at;
+  }
+  return -1;
+}
+
+/**
+ * The binary class names the declarations of one Java source file establish,
+ * one entry per declaration the symbol extractor emits, in its order.
+ *
+ * A type declared at top level is `<packagePrefix><Name>`; a type declared
+ * directly in the body of a type with an established name is `<Outer>$<Name>`.
+ * A type declared anywhere else (in a method body, an initializer, a lambda,
+ * an anonymous class or an enum constant's body) gets a binary name the
+ * compiler chooses (`Outer$1Local`), which the source does not state, so it
+ * and everything inside it stay unnamed. A field or method belongs to the type
+ * whose body directly holds it, and a record component to its record.
+ *
+ * Braces are followed on the noise-stripped text: a type's body is the first
+ * "{" after its name outside parentheses opened since. When a declaration
+ * cannot be placed on its line, nothing in the file is named.
+ */
+export function declarationClassNames(filePath: string, content: string, packagePrefix: string): DeclarationClassName[] {
+  const code = stripJavaNoise(content.split(/\r?\n/));
+  const symbols = extractSymbolsFromCode(filePath, code);
+  const unnamed = symbols.map(({ symbolKind, symbolName, line }) => ({ symbolKind, symbolName, line }));
+  const symbolsByLine = new Map<number, typeof symbols>();
+  for (const symbol of symbols) {
+    const onLine = symbolsByLine.get(symbol.line);
+    if (onLine) onLine.push(symbol);
+    else symbolsByLine.set(symbol.line, [symbol]);
+  }
+
+  type Owner = { className?: string; topLevelClassName?: string };
+  // One entry per open "{": the type whose body it opens, or undefined for any other block.
+  const frames: Array<Owner | undefined> = [];
+  let parenDepth = 0;
+  // A type whose name was read and whose body has not opened yet.
+  let pendingType: (Owner & { parenDepth: number }) | undefined;
+
+  const follow = (text: string, from: number, to: number): void => {
+    for (let column = from; column < to; column += 1) {
+      switch (text[column]) {
+        case "(":
+          parenDepth += 1;
+          break;
+        case ")":
+          parenDepth -= 1;
+          break;
+        case "{":
+          if (pendingType && pendingType.parenDepth === parenDepth) {
+            frames.push({ className: pendingType.className, topLevelClassName: pendingType.topLevelClassName });
+            pendingType = undefined;
+          } else {
+            frames.push(undefined);
+          }
+          break;
+        case "}":
+          frames.pop();
+          break;
+        case ";":
+          if (pendingType && pendingType.parenDepth === parenDepth) pendingType = undefined;
+          break;
+      }
+    }
+  };
+  /** The type whose body directly holds the current position; unnamed unless every enclosing block is a named type body. */
+  const enclosingType = (): Owner => {
+    if (frames.some((frame) => frame?.className === undefined)) return {};
+    return frames.at(-1)!;
+  };
+
+  const named: DeclarationClassName[] = [];
+  for (let index = 0; index < code.length; index += 1) {
+    const text = code[index] ?? "";
+    let column = 0;
+    for (const symbol of symbolsByLine.get(index + 1) ?? []) {
+      const at = identifierColumn(text, symbol.symbolName, column);
+      if (at < 0) return unnamed;
+      follow(text, column, at);
+      column = at;
+      let owner: Owner;
+      if (TYPE_SYMBOL_KINDS.includes(symbol.symbolKind)) {
+        if (frames.length === 0) {
+          const className = `${packagePrefix}${symbol.symbolName}`;
+          owner = { className, topLevelClassName: className };
+        } else {
+          const outer = enclosingType();
+          owner = outer.className !== undefined
+            ? { className: `${outer.className}$${symbol.symbolName}`, topLevelClassName: outer.topLevelClassName }
+            : {};
+        }
+        pendingType = { ...owner, parenDepth };
+      } else {
+        owner = pendingType ?? (frames.length > 0 ? enclosingType() : {});
+      }
+      named.push({
+        symbolKind: symbol.symbolKind,
+        symbolName: symbol.symbolName,
+        line: symbol.line,
+        ...(owner.className !== undefined ? { className: owner.className, topLevelClassName: owner.topLevelClassName } : {})
+      });
+    }
+    follow(text, column, text.length);
+  }
+  return named;
+}
+
+/** The package prefix (`a.b.`, or empty) of a top-level class name. */
+function packagePrefixOf(topLevelClassName: string): string {
+  return topLevelClassName.slice(0, topLevelClassName.lastIndexOf(".") + 1);
+}
+
+/** The binary name the source establishes for the type declared on `line` of an indexed file. */
+function establishedTypeName(
+  svc: SourceService,
+  artifactId: string,
+  filePath: string,
+  packagePrefix: string,
+  type: { symbolName: string; line: number },
+  namesByFile: Map<string, DeclarationClassName[] | undefined>
+): DeclarationClassName | undefined {
+  if (!namesByFile.has(filePath)) {
+    const row = svc.filesRepo.getFileContent(artifactId, filePath);
+    namesByFile.set(filePath, row ? declarationClassNames(filePath, row.content, packagePrefix) : undefined);
+  }
+  return namesByFile.get(filePath)?.find((entry) =>
+    entry.line === type.line &&
+    entry.symbolName === type.symbolName &&
+    TYPE_SYMBOL_KINDS.includes(entry.symbolKind) &&
+    entry.className !== undefined
+  );
+}
+
+/**
+ * A Jar-in-Jar match under its binary name. Its dotted name was made from the
+ * jar entry's binary name by turning each `$` into `.` after the top-level
+ * class, so turning those back restores the entry's name exactly.
+ */
+function nestedJarMatchBinaryName(match: FindClassMatch): FindClassMatch {
+  const enclosing = match.enclosingClass;
+  if (match.nested !== true || enclosing === undefined || !match.qualifiedName.startsWith(`${enclosing}.`)) {
+    return match;
+  }
+  const innerNames = match.qualifiedName.slice(enclosing.length + 1).split(".");
+  return { ...match, qualifiedName: [enclosing, ...innerNames].join("$") };
+}
+
+/**
  * Reconstruct the full nesting chain between a file's top-level type and a
  * type declared two or more levels deeper inside it. The extractor stores
  * only ONE qualifiedName per FILE (the top-level type), so naively
@@ -772,7 +951,8 @@ function resolveNestedTypeChain(
 function findQualifiedClassMatch(
   svc: SourceService,
   artifactId: string,
-  className: string
+  className: string,
+  binaryNames: boolean
 ): FindClassMatch | undefined {
   const filePath = resolveClassFilePath(svc, artifactId, className);
   if (!filePath) return undefined;
@@ -821,6 +1001,25 @@ function findQualifiedClassMatch(
     }
   }
 
+  if (binaryNames) {
+    // The brace ranges above also count a type declared in a method body as
+    // a child; only a member type has the binary name the chain spells.
+    const binaryName = `${packagePrefix}${typeNames.join("$")}`;
+    if (typeNames.length > 1) {
+      const declared = declarationClassNames(filePath, row.content, packagePrefix).find((entry) =>
+        entry.line === selectedSymbol.line && entry.symbolName === selectedSymbol.symbolName
+      );
+      if (declared?.className !== binaryName) return undefined;
+    }
+    return {
+      qualifiedName: binaryName,
+      filePath,
+      line: selectedSymbol.line,
+      symbolKind: selectedSymbol.symbolKind,
+      ...(typeNames.length > 1 ? { nested: true, enclosingClass: `${packagePrefix}${rootSymbol.symbolName}` } : {})
+    };
+  }
+
   return {
     qualifiedName: className,
     filePath,
@@ -832,7 +1031,7 @@ function findQualifiedClassMatch(
   };
 }
 
-export function findClass(svc: SourceService, input: FindClassInput): FindClassOutput {
+export function findClass(svc: SourceService, input: FindClassRequest): FindClassOutput {
   const className = input.className.trim();
   if (!className) {
     throw createError({
@@ -853,9 +1052,10 @@ export function findClass(svc: SourceService, input: FindClassInput): FindClassO
   const limit = Math.max(1, Math.min(input.limit ?? 20, 200));
   const warnings: string[] = [];
   const isQualified = className.includes(".");
+  const binaryNames = input.classNameForm === "binary";
 
   if (isQualified) {
-    const match = findQualifiedClassMatch(svc, artifactId, className);
+    const match = findQualifiedClassMatch(svc, artifactId, className, binaryNames);
     return finishFindClass(svc, {
       artifact,
       artifactId,
@@ -877,10 +1077,27 @@ export function findClass(svc: SourceService, input: FindClassInput): FindClassO
   // returned a qualifiedName that did not contain the searched token at all —
   // feeding match[0] into get-class-source then fetched the wrong class.
   const candidates: FindClassMatch[] = [];
+  const namesByFile = new Map<string, DeclarationClassName[] | undefined>();
   for (const row of result.items) {
     const enclosingQualifiedName = fqnOfRow(row);
     const enclosingSimpleName = enclosingQualifiedName.split(".").at(-1) ?? enclosingQualifiedName;
     const nested = enclosingSimpleName !== row.symbolName;
+    if (binaryNames && nested) {
+      const declared = establishedTypeName(
+        svc, artifactId, row.filePath, packagePrefixOf(enclosingQualifiedName), row, namesByFile
+      );
+      if (!declared) continue;
+      candidates.push({
+        qualifiedName: declared.className!,
+        filePath: row.filePath,
+        line: row.line,
+        symbolKind: row.symbolKind,
+        ...(declared.className !== declared.topLevelClassName
+          ? { nested: true, enclosingClass: declared.topLevelClassName }
+          : {})
+      });
+      continue;
+    }
     let qualifiedName = nested ? `${enclosingQualifiedName}.${row.symbolName}` : enclosingQualifiedName;
     if (nested) {
       // The formula above assumes exactly one level of nesting. When the type
@@ -989,7 +1206,7 @@ function finishFindClass(
 
 export async function findClassIncludingNested(
   svc: SourceService,
-  input: FindClassInput
+  input: FindClassRequest
 ): Promise<FindClassOutput> {
   const indexed = findClass(svc, input);
   if (indexed.total > 0) {
@@ -1017,10 +1234,58 @@ export async function findClassIncludingNested(
     limit
   });
   return {
-    matches,
+    matches: input.classNameForm === "binary" ? matches.map(nestedJarMatchBinaryName) : matches,
     total: matches.length,
     warnings: indexed.warnings
   };
+}
+
+/**
+ * A class whose source was not found but whose bytecode is in the binary jar
+ * the declined fallback would have decompiled is not missing: this call
+ * declined the decompilation its source needs. The error says so and names
+ * the calls that succeed: the same read with decompilation allowed, and the
+ * bytecode member listing, which needs none.
+ */
+async function throwIfDecompileDeclined(
+  binaryJarPath: string | undefined,
+  input: { artifactId: string; className: string; lookupClassName: string; mode: SourceMode }
+): Promise<void> {
+  if (binaryJarPath === undefined) {
+    return;
+  }
+  const classEntry = `${input.lookupClassName.replaceAll(".", "/")}.class`;
+  let inBinaryJar: boolean;
+  try {
+    inBinaryJar = await hasAnyJarEntry(binaryJarPath, (entryPath) => entryPath === classEntry);
+  } catch {
+    return;
+  }
+  if (!inBinaryJar) {
+    return;
+  }
+  throw createError({
+    code: ERROR_CODES.DECOMPILE_DISABLED,
+    message:
+      `Source for class "${input.className}" exists only as bytecode in the artifact's binary jar, and ` +
+      "decompilation was declined on this call (allowDecompile: false).",
+    details: {
+      artifactId: input.artifactId,
+      className: input.className,
+      ...(input.lookupClassName !== input.className ? { lookupClassName: input.lookupClassName } : {}),
+      nextAction:
+        "Read the class again without allowDecompile: false to decompile its source, or list its members " +
+        "with get-class-members, which reads the bytecode without decompiling.",
+      ...buildSuggestedCall({
+        tool: "get-class-source",
+        params: {
+          className: input.className,
+          target: { kind: "artifact", artifactId: input.artifactId },
+          mode: input.mode
+        }
+      })
+    }
+  });
 }
 
 export async function getClassSource(
@@ -1080,6 +1345,8 @@ export async function getClassSource(
   let activeMappingApplied = mappingApplied;
   let activeSourceJarPath = sourceJarPath;
   let attemptedBinaryFallback = false;
+  // The binary jar whose source would have needed the decompilation this call declined.
+  let fallbackDeclined: string | undefined;
   const tryBinaryFallback = async (): Promise<boolean> => {
     if (attemptedBinaryFallback) {
       return false;
@@ -1109,6 +1376,10 @@ export async function getClassSource(
       // Vineflower pass on the binary jar.
       allowDecompile: input.allowDecompile
     });
+    if (!fallbackResolved && input.allowDecompile === false) {
+      // A binary jar without source resolves only through the decompiler.
+      fallbackDeclined = normalizedBinaryJarPath;
+    }
     if (!fallbackResolved || fallbackResolved.artifactId === activeArtifactId) {
       return false;
     }
@@ -1214,6 +1485,7 @@ export async function getClassSource(
     filePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName);
   }
   if (!filePath) {
+    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode });
     throw buildClassSourceNotFoundError(svc, {
       artifactId: activeArtifactId,
       requestedArtifactId: artifactId,
@@ -1262,6 +1534,7 @@ export async function getClassSource(
     row = svc.filesRepo.getFileContent(activeArtifactId, filePath);
   }
   if (!row) {
+    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode });
     throw buildClassSourceNotFoundError(svc, {
       artifactId: activeArtifactId,
       requestedArtifactId: artifactId,

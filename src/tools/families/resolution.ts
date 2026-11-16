@@ -7,14 +7,17 @@ import {
   resolveBinaryBackedClass,
   type InspectMinecraftDeps
 } from "../../entry-tools/inspect-minecraft/internal.js";
+import type { FindClassRequest } from "../../source/class-source.js";
 import {
   describeResolvedArtifact,
   resolveCatalogTarget,
   toResolveArtifactRequest,
   withCatalogFieldPaths,
   withMappingApplied,
-  type CatalogTarget
+  type CatalogTarget,
+  type ResolvedCatalogTarget
 } from "../artifact-target.js";
+import type { SourceMapping } from "../../types.js";
 import { defined } from "../items.js";
 import { detailSchema, mappingSchema, nonEmptyString, numericInput, targetSchema } from "../schemas.js";
 import type {
@@ -376,6 +379,29 @@ function binaryLookupDeps(services: CatalogServices): InspectMinecraftDeps {
   } as Pick<InspectMinecraftDeps, "checkSymbolExists"> as InspectMinecraftDeps;
 }
 
+/**
+ * The version and namespace of the target's artifact when its sources leave
+ * out net.minecraft: the resolver's output for a resolved target, the stored
+ * artifact for an `artifact` target. Undefined for full coverage.
+ */
+function partialCoverageArtifact(
+  services: CatalogServices,
+  target: ResolvedCatalogTarget
+): { version?: string; mappingApplied?: SourceMapping } | undefined {
+  if (target.resolved !== undefined) {
+    return hasPartialVanillaCoverage(target.resolved)
+      ? defined({ version: target.resolved.version, mappingApplied: target.resolved.mappingApplied })
+      : undefined;
+  }
+  const stored = services.getArtifact(target.artifactId);
+  return stored.qualityFlags.includes(PARTIAL_VANILLA_COVERAGE_FLAG)
+    ? defined({ version: stored.version, mappingApplied: stored.mappingApplied })
+    : undefined;
+}
+
+/** The quality flag of an artifact whose sources leave out net.minecraft. */
+const PARTIAL_VANILLA_COVERAGE_FLAG = "partial-source-no-net-minecraft";
+
 /** The most matches one class lookup returns. */
 const FIND_CLASS_SERVICE_CAP = 200;
 
@@ -389,7 +415,8 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   name: "class-find",
   description:
     "Find fully qualified class names by simple or qualified name in an artifact, including classes in nested " +
-    "jars. status: ok (one class), ambiguous (several) or not_found. " +
+    "jars. A nested class comes back as its binary name (a.b.Outer$Inner), which the source and member tools accept. " +
+    "status: ok (one class), ambiguous (several) or not_found. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"className":"Blocks"}',
   annotations: { readOnlyHint: true },
   inputSchema: classFindInput,
@@ -401,11 +428,14 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
     // One match beyond `limit` tells a cut list and an ambiguous name apart.
     // At the service's cap a full page may already be cut.
     const lookahead = Math.min(input.limit + 1, FIND_CLASS_SERVICE_CAP);
-    const output = await call.services.findClassIncludingNested({
+    // Binary names (`a.b.Outer$Inner`) are the names every class tool accepts.
+    const request: FindClassRequest = {
       className: input.className,
       artifactId: target.artifactId,
-      limit: lookahead
-    });
+      limit: lookahead,
+      classNameForm: "binary"
+    };
+    const output = await call.services.findClassIncludingNested(request);
     const cut =
       output.matches.length > input.limit ||
       output.total > output.matches.length ||
@@ -421,11 +451,13 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
     const warnings: Array<string | CatalogWarning> = [...target.warnings, ...output.warnings];
     let serviceSuggestedCalls: ServiceSuggestedCall[] = output.suggestedCall !== undefined ? [output.suggestedCall] : [];
 
-    // A workspace whose sources omit net.minecraft cannot answer a vanilla
-    // class from its index; the class is then confirmed in the binary jar.
-    if (output.total === 0 && input.target.kind === "workspace" && hasPartialVanillaCoverage(target.resolved)) {
+    // An artifact whose sources omit net.minecraft cannot answer a vanilla
+    // class from its index, whichever target named it; the class is then
+    // confirmed in the binary jar.
+    const coverage = partialCoverageArtifact(call.services, target);
+    if (output.total === 0 && coverage !== undefined) {
       const fallback = await resolveBinaryBackedClass(binaryLookupDeps(call.services), input.className, {
-        ...defined({ version: target.resolved?.version, mapping: target.resolved?.mappingApplied })
+        ...defined({ version: coverage.version, mapping: coverage.mappingApplied })
       });
       if (fallback !== undefined) {
         classes = [{ className: fallback.className, binaryOnly: true }];
@@ -433,11 +465,15 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
           code: "binary-fallback",
           severity: "info",
           message:
-            "The workspace sources omit net.minecraft, so the class was confirmed in the binary jar; it has no source file in this artifact."
+            "The artifact's sources omit net.minecraft, so the class was confirmed in the binary jar; it has no source file in this artifact."
         });
         serviceSuggestedCalls = [];
       }
     }
+    // Source tools read a class by its fully qualified name only.
+    serviceSuggestedCalls = serviceSuggestedCalls.filter((suggestion) =>
+      suggestion.tool !== "get-class-source" || String(suggestion.params.className ?? "").includes(".")
+    );
 
     const truncation: CatalogTruncation[] = cut ? [{ field: "classes", limitedBy: "limit" }] : [];
     return {

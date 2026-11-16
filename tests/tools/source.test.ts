@@ -11,7 +11,7 @@
  *    writes fixed sources; both paths decompile through it.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -442,10 +442,40 @@ test("source-read and source-export honor per-call decompilation policy for part
       assert.equal(reply.error, undefined, JSON.stringify(reply));
       const item = reply.result!.items![0]!;
       if (allowDecompile === false) {
-        assert.equal(item.status, "not_found", JSON.stringify(reply));
-        assert.equal(item.error.code, "ERR_CLASS_NOT_FOUND");
+        // The class is in the binary jar; only the decompilation this call declined stands between it and its source.
+        assert.equal(item.status, "unavailable", JSON.stringify(reply));
+        assert.equal(item.error.code, "ERR_DECOMPILE_DISABLED");
+        assert.match(item.error.detail, /decompil\w+ was declined on this call/);
+        assert.notDeepEqual([item.error.retryClass, item.error.issueOrigin], ["permanent", "code_issue"]);
         assert.equal(runs.calls.length, beforeRuns, "a partial source jar must not start Vineflower when false");
         assert.equal(existsSync(join(fixtureRoot, "export/com/example/Main.java")), false);
+        const { allowDecompile: _declined, ...permitted } = args;
+        assert.deepEqual(reply.meta.nextActions!.map(({ tool, params }) => ({ tool, params })), [
+          { tool: name, params: permitted },
+          { tool: "member-list", params: { target: args.target, classes: ["com.example.Main"] } }
+        ]);
+        for (const action of reply.meta.nextActions!) {
+          assert.deepEqual(finalizeNextActions([action]), [action], JSON.stringify(action));
+        }
+        const members = await injected("member-list", reply.meta.nextActions![1]!.params, service);
+        assert.equal(members.result!.items![0]!.status, "ok", JSON.stringify(members));
+        // The source service behind get-class-source reports the same refusal with its own recovery call.
+        await assert.rejects(
+          service.getClassSource({ artifactId: resolved.artifactId, className: "com.example.Main", mode: "full", allowDecompile: false }),
+          (error: { code?: string; details?: Record<string, any> }) => {
+            assert.equal(error.code, "ERR_DECOMPILE_DISABLED");
+            assert.deepEqual(error.details?.suggestedCall, {
+              tool: "get-class-source",
+              params: { className: "com.example.Main", target: { kind: "artifact", artifactId: resolved.artifactId }, mode: "full" }
+            });
+            return true;
+          }
+        );
+
+        // A class in neither the sources nor the binary jar stays not_found.
+        const absent = await injected(name, { ...args, classes: ["com.example.Absent"] }, service);
+        assert.equal(absent.result!.items![0]!.status, "not_found", JSON.stringify(absent));
+        assert.equal(absent.result!.items![0]!.error.code, "ERR_CLASS_NOT_FOUND");
       } else {
         assert.equal(item.status, "ok", JSON.stringify(reply));
         const text = name === "source-read" ? item.sourceText : readFileSync(item.path, "utf8");
@@ -470,6 +500,64 @@ test("source-read and source-export honor per-call decompilation policy for part
         assert.equal(runs.calls.length, initialRuns + 1);
       }
     }
+  }
+});
+
+test("a class missing from a version target offers the vanilla scope, which holds the client-only classes", async () => {
+  const fixtureRoot = mkdtempSync(join(root, "vanilla-retry-"));
+  const service = new SourceService(buildTestConfig(fixtureRoot));
+  const provenance = {
+    target: { kind: "version", value: "1.21.10" }, resolvedAt: "x",
+    resolvedFrom: { origin: "local-jar", version: "1.21.10" }, transformChain: []
+  };
+  seedIndexedArtifact(service, {
+    artifactId: "merged-artifact", origin: "local-jar", requestedMapping: "mojang", mappingApplied: "mojang",
+    qualityFlags: ["source-backed"], version: "1.21.10", binaryJarPath: join(fixtureRoot, "merged.jar"),
+    files: [{ filePath: "net/minecraft/world/item/Item.java", content: "package net.minecraft.world.item;\npublic class Item {}\n" }],
+    symbols: [{ filePath: "net/minecraft/world/item/Item.java", symbolKind: "class", symbolName: "Item", qualifiedName: "net.minecraft.world.item.Item", line: 2 }],
+    provenance
+  });
+  stubExplorer(service, { throwError: createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "Class not found." }) });
+  // Resolution is stubbed to the seeded artifact; no jar is downloaded.
+  (service as unknown as { resolveArtifact: unknown }).resolveArtifact = async () => ({
+    artifactId: "merged-artifact", origin: "local-jar", isDecompiled: false, requestedMapping: "mojang",
+    mappingApplied: "mojang", version: "1.21.10", binaryJarPath: join(fixtureRoot, "merged.jar"), provenance,
+    qualityFlags: ["source-backed"],
+    artifactContents: { sourceKind: "source-jar", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+    warnings: []
+  });
+  const missing = "net.minecraft.client.gui.screens.TitleScreen";
+  const reason =
+    'Client-only classes can be missing from merged split-source indexes; scope "vanilla" decompiles the client jar, which contains them.';
+  for (const name of ["source-read", "member-list"]) {
+    const options = name === "source-read" ? { mode: "metadata" } : {};
+    for (const scope of ["merged", undefined]) {
+      const reply = await injected(name, {
+        target: { kind: "version", version: "1.21.10", ...(scope !== undefined ? { scope, projectPath: "/ws" } : {}) },
+        classes: [missing],
+        mapping: "mojang",
+        ...options
+      }, service);
+      assert.equal(reply.result!.items![0]!.status, "not_found", JSON.stringify(reply));
+      const retry = reply.meta.nextActions?.find((action) => action.params.target?.scope === "vanilla");
+      assert.deepEqual(retry, {
+        tool: name,
+        params: {
+          target: { kind: "version", version: "1.21.10", scope: "vanilla" }, classes: [missing], mapping: "mojang", ...options
+        },
+        reason
+      }, `${name} with scope ${scope}: ${JSON.stringify(reply.meta.nextActions)}`);
+      assert.deepEqual(finalizeNextActions([retry!]), [retry]);
+      assert.ok(reply.meta.nextActions!.some((action) => action.tool === "class-find"), "the existing recovery stays");
+    }
+    const vanilla = await injected(name, {
+      target: { kind: "version", version: "1.21.10", scope: "vanilla" }, classes: [missing], mapping: "mojang"
+    }, service);
+    assert.equal(vanilla.result!.items![0]!.status, "not_found");
+    assert.equal(
+      vanilla.meta.nextActions?.some((action) => action.params.target?.scope === "vanilla"), false,
+      "a vanilla target is not offered itself again"
+    );
   }
 });
 
@@ -728,6 +816,39 @@ test("source-read reports a line or character cut in meta.truncation and its con
   assert.equal(whole.envelope.meta.nextActions, undefined);
 });
 
+test("source-read without a mode reads the line window it was given, and rejects a window the outline would ignore", async () => {
+  const windowed = await catalog("source-read", { target: jarTarget(), classes: ["com.example.Widget"], startLine: 3, endLine: 4 });
+  const item = windowed.envelope.result!.items![0]!;
+  assert.equal(item.status, "ok", JSON.stringify(item));
+  assert.deepEqual(item.returnedRange, { start: 3, end: 4 });
+  assert.equal(item.sourceText, "public class Widget {\n  public int size;");
+  const limited = await catalog("source-read", { target: jarTarget(), classes: ["com.example.Widget"], maxLines: 2 });
+  assert.deepEqual(limited.envelope.result!.items![0]!.returnedRange, { start: 1, end: 2 });
+  const outline = await catalog("source-read", { target: jarTarget(), classes: ["com.example.Widget"] });
+  assert.equal(outline.envelope.result!.items![0]!.returnedRange, undefined, "no window: the member outline");
+
+  for (const window of [{ startLine: 3 }, { endLine: 4 }, { maxLines: 2 }, { startLine: 3, maxLines: 2 }]) {
+    const rejected = await catalog("source-read", {
+      target: jarTarget(), classes: ["com.example.Widget"], mode: "metadata", ...window
+    });
+    assert.equal(rejected.isError, true, JSON.stringify(window));
+    assert.equal(rejected.envelope.error!.code, "ERR_INVALID_INPUT");
+    assert.deepEqual(
+      rejected.envelope.error!.fieldErrors!.map((fieldError) => fieldError.path).sort(),
+      Object.keys(window).sort(),
+      JSON.stringify(rejected.envelope.error)
+    );
+  }
+  // maxChars applies to the outline too, so metadata accepts it.
+  const capped = await catalog("source-read", { target: jarTarget(), classes: ["com.example.Widget"], mode: "metadata", maxChars: 20 });
+  assert.equal(capped.envelope.result!.items![0]!.status, "ok");
+
+  const advertised = (await session.listTools()).find((tool) => tool.name === "source-read")!;
+  const modeSchema = (advertised.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties.mode!;
+  assert.equal("default" in modeSchema, false, JSON.stringify(modeSchema));
+  assert.match(String(modeSchema.description), /snippet when startLine, endLine or maxLines is set, else metadata/);
+});
+
 test("a source-read continuation keeps the window the read applied", async () => {
   const first = await catalog("source-read", { target: jarTarget(), classes: ["com.example.Long"], mode: "snippet" });
   const item = first.envelope.result!.items![0]!;
@@ -956,7 +1077,8 @@ test("member-list keeps every item's class name and status at every detail level
   assert.equal("context" in levels.summary![0]!, false, "summary leaves out the context");
   assert.equal(levels.summary![0]!.members.methods[0].jvmDescriptor, undefined, "summary lists name and signature");
   assert.ok(levels.summary![0]!.members.methods[0].javaSignature);
-  assert.ok(levels.standard![0]!.context, "standard keeps the context");
+  assert.equal("context" in levels.standard![0]!, false, "the context, the same on every item, is kept only at full");
+  assert.ok(levels.full![0]!.context, "full keeps the context");
   assert.ok(levels.standard![0]!.members.methods[0].jvmDescriptor, "standard keeps method descriptors");
   assert.equal("provenance" in levels.standard![0]!, false, "provenance is kept only at full");
   assert.ok(levels.full![0]!.provenance);
@@ -1169,6 +1291,52 @@ test("source-export writes the same text as get-class-source outputFile under <o
   assert.equal(readFileSync(items[1]!.path, "utf8"), GADGET_SOURCE.replace(/\n$/, ""));
 });
 
+test("source-export writes only inside outputDir: a link in the tree is replaced or refused, never followed", async () => {
+  const fixtureRoot = mkdtempSync(join(root, "export-links-"));
+  const victimDir = join(fixtureRoot, "home");
+  mkdirSync(victimDir, { recursive: true });
+  const victim = join(victimDir, "important.txt");
+  writeFileSync(victim, "user data that must survive\n");
+  // A cloned project that ships a file link and a directory link where the export lands.
+  const outputLink = join(fixtureRoot, "linked-output");
+  const outputDir = join(fixtureRoot, "cloned-project", "src");
+  mkdirSync(join(outputDir, "com", "example"), { recursive: true });
+  symlinkSync(victim, join(outputDir, "com", "example", "Widget.java"));
+  symlinkSync(victimDir, join(outputDir, "com", "other"));
+  // The caller may name outputDir through a link of their own.
+  symlinkSync(outputDir, outputLink);
+  const services = stubServices({
+    getClassSource: async (input: { className: string }) => ({
+      ...sourceOutput(input.className),
+      sourceFilePath: `${input.className.replaceAll(".", "/")}.java`
+    })
+  });
+
+  const reply = await injected("source-export", {
+    target: { kind: "jar", jarPath: "/fake/mod.jar" },
+    classes: ["com.example.Widget", "com.other.Planted", "com.other.sub.Deeper", "com.example.Fresh"],
+    outputDir: outputLink
+  }, services);
+  const [widget, planted, deeper, fresh] = reply.result!.items!;
+
+  assert.equal(readFileSync(victim, "utf8"), "user data that must survive\n", "the linked file is not written through");
+  assert.equal(widget!.status, "ok", JSON.stringify(widget));
+  assert.equal(lstatSync(join(outputDir, "com", "example", "Widget.java")).isSymbolicLink(), false, "the link is replaced");
+  assert.equal(readFileSync(widget!.path, "utf8"), "class com.example.Widget {}");
+
+  for (const [item, created] of [[planted, "Planted.java"], [deeper, "sub"]] as const) {
+    assert.equal(item!.status, "error", JSON.stringify(item));
+    assert.equal(item!.error.code, "ERR_INVALID_INPUT");
+    assert.match(item!.error.detail, /leaves outputDir/);
+    assert.equal(existsSync(join(victimDir, created)), false, `nothing is created through the linked directory: ${created}`);
+  }
+  assert.deepEqual(readdirSync(victimDir), ["important.txt"]);
+
+  assert.equal(fresh!.status, "ok", JSON.stringify(fresh));
+  assert.equal(readFileSync(join(outputDir, "com", "example", "Fresh.java"), "utf8"), "class com.example.Fresh {}");
+  assert.deepEqual(readdirSync(join(outputDir, "com", "example")).sort(), ["Fresh.java", "Widget.java"], "no temporary file is left");
+});
+
 test("a source-export write failure is that class's item error naming outputDir", async () => {
   const blocker = join(mkdtempSync(join(tmpdir(), "catalog-source-export-blocked-")), "not-a-directory");
   writeFileSync(blocker, "a file where a directory is needed", "utf8");
@@ -1214,20 +1382,137 @@ test("source-export names files after the source file read: a dotted nested name
   const found = await catalog("class-find", { target: jarTarget(), className: "Part" });
   const nestedName = found.envelope.result!.classes.find((entry: { className: string }) => entry.className.endsWith("Part"))
     ?.className as string;
-  assert.equal(nestedName, "com.example.Widget.Part", "class-find reports the nested class with dots");
+  assert.equal(nestedName, "com.example.Widget$Part", "class-find reports the nested class by its binary name");
 
   const outputDir = mkdtempSync(join(tmpdir(), "catalog-source-export-names-"));
   const reply = await catalog("source-export", {
     target: jarTarget(),
-    classes: [nestedName, "com.google.gson.internal.$Gson$Types"],
+    classes: [nestedName, "com.example.Widget.Part", "com.google.gson.internal.$Gson$Types"],
     outputDir
   });
-  const [nested, gson] = reply.envelope.result!.items!;
+  const [nested, dotted, gson] = reply.envelope.result!.items!;
   assert.equal(nested!.status, "ok", JSON.stringify(nested));
   assert.equal(nested!.path, join(outputDir, "com", "example", "Widget.java"));
+  assert.equal(dotted!.status, "ok", JSON.stringify(dotted));
+  assert.equal(dotted!.path, nested!.path);
   assert.equal(gson!.status, "ok", JSON.stringify(gson));
   assert.equal(gson!.path, join(outputDir, "com", "google", "gson", "internal", "$Gson$Types.java"));
   assert.equal(readFileSync(gson!.path, "utf8"), GSON_TYPES_SOURCE.replace(/\n$/, ""));
+});
+
+test("a nested class found by class-find under its binary name reads, lists and exports under that name", async () => {
+  const fixtureRoot = mkdtempSync(join(root, "nested-names-"));
+  const nestedJar = join(fixtureRoot, "nested-lib-1.0.0.jar");
+  const method = (name: string) => ({ name, descriptor: "()I", accessFlags: 0x0001 });
+  await createJar(nestedJar, {
+    "com/example/Item.class": buildClassFile({ internalName: "com/example/Item", methods: [method("count")] }),
+    "com/example/Item$Properties.class": buildClassFile({
+      internalName: "com/example/Item$Properties",
+      methods: [{ name: "stacksTo", descriptor: "(I)Lcom/example/Item$Properties;", accessFlags: 0x0001 }]
+    }),
+    "com/example/Rack.class": buildClassFile({ internalName: "com/example/Rack", methods: [method("size")] }),
+    "com/example/Rack$Part.class": buildClassFile({ internalName: "com/example/Rack$Part", methods: [method("weight")] }),
+    "com/example/Rack$Part$Bolt.class": buildClassFile({
+      internalName: "com/example/Rack$Part$Bolt",
+      methods: [method("torque")]
+    }),
+    "com/example/Rack$1Helper.class": buildClassFile({ internalName: "com/example/Rack$1Helper", methods: [method("help")] })
+  });
+  await createJar(join(fixtureRoot, "nested-lib-1.0.0-sources.jar"), {
+    "com/example/Item.java": [
+      "package com.example;",
+      "",
+      "public class Item {",
+      "  public int count() { return 1; }",
+      "  public static class Properties {",
+      "    public Properties stacksTo(int n) { return this; }",
+      "  }",
+      "}",
+      ""
+    ].join("\n"),
+    "com/example/Rack.java": [
+      "package com.example;",
+      "",
+      "public class Rack {",
+      "  public int size() {",
+      "    class Helper {",
+      "      int help() { return 2; }",
+      "    }",
+      "    return new Helper().help();",
+      "  }",
+      "  public static class Part {",
+      "    public int weight() { return 1; }",
+      "    public static class Bolt {",
+      "      public int torque() { return 1; }",
+      "    }",
+      "  }",
+      "}",
+      ""
+    ].join("\n")
+  });
+  const target = { kind: "jar", jarPath: nestedJar };
+
+  const expected: Array<[string, string, string]> = [
+    ["Properties", "com.example.Item$Properties", "com.example.Item"],
+    ["Bolt", "com.example.Rack$Part$Bolt", "com.example.Rack"],
+    ["com.example.Rack.Part.Bolt", "com.example.Rack$Part$Bolt", "com.example.Rack"],
+    ["com.example.Rack$Part", "com.example.Rack$Part", "com.example.Rack"]
+  ];
+  for (const [query, className, enclosingClass] of expected) {
+    const found = await catalog("class-find", { target, className: query });
+    assert.equal(found.envelope.result!.status, "ok", query);
+    assert.equal(found.envelope.result!.classes[0].className, className, query);
+    assert.equal(found.envelope.result!.classes[0].enclosingClass, enclosingClass, query);
+  }
+  // A local class has a compiler-chosen binary name the source does not state, so none is invented.
+  const local = await catalog("class-find", { target, className: "Helper" });
+  assert.equal(local.envelope.result!.status, "not_found", JSON.stringify(local.envelope));
+
+  const names = ["com.example.Item$Properties", "com.example.Rack$Part$Bolt"];
+  const members = await catalog("member-list", { target, classes: names });
+  assert.deepEqual(
+    members.envelope.result!.items!.map((item) => [item.status, item.members.methods.map((m: { name: string }) => m.name)]),
+    [["ok", ["stacksTo"]], ["ok", ["torque"]]]
+  );
+  const dottedMembers = await catalog("member-list", {
+    target,
+    classes: ["com.example.Item.Properties", "com.example.Rack.Part.Bolt"]
+  });
+  assert.deepEqual(
+    dottedMembers.envelope.result!.items!.map((item) => [item.status, item.members?.methods.map((m: { name: string }) => m.name)]),
+    [["ok", ["stacksTo"]], ["ok", ["torque"]]],
+    "a one-level and a two-level dotted name resolve to the classes the index names"
+  );
+  const read = await catalog("source-read", { target, classes: names, mode: "full" });
+  assert.deepEqual(read.envelope.result!.items!.map((item) => item.status), ["ok", "ok"]);
+  const outputDir = mkdtempSync(join(fixtureRoot, "export-"));
+  const exported = await catalog("source-export", { target, classes: names, outputDir });
+  assert.deepEqual(
+    exported.envelope.result!.items!.map((item) => [item.status, item.path]),
+    [["ok", join(outputDir, "com", "example", "Item.java")], ["ok", join(outputDir, "com", "example", "Rack.java")]]
+  );
+
+  // The 8.x find-class keeps its dotted form.
+  const legacy = (await eightX("find-class", { target: { kind: "jar", value: nestedJar }, className: "Properties" })).envelope;
+  assert.equal(legacy.result!.matches[0].qualifiedName, "com.example.Item.Properties", JSON.stringify(legacy));
+  assert.equal(legacy.result!.matches[0].enclosingClass, "com.example.Item");
+});
+
+test("member-list resolves a dotted nested name through the index and answers an unknown one without a loop", async () => {
+  const target = jarTarget();
+  const dotted = await catalog("member-list", { target, classes: ["com.example.Widget.Part"] });
+  const [part] = dotted.envelope.result!.items!;
+  assert.equal(part!.status, "ok", JSON.stringify(part));
+  assert.deepEqual(part!.members.methods.map((m: { name: string }) => m.name), ["weight"]);
+  assert.equal(part!.className, "com.example.Widget.Part", "the item keeps the requested name");
+
+  const missing = await catalog("member-list", { target, classes: ["com.example.Widget.Missing"] });
+  assert.equal(missing.envelope.result!.items![0]!.status, "not_found");
+  for (const action of missing.envelope.meta.nextActions ?? []) {
+    if (action.tool !== "class-find") continue;
+    const followed = await catalog("class-find", action.params);
+    assert.equal(followed.envelope.result!.status, "not_found", "the follow-up names no unusable class");
+  }
 });
 
 test("a snippet export that writes only the 200-line window reports the cut in meta.truncation", async () => {

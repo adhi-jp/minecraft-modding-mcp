@@ -5,6 +5,7 @@ import {
   hitTargetsVanillaNamespace,
   looksLikeClassQuery
 } from "../../entry-tools/inspect-minecraft/internal.js";
+import type { SearchClassSourceRequest } from "../../source/search.js";
 import type { SearchClassSourceOutput, SearchScope } from "../../source-service.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget } from "../artifact-target.js";
 import { defined } from "../items.js";
@@ -302,15 +303,18 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
   handler: async (input, call) => {
     const target = input.target as CatalogTarget;
     const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }));
-    const output = await call.services.searchClassSource({
+    // A symbol hit names its declaring class by the binary name every class tool accepts.
+    const request: SearchClassSourceRequest = {
       artifactId: shared.artifactId,
       query: input.query,
       intent: input.intent,
       match: input.match,
       queryMode: input.queryMode,
       limit: input.limit,
+      classNameForm: "binary",
       ...defined({ scope: searchScope(input), cursor: input.cursor, queryNamespace: input.mapping })
-    });
+    };
+    const output = await call.services.searchClassSource(request);
     const artifact = withMappingApplied(shared.artifact, output.mappingApplied);
     const sameNamespace = input.mapping !== undefined && input.mapping === artifact.mappingApplied;
     const serviceWarnings = (output.warnings ?? []).filter(

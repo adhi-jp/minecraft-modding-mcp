@@ -16,8 +16,9 @@ import type {
   SymbolKind
 } from "../source-service.js";
 import { clampLimit, normalizePathStyle, rememberCachedRegex } from "./shared-utils.js";
-import { isProvenUnobfuscatedArtifact } from "./class-source.js";
+import { declarationClassNames, isProvenUnobfuscatedArtifact, type DeclarationClassName } from "./class-source.js";
 import { findEnclosingSymbol } from "./declaration-ranges.js";
+import { TYPE_SYMBOL_KINDS } from "./did-you-mean.js";
 
 type SearchIntent = "symbol" | "text" | "path";
 type SearchMatch = "exact" | "prefix" | "contains" | "regex";
@@ -421,7 +422,43 @@ function scorePathMatch(match: SearchMatch, index: number): number {
 
 const SHELL_WARNING_NAMED_JARS = 3;
 
-export async function searchClassSource(svc: SourceService, input: SearchClassSourceInput): Promise<SearchClassSourceOutput> {
+/**
+ * A `searchClassSource` request. `classNameForm: "binary"` reports in a symbol
+ * hit's `qualifiedName` the binary name (`a.b.Outer$Inner`) of the class the
+ * declaration belongs to: a type's own name, or the type that directly
+ * declares a field or method. The name is left out when the source does not
+ * establish it (a declaration in a local or anonymous-body class). The default
+ * keeps the indexed row's name, the file's top-level class.
+ */
+export type SearchClassSourceRequest = SearchClassSourceInput & { classNameForm?: "binary" };
+
+/** Rewrites the page's symbol hits to the binary names of their declaring classes; see `SearchClassSourceRequest`. */
+function nameDeclaringClasses(svc: SourceService, artifactId: string, page: SearchSourceHit[]): void {
+  const namesByFile = new Map<string, DeclarationClassName[] | undefined>();
+  for (const hit of page) {
+    const symbol = hit.symbol;
+    const topLevelClassName = symbol?.qualifiedName;
+    if (symbol === undefined || topLevelClassName === undefined) {
+      continue;
+    }
+    // The row of the file's own top-level type already carries its name.
+    if (TYPE_SYMBOL_KINDS.includes(symbol.symbolKind) && topLevelClassName.split(".").at(-1) === symbol.symbolName) {
+      continue;
+    }
+    if (!namesByFile.has(hit.filePath)) {
+      const row = svc.filesRepo.getFileContent(artifactId, hit.filePath);
+      const packagePrefix = topLevelClassName.slice(0, topLevelClassName.lastIndexOf(".") + 1);
+      namesByFile.set(hit.filePath, row ? declarationClassNames(hit.filePath, row.content, packagePrefix) : undefined);
+    }
+    const declared = namesByFile.get(hit.filePath)?.find((entry) =>
+      entry.line === symbol.line && entry.symbolName === symbol.symbolName && entry.symbolKind === symbol.symbolKind
+    );
+    const { qualifiedName: _topLevel, ...unnamed } = symbol;
+    hit.symbol = declared?.className !== undefined ? { ...unnamed, qualifiedName: declared.className } : unnamed;
+  }
+}
+
+export async function searchClassSource(svc: SourceService, input: SearchClassSourceRequest): Promise<SearchClassSourceOutput> {
   const startedAt = Date.now();
   try {
     const artifact = svc.getArtifact(input.artifactId);
@@ -713,6 +750,9 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       if (enclosingSymbol) {
         hit.enclosingSymbol = enclosingSymbol;
       }
+    }
+    if (input.classNameForm === "binary") {
+      nameDeclaringClasses(svc, artifact.artifactId, page);
     }
     // The cut is reported on the window's last page: the one without a next
     // cursor, whether or not the window's hits filled it.

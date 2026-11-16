@@ -1,5 +1,6 @@
-import { mkdir } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
+import { randomBytes } from "node:crypto";
+import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 
 import { z } from "zod";
 
@@ -7,8 +8,8 @@ import { mapWithConcurrencyLimit } from "../../concurrency.js";
 import { problemClassification } from "../../error-mapping.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizePathForHost } from "../../path-converter.js";
-import type { GetClassMembersOutput, GetClassSourceOutput } from "../../source-service.js";
-import { writeSourceToOutputFile } from "../../text-truncate.js";
+import type { FindClassRequest } from "../../source/class-source.js";
+import type { FindClassOutput, GetClassMembersOutput, GetClassSourceOutput, SourceMode } from "../../source-service.js";
 import type { SourceMapping } from "../../types.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget, type ResolvedCatalogTarget } from "../artifact-target.js";
 import { defined, failedItem as failedWorkItem, FollowUps, itemCounts, type FailedItem as FailedWorkItem } from "../items.js";
@@ -79,6 +80,7 @@ function failureStatus(code: string): CatalogStatus {
       return "ambiguous";
     case ERROR_CODES.MAPPING_NOT_APPLIED:
     case ERROR_CODES.MAPPING_UNAVAILABLE:
+    case ERROR_CODES.DECOMPILE_DISABLED:
       return "unavailable";
     default:
       return "error";
@@ -100,6 +102,60 @@ function writeFailure(className: string, outputDir: string, path: string, errno:
       ...problemClassification(ERROR_CODES.INVALID_INPUT, undefined)
     }
   };
+}
+
+function leavesOutputDir(className: string, outputDir: string, path: string): FailedItem {
+  return {
+    className,
+    status: "error",
+    error: {
+      code: ERROR_CODES.INVALID_INPUT,
+      detail:
+        `outputDir "${outputDir}": the destination "${path}" leaves outputDir through a symbolic link, ` +
+        "so nothing was written for this class.",
+      ...problemClassification(ERROR_CODES.INVALID_INPUT, undefined)
+    }
+  };
+}
+
+/** True when `path` is `root` or lies below it. */
+function isWithin(root: string, path: string): boolean {
+  const inside = relative(root, path);
+  return inside === "" || (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside));
+}
+
+/** Creates `outputDir` when missing and returns it with its symbolic links resolved. */
+async function prepareOutputDir(outputDir: string): Promise<string> {
+  await mkdir(outputDir, { recursive: true });
+  return realpath(outputDir);
+}
+
+/** The nearest existing directory at or above `dir`, with its symbolic links resolved. */
+async function realExistingAncestor(dir: string): Promise<string> {
+  for (let current = dir; ; current = dirname(current)) {
+    try {
+      return await realpath(current);
+    } catch (caught) {
+      if ((caught as NodeJS.ErrnoException).code !== "ENOENT" || dirname(current) === current) throw caught;
+    }
+  }
+}
+
+/**
+ * Writes `text` to a new file beside `path` and renames it over `path`: a
+ * symbolic link at `path` is replaced instead of followed, and a failed write
+ * leaves no partial file behind.
+ */
+async function writeReplacing(path: string, text: string): Promise<void> {
+  const temporary = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    // "wx" creates the file and refuses any existing entry, a link included.
+    await writeFile(temporary, text, { encoding: "utf8", flag: "wx" });
+    await rename(temporary, path);
+  } catch (caught) {
+    await rm(temporary, { force: true });
+    throw caught;
+  }
 }
 
 /** Fields of an item read from another artifact or namespace than the call's artifact. */
@@ -143,6 +199,61 @@ function sourceRecoveryError(caught: unknown, allowDecompile: boolean | undefine
   });
 }
 
+/**
+ * The item for a class whose source needs the decompilation this call
+ * declined. Its recovery is exactly what the call declined, so instead of the
+ * service's suggestions, which `sourceRecoveryError` would turn back into the
+ * declined call, it offers the same call with decompilation allowed and the
+ * bytecode member listing, which needs none.
+ */
+function declinedDecompileItem(
+  className: string,
+  caught: unknown,
+  call: CatalogCall,
+  followUps: FollowUps,
+  retry: Record<string, unknown>,
+  input: { target: unknown; mapping?: SourceMapping }
+): FailedItem | undefined {
+  if (!isAppError(caught) || caught.code !== ERROR_CODES.DECOMPILE_DISABLED) return undefined;
+  followUps.add({
+    tool: call.tool,
+    params: retry,
+    reason: `Read ${className} with decompilation allowed.`
+  });
+  followUps.add({
+    tool: "member-list",
+    params: { target: input.target, classes: [className], ...defined({ mapping: input.mapping }) },
+    reason: `List the members of ${className} from its bytecode, which needs no decompilation.`
+  });
+  const { suggestedCall: _retry, exampleCalls: _examples, ...details } = caught.details ?? {};
+  return failedItem(className, createError({ code: caught.code, message: caught.message, details }), call, followUps);
+}
+
+/** Why a class missing from a version target can be found with `scope: "vanilla"`. */
+const VANILLA_SCOPE_REASON =
+  'Client-only classes can be missing from merged split-source indexes; scope "vanilla" decompiles the client jar, which contains them.';
+
+/**
+ * Offers the same call on the `vanilla` scope of a version target when a
+ * class is missing from that target's artifact: a merged or loader index can
+ * leave out client-only classes, which the vanilla client jar holds.
+ */
+function offerVanillaScope(
+  caught: unknown,
+  target: CatalogTarget,
+  followUps: FollowUps,
+  tool: string,
+  params: Record<string, unknown>
+): void {
+  if (!isAppError(caught) || caught.code !== ERROR_CODES.CLASS_NOT_FOUND) return;
+  if (target.kind !== "version" || target.scope === "vanilla") return;
+  followUps.add({
+    tool,
+    params: { target: { kind: "version", version: target.version, scope: "vanilla" }, ...params },
+    reason: VANILLA_SCOPE_REASON
+  });
+}
+
 async function resolveSourceTarget(
   call: CatalogCall,
   target: CatalogTarget,
@@ -174,8 +285,11 @@ const sourceReadInput = z
     mapping: mappingSchema.optional().describe("Namespace of the class names; default the artifact's."),
     allowDecompile: z.boolean().optional().describe("Allow source decompilation on this call; default true."),
     mode: sourceModeSchema
-      .default("metadata")
-      .describe("metadata: member outline; snippet: source, 200 lines unless a range or maxLines is set; full: whole source."),
+      .optional()
+      .describe(
+        "metadata: member outline; snippet: source, 200 lines unless a range or maxLines is set; full: whole source. " +
+          "Default: snippet when startLine, endLine or maxLines is set, else metadata."
+      ),
     startLine: numericInput(z.number().int().min(1)).optional().describe("One class only."),
     endLine: numericInput(z.number().int().min(1)).optional().describe("One class only."),
     maxLines: numericInput(z.number().int().min(1)).optional(),
@@ -187,9 +301,31 @@ const sourceReadInput = z
     if (value.startLine !== undefined && value.endLine !== undefined && value.startLine > value.endLine) {
       ctx.addIssue({ code: "custom", path: ["startLine"], message: "startLine must be less than or equal to endLine." });
     }
+  })
+  .superRefine((value, ctx) => {
+    // The member outline is not a line window, so a window would be ignored.
+    if (value.mode !== "metadata") return;
+    for (const field of LINE_WINDOW_FIELDS) {
+      if (value[field] !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: [field],
+          message: `"${field}" selects source lines, which mode "metadata" does not return; use mode "snippet" or "full", or leave mode out.`
+        });
+      }
+    }
   });
 
+/** The source-read fields that select a line window of the source text. */
+const LINE_WINDOW_FIELDS = ["startLine", "endLine", "maxLines"] as const;
+
 type SourceReadInput = z.output<typeof sourceReadInput>;
+
+/** The mode a read uses: the requested one, or else a line window when one was given and the member outline when not. */
+function sourceReadMode(input: SourceReadInput): SourceMode {
+  if (input.mode !== undefined) return input.mode;
+  return LINE_WINDOW_FIELDS.some((field) => input[field] !== undefined) ? "snippet" : "metadata";
+}
 
 function sourceTruncation(output: GetClassSourceOutput): string | undefined {
   if (output.charsTruncated === true) return "maxChars";
@@ -202,17 +338,17 @@ function sourceTruncation(output: GetClassSourceOutput): string | undefined {
  * default snippet window when snippet mode came without a range or limit.
  * A continuation carries it, since its `startLine` turns the default off.
  */
-function appliedMaxLines(input: SourceReadInput): number | undefined {
+function appliedMaxLines(input: SourceReadInput, mode: SourceMode): number | undefined {
   if (input.maxLines !== undefined) return input.maxLines;
   const unbounded = input.startLine === undefined && input.endLine === undefined;
-  return input.mode === "snippet" && unbounded ? DEFAULT_SNIPPET_LINES : undefined;
+  return mode === "snippet" && unbounded ? DEFAULT_SNIPPET_LINES : undefined;
 }
 
 export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
   name: "source-read",
   description:
     "Read the Java source of 1-50 classes from one artifact (Minecraft, dependency or mod jar): a member outline " +
-    "(mode metadata, default), a line window (snippet) or the whole file (full). Read-only; source-export writes files. " +
+    "(mode metadata), a line window (snippet) or the whole file (full). Read-only; source-export writes files. " +
     'Example: {"target":{"kind":"artifact","artifactId":"..."},"classes":["net.minecraft.world.item.Item"],"mode":"snippet"}',
   annotations: { readOnlyHint: true },
   inputSchema: sourceReadInput,
@@ -224,6 +360,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
   primaryKey: "items",
   handler: async (input, call) => {
     const target = input.target as CatalogTarget;
+    const mode = sourceReadMode(input);
     const shared = await resolveSourceTarget(call, target, input);
     const mapping = input.mapping ?? shared.artifact.mappingApplied;
     const warnings: Array<string | CatalogWarning> = [...shared.warnings];
@@ -240,7 +377,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
             output: await call.services.getClassSource({
               artifactId: shared.artifactId,
               className,
-              mode: input.mode,
+              mode,
               ...defined({
                 mapping,
                 allowDecompile: input.allowDecompile,
@@ -253,7 +390,28 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
             })
           };
         } catch (caught) {
-          return failedItem(className, sourceRecoveryError(caught, input.allowDecompile), call, followUps);
+          const retry = {
+            target: input.target,
+            classes: [className],
+            ...defined({
+              mapping: input.mapping,
+              mode: input.mode,
+              startLine: input.startLine,
+              endLine: input.endLine,
+              maxLines: input.maxLines,
+              maxChars: input.maxChars
+            }),
+            ...(input.withProvenance ? { withProvenance: true } : {})
+          };
+          const declined = declinedDecompileItem(className, caught, call, followUps, retry, input);
+          if (declined !== undefined) return declined;
+          const failed = failedItem(className, sourceRecoveryError(caught, input.allowDecompile), call, followUps);
+          // The vanilla scope decompiles the client jar, which a call that declined decompilation cannot do.
+          if (input.allowDecompile !== false) {
+            const { target: _target, ...sameRead } = retry;
+            offerVanillaScope(caught, target, followUps, call.tool, sameRead);
+          }
+          return failed;
         }
       }
     );
@@ -277,7 +435,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
               mapping,
               allowDecompile: input.allowDecompile,
               endLine: input.endLine,
-              maxLines: appliedMaxLines(input),
+              maxLines: appliedMaxLines(input, mode),
               maxChars: input.maxChars
             })
           },
@@ -375,6 +533,8 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
 
+    // Created and resolved once, when the first class is written.
+    let outputDirReady: Promise<string> | undefined;
     // One class at a time: two classes can share a file (a class and its nested class).
     const outcomes = await mapWithConcurrencyLimit(
       input.classes,
@@ -395,14 +555,32 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
           );
           path = exportPathFor(outputDir, className, output.sourceFilePath);
         } catch (caught) {
-          return failedItem(className, sourceRecoveryError(caught, input.allowDecompile), call, followUps);
+          const retry = {
+            target: input.target,
+            classes: [className],
+            outputDir: input.outputDir,
+            ...defined({ mapping: input.mapping }),
+            mode: input.mode
+          };
+          return (
+            declinedDecompileItem(className, caught, call, followUps, retry, input) ??
+            failedItem(className, sourceRecoveryError(caught, input.allowDecompile), call, followUps)
+          );
         }
         warnings.push(...output.warnings);
         try {
+          const realOutputDir = await (outputDirReady ??= prepareOutputDir(outputDir));
+          // Checked before any directory is created, and again once they exist.
+          if (!isWithin(realOutputDir, await realExistingAncestor(dirname(path)))) {
+            return leavesOutputDir(className, outputDir, path);
+          }
           await mkdir(dirname(path), { recursive: true });
-          await writeSourceToOutputFile(path, output.sourceText);
+          if (!isWithin(realOutputDir, await realpath(dirname(path)))) {
+            return leavesOutputDir(className, outputDir, path);
+          }
+          await writeReplacing(path, output.sourceText);
         } catch (caught) {
-          const errno = isAppError(caught) ? caught.details?.osErrorCode : (caught as NodeJS.ErrnoException).code;
+          const errno = (caught as NodeJS.ErrnoException).code;
           return writeFailure(className, outputDir, path, typeof errno === "string" ? errno : undefined);
         }
         return { className, output, path };
@@ -453,7 +631,7 @@ const memberListInput = z
     limit: numericInput(z.number().int().min(1).max(5000)).default(150).describe("Members per class; default 150."),
     cursor: nonEmptyString.optional().describe("meta.pagination.nextCursor; one class only."),
     detail: detailSchema("standard").describe(
-      "summary: name and Java signature per member; standard: adds descriptors and context; full: adds provenance."
+      "summary: name and Java signature per member; standard: adds descriptors; full: adds context and provenance."
     )
   })
   .superRefine(singleClassFields(["cursor"]));
@@ -503,6 +681,26 @@ function summaryFallback(fallback: NonNullable<GetClassMembersOutput["decompiled
   };
 }
 
+/**
+ * The binary name (`a.b.Outer$Inner`) of the nested class a dotted name
+ * (`a.b.Outer.Inner`) denotes, as the artifact's index establishes it from the
+ * declarations in the source; undefined when the index establishes no nested
+ * class for the name. Bytecode is looked up by binary name only.
+ */
+async function indexedNestedBinaryName(call: CatalogCall, artifactId: string, className: string): Promise<string | undefined> {
+  if (!className.includes(".")) return undefined;
+  const request: FindClassRequest = { className, artifactId, limit: 2, classNameForm: "binary" };
+  let matches: FindClassOutput["matches"];
+  try {
+    ({ matches } = await call.services.findClassIncludingNested(request));
+  } catch {
+    return undefined;
+  }
+  const [match] = matches;
+  if (matches.length !== 1 || match!.nested !== true || match!.qualifiedName === className) return undefined;
+  return match!.qualifiedName;
+}
+
 /** True when the decompiled-source fallback returned fewer members than it found. */
 function fallbackCapped(output: GetClassMembersOutput): boolean {
   const fallback = output.decompiledFallback;
@@ -533,7 +731,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
   detailProjection: {
     default: "standard",
     minimumLevel: {
-      context: "standard",
+      context: "full",
       provenance: "full",
       qualityFlags: "full",
       artifactContents: "full"
@@ -547,32 +745,45 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
 
+    // The index names classes in the artifact's own namespace.
+    const indexNamespace = input.mapping === undefined || input.mapping === shared.artifact.mappingApplied;
     const outcomes = await mapWithConcurrencyLimit(
       input.classes,
       ITEM_CONCURRENCY,
       async (className): Promise<ReadOutcome<GetClassMembersOutput> | FailedItem> => {
+        const readMembers = (lookupName: string) => call.services.getClassMembers({
+          artifactId: shared.artifactId,
+          // A jar the caller named is their choice; any other target leaves
+          // the choice of artifact to the server.
+          artifactSelectedBy: target.kind === "jar" ? "caller" : "tool",
+          className: lookupName,
+          access: input.access,
+          includeSynthetic: input.includeSynthetic,
+          includeInherited: input.includeInherited,
+          includeAnnotations: input.withAnnotations,
+          includeDescriptors: input.withDescriptors,
+          maxMembers: input.limit,
+          projection: "full",
+          ...defined({ mapping, memberPattern: input.memberPattern, cursor: input.cursor }),
+          ...targetContext(target)
+        });
         try {
-          return {
-            className,
-            output: await call.services.getClassMembers({
-              artifactId: shared.artifactId,
-              // A jar the caller named is their choice; any other target leaves
-              // the choice of artifact to the server.
-              artifactSelectedBy: target.kind === "jar" ? "caller" : "tool",
-              className,
-              access: input.access,
-              includeSynthetic: input.includeSynthetic,
-              includeInherited: input.includeInherited,
-              includeAnnotations: input.withAnnotations,
-              includeDescriptors: input.withDescriptors,
-              maxMembers: input.limit,
-              projection: "full",
-              ...defined({ mapping, memberPattern: input.memberPattern, cursor: input.cursor }),
-              ...targetContext(target)
-            })
-          };
+          return { className, output: await readMembers(className) };
         } catch (caught) {
-          return failedItem(className, caught, call, followUps);
+          const binaryName = isAppError(caught) && caught.code === ERROR_CODES.CLASS_NOT_FOUND && indexNamespace
+            ? await indexedNestedBinaryName(call, shared.artifactId, className)
+            : undefined;
+          let failure = caught;
+          if (binaryName !== undefined) {
+            try {
+              return { className, output: await readMembers(binaryName) };
+            } catch (retryCaught) {
+              failure = retryCaught;
+            }
+          }
+          const failed = failedItem(className, failure, call, followUps);
+          offerVanillaScope(failure, target, followUps, call.tool, { classes: [className], ...defined({ mapping: input.mapping }) });
+          return failed;
         }
       }
     );

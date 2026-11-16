@@ -819,6 +819,17 @@ function partialWorkspaceServices(calls: { checkSymbolExists: number }): Catalog
       },
       warnings: ["Source coverage does not include net.minecraft."]
     }),
+    getArtifact: (artifactId: string) => ({
+      artifactId,
+      origin: "local-jar",
+      isDecompiled: false,
+      requestedMapping: "mojang",
+      mappingApplied: "mojang",
+      version: "1.21.10",
+      binaryJarPath: "/cache/minecraft-merged-1.21.10.jar",
+      qualityFlags: ["source-backed", "partial-source-no-net-minecraft"]
+    }),
+    reportedArtifactNamespace: () => "mojang",
     findClassIncludingNested: async () => ({
       matches: [],
       total: 0,
@@ -856,33 +867,58 @@ function injectedRuntime(services: CatalogServices): CatalogRuntime {
   };
 }
 
-test("class-find confirms a vanilla class in the binary jar when workspace sources omit net.minecraft", async () => {
+test("class-find confirms a vanilla class in the binary jar for every target whose sources omit net.minecraft", async () => {
   const calls = { checkSymbolExists: 0 };
   const runtime = injectedRuntime(partialWorkspaceServices(calls));
-  const reply = await runCatalogTool(
-    specOf("class-find"),
-    { target: { kind: "workspace", projectPath: "/workspace/demo-mod" }, className: "net.minecraft.world.item.Item" },
-    runtime
-  );
-  const envelope = reply.structuredContent as Envelope;
-  assert.equal(calls.checkSymbolExists, 1);
-  assert.equal(envelope.result!.status, "ok");
-  assert.deepEqual(envelope.result!.classes, [{ className: "net.minecraft.world.item.Item", binaryOnly: true }]);
-  assert.equal(envelope.result!.artifact.artifactId, "artifact-partial");
-  assert.ok(envelope.meta.warnings?.some((warning) => warning.code === "binary-fallback"));
-  assert.equal(envelope.meta.nextActions, undefined, "the source suggestion is dropped once the class is confirmed");
+  const targets = [
+    { kind: "workspace", projectPath: "/workspace/demo-mod" },
+    { kind: "version", version: "1.21.10" },
+    { kind: "artifact", artifactId: "artifact-partial" }
+  ];
+  for (const target of targets) {
+    const reply = await runCatalogTool(specOf("class-find"), { target, className: "net.minecraft.world.item.Item" }, runtime);
+    const envelope = reply.structuredContent as Envelope;
+    const label = target.kind;
+    assert.equal(envelope.result!.status, "ok", label);
+    assert.deepEqual(envelope.result!.classes, [{ className: "net.minecraft.world.item.Item", binaryOnly: true }], label);
+    assert.equal(envelope.result!.artifact.artifactId, "artifact-partial", label);
+    assert.ok(envelope.meta.warnings?.some((warning) => warning.code === "binary-fallback"), label);
+    assert.equal(envelope.meta.nextActions, undefined, `${label}: the source suggestion is dropped once the class is confirmed`);
+  }
+  assert.equal(calls.checkSymbolExists, targets.length);
+});
 
-  // A version target has no workspace fallback: the empty index answer stands.
-  const versionReply = await runCatalogTool(
-    specOf("class-find"),
-    { target: { kind: "version", version: "1.21.10" }, className: "net.minecraft.world.item.Item" },
-    runtime
-  );
-  assert.equal((versionReply.structuredContent as Envelope).result!.status, "not_found");
-  assert.deepEqual(
-    (versionReply.structuredContent as Envelope).meta.nextActions,
-    [{ tool: "class-find", params: { target: { kind: "artifact", artifactId: "artifact-partial" }, className: "Item" } }],
-    "positive control: without the fallback the service suggestion is offered"
-  );
-  assert.equal(calls.checkSymbolExists, 1);
+test("class-find offers no source-read follow-up that names a class by its simple name", async () => {
+  const services = {
+    ...partialWorkspaceServices({ checkSymbolExists: 0 }),
+    findClassIncludingNested: async (input: any) => ({
+      matches: [],
+      total: 0,
+      warnings: ["Artifact source coverage is partial and excludes net.minecraft."],
+      suggestedCall: {
+        tool: "get-class-source",
+        params: { className: input.className, target: { kind: "artifact", artifactId: "artifact-partial" }, mode: "metadata" }
+      }
+    }),
+    checkSymbolExists: async (input: any) => ({
+      resolved: false,
+      status: "not_found",
+      querySymbol: { kind: "class", name: input.name, symbol: input.name },
+      candidates: [],
+      candidateCount: 0,
+      warnings: []
+    })
+  } as unknown as CatalogServices;
+  const runtime = injectedRuntime(services);
+  for (const className of ["Blocks", "net.minecraft.world.level.block.Blocks"]) {
+    const reply = await runCatalogTool(specOf("class-find"), { target: { kind: "version", version: "1.21.10" }, className }, runtime);
+    const envelope = reply.structuredContent as Envelope;
+    assert.equal(envelope.result!.status, "not_found", className);
+    const reads = (envelope.meta.nextActions ?? []).filter((action) => action.tool === "source-read");
+    if (className.includes(".")) {
+      assert.deepEqual(reads.map((action) => action.params.classes), [[className]], "a qualified name keeps its follow-up");
+    } else {
+      assert.deepEqual(reads, [], `no follow-up with the simple name: ${JSON.stringify(envelope.meta.nextActions)}`);
+    }
+  }
 });
