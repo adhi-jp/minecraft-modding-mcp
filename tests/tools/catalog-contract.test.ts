@@ -14,7 +14,7 @@ import {
   CATALOG_HEAVY_TOOL_NAMES,
   CATALOG_TOOL_INVENTORY,
   CATALOG_TOOL_NAMES,
-  LONG_RUNNING_TOOL_NAMES
+  isLongRunningToolCall
 } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
 import {
@@ -380,13 +380,11 @@ test("the alias inventory covers each 8.x tool once with catalog replacements an
     "batch-mappings",
     "batch-symbol-exists"
   ]);
-  assert.ok(LONG_RUNNING_TOOL_NAMES.has("validate-project"), "validate-project keeps its deadline");
-  for (const name of LONG_RUNNING_TOOL_NAMES) {
-    assert.ok(
-      name === "validate-project" || CATALOG_TOOL_NAMES.has(name),
-      `${name}: only validate-project and catalog tools are long-running`
-    );
-  }
+  assert.deepEqual(
+    ALIAS_TOOL_INVENTORY.filter((entry) => isLongRunningToolCall(entry.name, {})).map((entry) => entry.name),
+    ["validate-project"],
+    "validate-project keeps its deadline, and no other 8.x tool has one"
+  );
 });
 
 test("the catalog tools behind the shared heavy-tool gate match an independent oracle", () => {
@@ -400,8 +398,34 @@ test("the catalog tools behind the shared heavy-tool gate match an independent o
   ]);
 });
 
-test("the long-running tools match an independent oracle", () => {
-  // Oracle: the tools that get the supervisor's deadline and run alone,
-  // listed independently of the inventory.
-  assert.deepEqual([...LONG_RUNNING_TOOL_NAMES].sort(), ["mixin-validate", "project-validate", "validate-project"]);
+test("the long-running calls match an independent oracle", () => {
+  // Oracle: the calls that get the supervisor's deadline and run alone, listed
+  // independently of the inventory. They are the project-wide validations:
+  // project-validate and validate-project in every form, mixin-validate only
+  // with discover: true.
+  const cases: Array<[name: string | undefined, args: unknown, longRunning: boolean]> = [
+    ["project-validate", { projectPath: "/p" }, true],
+    ["project-validate", undefined, true],
+    ["validate-project", { task: "mixin" }, true],
+    ["mixin-validate", { discover: true, projectPath: "/p" }, true],
+    ["mixin-validate", { source: "class FooMixin {}" }, false],
+    ["mixin-validate", { paths: ["/p/FooMixin.java"] }, false],
+    ["mixin-validate", { configPaths: ["/p/example.mixins.json"] }, false],
+    ["mixin-validate", { discover: false, projectPath: "/p" }, false],
+    ["mixin-validate", { discover: "true", projectPath: "/p" }, false],
+    ["mixin-validate", Object.create({ discover: true }) as unknown, false],
+    ["mixin-validate", [true], false],
+    ["mixin-validate", undefined, false],
+    ["validate-mixin", { input: { mode: "project", path: "/p" } }, false],
+    ["version-list", { discover: true }, false],
+    [undefined, { discover: true }, false]
+  ];
+  for (const [name, args, longRunning] of cases) {
+    assert.equal(isLongRunningToolCall(name, args), longRunning, `${String(name)} ${JSON.stringify(args)}`);
+  }
+  assert.deepEqual(
+    CATALOG_TOOL_INVENTORY.filter((entry) => isLongRunningToolCall(entry.name, { discover: true })).map((entry) => entry.name).sort(),
+    ["mixin-validate", "project-validate"],
+    "no other catalog tool is long-running in any form"
+  );
 });

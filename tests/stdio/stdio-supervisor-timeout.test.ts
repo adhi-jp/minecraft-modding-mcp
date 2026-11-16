@@ -13,7 +13,8 @@ import { encodeJsonRpcMessage, JsonRpcFrameReader, type ConcreteFramingMode } fr
 import {
   buildSupervisorQueueLimitReply,
   buildSyntheticCallToolResult,
-  buildValidateProjectTimeoutReply
+  buildValidateProjectTimeoutReply,
+  buildWorkerRestartReply
 } from "../../src/stdio-supervisor.ts";
 import { getToolSchema, registerToolSchema } from "../../src/tool-schema-registry.ts";
 import { emptySchema } from "../../src/tool-schemas.ts";
@@ -500,7 +501,7 @@ test("a fatal supervisor error ends the process even while a referenced handle h
 // Long-running catalog tools
 // ---------------------------------------------------------------------------
 
-test("project-validate and mixin-validate get the deadline, and the second waits behind the first", { timeout: 25_000 }, async (t) => {
+test("project-validate and a project-wide mixin-validate get the deadline, and the second waits behind the first", { timeout: 25_000 }, async (t) => {
   if (await skipWithoutCapability(t, "native-stdio-pipes")) {
     return;
   }
@@ -551,6 +552,44 @@ test("project-validate and mixin-validate get the deadline, and the second waits
 
   send(child, { jsonrpc: "2.0", id: 83, method: "tools/call", params: { name: "list-versions", arguments: {} } }, "line");
   assert.ok((await replies.next(83, 8_000)).result, "the replacement worker serves the next call");
+});
+
+test("a mixin-validate call on one inline source runs beside the calls sent after it", { timeout: 15_000 }, async (t) => {
+  if (await skipWithoutCapability(t, "native-stdio-pipes")) {
+    return;
+  }
+  const child = startFixture();
+  t.after(() => stopSupervisor(child));
+  const replies = collectResponses(child);
+
+  send(child, { jsonrpc: "2.0", id: 84, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "supervisor-timeout-test", version: "1.0.0" } } }, "line");
+  await replies.next(84);
+  send(child, { jsonrpc: "2.0", method: "notifications/initialized" }, "line");
+  // The fixture worker answers this call after delayMs, well after the calls
+  // below could be answered if they reach the worker at once.
+  send(child, {
+    jsonrpc: "2.0",
+    id: 85,
+    method: "tools/call",
+    params: {
+      name: "mixin-validate",
+      arguments: { source: "@Mixin(Foo.class) class FooMixin {}", version: "1.21.10", mapping: "mojang", delayMs: 4_000 }
+    }
+  }, "line");
+  for (const id of [86, 87, 88, 89]) {
+    send(child, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "list-versions", arguments: {} } }, "line");
+  }
+  send(child, { jsonrpc: "2.0", id: 90, method: "tools/list", params: {} }, "line");
+
+  for (const id of [86, 87, 88, 89]) {
+    const reply = await replies.next(id, 3_000);
+    const result = reply.result as { structuredContent?: { error?: unknown } } | undefined;
+    assert.ok(result, `call ${id} is answered by the worker`);
+    assert.equal(result.structuredContent?.error, undefined, `call ${id} is not refused`);
+  }
+  const listed = await replies.next(90, 3_000);
+  assert.equal(listed.error, undefined, "tools/list is not refused");
+  assert.ok(listed.result);
 });
 
 // The schemas the worker registers, so recovery calls validate here as they
@@ -619,7 +658,7 @@ test("a timed-out catalog call names itself and offers its retry as a validated 
   assert.equal(redacted.meta.nextActions, undefined, "arguments changed by redaction are not offered for a retry");
 });
 
-test("a restarted catalog call names itself, offers its retry as a next action and names no 8.x input", () => {
+test("a restarted catalog call names itself, names no 8.x input and offers no same-call retry when told to narrow", () => {
   const base = {
     durationMs: 900,
     lastStage: "target-lookup",
@@ -637,7 +676,7 @@ test("a restarted catalog call names itself, offers its retry as a next action a
   assert.equal(catalog.error.detail, "The worker process exited while handling tools/call (mixin-validate).");
   assert.equal(catalog.meta.restart?.tool, "mixin-validate");
   assert.equal("suggestedCall" in catalog.error, false);
-  assert.deepEqual(catalog.meta.nextActions, [{ tool: "mixin-validate", params: MIXIN_ARGS }]);
+  assert.equal("nextActions" in catalog.meta, false, "the hint says to narrow the call, so the same call is not offered");
   assert.deepEqual(catalog.error.hints, [
     "lastStage=target-lookup at index 6/9 — validate fewer mixin classes per call and retry"
   ]);
@@ -649,7 +688,7 @@ test("a restarted catalog call names itself, offers its retry as a next action a
     toolArgsRedactedModified: false
   }));
   assert.equal(project.meta.restart?.tool, "project-validate");
-  assert.deepEqual(project.meta.nextActions, [{ tool: "project-validate", params: { projectPath: "/workspace/example-mod" } }]);
+  assert.equal("nextActions" in project.meta, false, "the hint says to narrow the call, so the same call is not offered");
   assert.deepEqual(project.error.hints, [
     "lastStage=target-lookup at index 6/9 — validate its mixin configs one at a time with mixin-validate configPaths and retry"
   ]);
@@ -668,6 +707,61 @@ test("a restarted catalog call names itself, offers its retry as a next action a
     params: { task: "project-summary", subject: { kind: "workspace", projectPath: "/workspace/example-mod" } }
   });
   assert.equal(eightX.meta.nextActions, undefined, "the 8.x reply keeps error.suggestedCall and gains no next actions");
+});
+
+test("a restarted catalog call offers the same call again only when the recommendation is to resend it", () => {
+  const request = {
+    id: 30,
+    method: "tools/call",
+    toolName: "mixin-validate",
+    toolArgsRedacted: { ...MIXIN_ARGS },
+    toolArgsRedactedModified: false,
+    startedAt: 0,
+    lastStage: "mixin-validation",
+    lastStageStartedAt: 0
+  };
+  const now = 10_000;
+  const cases = [
+    {
+      recommendation: "same-request",
+      request,
+      exit: { code: 1, signal: null },
+      recentRestarts: [],
+      hint: "lastStage=mixin-validation — retry the same request"
+    },
+    {
+      recommendation: "clear-cache",
+      request,
+      exit: { code: null, signal: "SIGKILL" as const },
+      recentRestarts: [],
+      hint: "lastStage=mixin-validation — clear cache and retry"
+    },
+    {
+      // With this one, three exits inside the restart window.
+      recommendation: "report-bug",
+      request,
+      exit: { code: 1, signal: null },
+      recentRestarts: [now - 2_000, now - 1_000],
+      hint: "lastStage=mixin-validation — report a bug — repeated worker exits"
+    },
+    {
+      recommendation: "narrow-query",
+      request: { ...request, lastStage: "target-lookup", lastStageMeta: { targetIndex: 6, targetTotal: 9 } },
+      exit: { code: 1, signal: null },
+      recentRestarts: [],
+      hint: "lastStage=target-lookup at index 6/9 — validate fewer mixin classes per call and retry"
+    }
+  ];
+  for (const { recommendation, request: pending, exit, recentRestarts, hint } of cases) {
+    const body = syntheticBody(buildWorkerRestartReply(pending, exit, now, recentRestarts));
+    assert.equal(body.meta.restart?.retryRecommendation, recommendation, `${recommendation}: premise`);
+    assert.deepEqual(body.error.hints, [hint], `${recommendation}: the hint is unchanged`);
+    if (recommendation === "same-request") {
+      assert.deepEqual(body.meta.nextActions, [{ tool: "mixin-validate", params: MIXIN_ARGS }]);
+    } else {
+      assert.equal("nextActions" in body.meta, false, `${recommendation}: the call that exited the worker is not offered again`);
+    }
+  }
 });
 
 test("the validate-project timeout reply keeps its frozen 8.x shape plus meta.deprecated", () => {

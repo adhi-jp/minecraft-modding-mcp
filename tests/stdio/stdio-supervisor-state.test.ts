@@ -170,46 +170,163 @@ function modernMeta(): Record<string, unknown> {
  * establishes/keeps the supervisor's modern era at admission so the tests do
  * not depend on unselected-state admission rules.
  */
-function modernCall(id: number, name: string): JSONRPCRequest {
+function modernCall(id: number, name: string, args: Record<string, unknown> = {}): JSONRPCRequest {
   return {
     jsonrpc: "2.0",
     id,
     method: "tools/call",
-    params: { _meta: modernMeta(), name, arguments: {} }
+    params: { _meta: modernMeta(), name, arguments: args }
   } as JSONRPCRequest;
 }
 
-test("running validate barrier queues two requests, forwards notifications, and overflows the third", (t) => {
-  const { supervisor, outbound, workerWrites } = createHarness();
-  t.after(() => clearHarnessTimers(supervisor));
-  supervisor.handleClientMessage(modernCall(1, "validate-project"));
-  supervisor.handleClientMessage(modernCall(2, "list-versions"));
-  supervisor.handleClientMessage(modernCall(3, "list-versions"));
-  const writesBeforeNotification = workerWrites.length;
-  supervisor.handleClientMessage({
-    jsonrpc: "2.0",
-    method: "notifications/progress",
-    params: { _meta: modernMeta(), progressToken: "p", progress: 1 }
-  } as JSONRPCMessage);
-  assert.equal(workerWrites.length, writesBeforeNotification + 1);
-  assert.equal(supervisor.queuedRequests.length, 2);
-
-  supervisor.handleClientMessage(modernCall(4, "list-versions"));
-  const overflow = outbound.at(-1) as { result?: { structuredContent?: { error?: { code?: string }; meta?: { queue?: { queuedCount?: number } } } } };
-  assert.equal(overflow.result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
-  assert.equal(overflow.result?.structuredContent?.meta?.queue?.queuedCount, 2);
-
-  supervisor.handleClientMessage({
-    jsonrpc: "2.0",
-    id: 5,
-    method: "resources/read",
-    params: { _meta: modernMeta(), uri: "mc://versions" }
-  } as JSONRPCRequest);
-  assert.deepEqual(outbound.at(-1), {
-    jsonrpc: "2.0",
-    id: 5,
-    error: { code: -32000, message: "MCP supervisor request queue is full." }
+/** The request ids the worker received, in the order it received them. */
+function forwardedIds(workerWrites: string[]): number[] {
+  return workerWrites.flatMap((frame) => {
+    const match = /"id":(\d+)/.exec(frame);
+    return match ? [Number(match[1])] : [];
   });
+}
+
+const PROJECT_PATH = "/workspace/example-mod";
+
+/**
+ * The calls that get the deadline and run alone: the two project-wide
+ * validations, and `mixin-validate` only in its project-wide form.
+ */
+const LONG_RUNNING_CALLS: ReadonlyArray<readonly [label: string, tool: string, args: Record<string, unknown>]> = [
+  ["validate-project", "validate-project", {}],
+  ["project-validate", "project-validate", { projectPath: PROJECT_PATH }],
+  ["mixin-validate with discover: true", "mixin-validate", { discover: true, projectPath: PROJECT_PATH }]
+];
+
+/**
+ * `mixin-validate` calls that validate named sources rather than a whole
+ * project, and arguments whose `discover` is anything but the boolean `true`
+ * (the worker rejects those; the supervisor does not judge them).
+ */
+const ORDINARY_MIXIN_VALIDATE_ARGS: ReadonlyArray<readonly [label: string, args: Record<string, unknown>]> = [
+  ["source", { source: "@Mixin(Foo.class) class FooMixin {}", version: "1.21.10", mapping: "mojang" }],
+  ["paths", { paths: [`${PROJECT_PATH}/src/main/java/FooMixin.java`], projectPath: PROJECT_PATH }],
+  ["configPaths", { configPaths: [`${PROJECT_PATH}/src/main/resources/example.mixins.json`], projectPath: PROJECT_PATH }],
+  ["discover: false", { discover: false, projectPath: PROJECT_PATH }],
+  ['discover: "true"', { discover: "true", projectPath: PROJECT_PATH }],
+  ["no input form", {}]
+];
+
+for (const [label, tool, args] of LONG_RUNNING_CALLS) {
+  test(`running ${label} barrier queues two requests, forwards notifications, and overflows the third`, (t) => {
+    const { supervisor, outbound, workerWrites } = createHarness();
+    t.after(() => clearHarnessTimers(supervisor));
+    supervisor.handleClientMessage(modernCall(1, tool, args));
+    supervisor.handleClientMessage(modernCall(2, "list-versions"));
+    supervisor.handleClientMessage(modernCall(3, "list-versions"));
+    const writesBeforeNotification = workerWrites.length;
+    supervisor.handleClientMessage({
+      jsonrpc: "2.0",
+      method: "notifications/progress",
+      params: { _meta: modernMeta(), progressToken: "p", progress: 1 }
+    } as JSONRPCMessage);
+    assert.equal(workerWrites.length, writesBeforeNotification + 1);
+    assert.equal(supervisor.queuedRequests.length, 2);
+
+    supervisor.handleClientMessage(modernCall(4, "list-versions"));
+    const overflow = outbound.at(-1) as { result?: { structuredContent?: { error?: { code?: string }; meta?: { queue?: { queuedCount?: number } } } } };
+    assert.equal(overflow.result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
+    assert.equal(overflow.result?.structuredContent?.meta?.queue?.queuedCount, 2);
+
+    supervisor.handleClientMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "resources/read",
+      params: { _meta: modernMeta(), uri: "mc://versions" }
+    } as JSONRPCRequest);
+    assert.deepEqual(outbound.at(-1), {
+      jsonrpc: "2.0",
+      id: 5,
+      error: { code: -32000, message: "MCP supervisor request queue is full." }
+    });
+  });
+}
+
+for (const [label, args] of ORDINARY_MIXIN_VALIDATE_ARGS) {
+  test(`mixin-validate with ${label} is forwarded beside other calls with no deadline and no barrier`, (t) => {
+    const { supervisor, outbound, workerWrites } = createHarness();
+    t.after(() => clearHarnessTimers(supervisor));
+
+    supervisor.handleClientMessage(modernCall(1, "version-list"));
+    supervisor.handleClientMessage(modernCall(2, "mixin-validate", args));
+    for (const id of [3, 4, 5, 6]) supervisor.handleClientMessage(modernCall(id, "version-list"));
+    supervisor.handleClientMessage({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/list",
+      params: { _meta: modernMeta() }
+    } as JSONRPCRequest);
+
+    const pending = supervisor.pendingRequests.get("number:2") as { deadlineTimer?: NodeJS.Timeout } | undefined;
+    assert.ok(pending, "the call is in flight");
+    assert.equal(pending.deadlineTimer, undefined, "no deadline is armed");
+    assert.equal(supervisor.runningValidateKey, undefined);
+    assert.equal(supervisor.validateBarrierKey, undefined);
+    assert.deepEqual(forwardedIds(workerWrites), [1, 2, 3, 4, 5, 6, 7], "every call reaches the worker at once");
+    assert.equal(supervisor.queuedRequests.length, 0, "nothing waits in the supervisor");
+    assert.deepEqual(outbound, [], "nothing is refused");
+  });
+}
+
+test("a deadline fired for the id of an ordinary mixin-validate call leaves the call running", (t) => {
+  const { supervisor, outbound } = createHarness();
+  let recoveries = 0;
+  supervisor.recoverTimedOutWorker = () => { recoveries += 1; };
+  t.after(() => clearHarnessTimers(supervisor));
+  supervisor.handleClientMessage(modernCall(2, "mixin-validate", { source: "class FooMixin {}", version: "1.21.10", mapping: "mojang" }));
+
+  supervisor.handleValidateProjectDeadline("number:2");
+
+  assert.deepEqual(outbound, [], "no timeout reply");
+  assert.equal(recoveries, 0, "the worker is not replaced");
+  assert.ok(supervisor.pendingRequests.has("number:2"), "the call is still waiting for the worker's answer");
+});
+
+test("an ordinary mixin-validate call queued behind a long-running call is drained beside the call after it", (t) => {
+  const { supervisor, workerWrites } = createHarness();
+  const child = supervisor.child as FakeChild;
+  t.after(() => clearHarnessTimers(supervisor));
+  supervisor.handleClientMessage(modernCall(1, "project-validate", { projectPath: PROJECT_PATH }));
+  supervisor.handleClientMessage(modernCall(2, "mixin-validate", { configPaths: [`${PROJECT_PATH}/example.mixins.json`] }));
+  supervisor.handleClientMessage(modernCall(3, "version-list"));
+  assert.equal(supervisor.queuedRequests.length, 2, "both wait while project-validate runs");
+
+  supervisor.handleWorkerMessage(child, { jsonrpc: "2.0", id: 1, result: { content: [] } } as JSONRPCMessage);
+
+  assert.deepEqual(forwardedIds(workerWrites), [1, 2, 3], "the queue drains in one pass");
+  assert.equal(supervisor.runningValidateKey, undefined);
+  assert.equal(supervisor.validateBarrierKey, undefined);
+  const drained = supervisor.pendingRequests.get("number:2") as { deadlineTimer?: NodeJS.Timeout } | undefined;
+  assert.equal(drained?.deadlineTimer, undefined, "the drained call has no deadline");
+});
+
+test("a project-wide mixin-validate queued behind another call takes the barrier when drained and lifts it when answered", (t) => {
+  const { supervisor, workerWrites } = createHarness();
+  const child = supervisor.child as FakeChild;
+  t.after(() => clearHarnessTimers(supervisor));
+  supervisor.handleClientMessage(modernCall(1, "version-list"));
+  supervisor.handleClientMessage(modernCall(2, "mixin-validate", { discover: true, projectPath: PROJECT_PATH }));
+  supervisor.handleClientMessage(modernCall(3, "version-list"));
+  assert.deepEqual(forwardedIds(workerWrites), [1]);
+  assert.equal(supervisor.validateBarrierKey, "number:2", "the queued call raises the barrier");
+  const queued = supervisor.queuedRequests[0]?.pending as { id?: number; deadlineTimer?: NodeJS.Timeout } | undefined;
+  assert.equal(queued?.id, 2);
+  assert.ok(queued?.deadlineTimer, "its deadline runs while it waits");
+
+  supervisor.handleWorkerMessage(child, { jsonrpc: "2.0", id: 1, result: { content: [] } } as JSONRPCMessage);
+  assert.deepEqual(forwardedIds(workerWrites), [1, 2], "it then runs alone");
+  assert.equal(supervisor.runningValidateKey, "number:2");
+
+  supervisor.handleWorkerMessage(child, { jsonrpc: "2.0", id: 2, result: { content: [] } } as JSONRPCMessage);
+  assert.equal(supervisor.runningValidateKey, undefined);
+  assert.equal(supervisor.validateBarrierKey, undefined);
+  assert.deepEqual(forwardedIds(workerWrites), [1, 2, 3], "its answer releases the call behind it");
 });
 
 test("overflowing validate-project never acquires a deadline timer or barrier", () => {
@@ -277,14 +394,14 @@ test("queue deadline returns phase queue without worker recovery", (t) => {
   assert.equal(supervisor.childReady, true);
 });
 
-for (const tool of ["validate-project", "project-validate", "mixin-validate"] as const) {
-  test(`a running ${tool} call holds the barrier, keeps later calls queued and times out under its own name`, (t) => {
+for (const [label, tool, args] of LONG_RUNNING_CALLS) {
+  test(`a running ${label} call holds the barrier, keeps later calls queued and times out under its own name`, (t) => {
     const { supervisor, outbound, workerWrites } = createHarness();
     let recoveries = 0;
     supervisor.recoverTimedOutWorker = () => { recoveries += 1; };
     t.after(() => clearHarnessTimers(supervisor));
 
-    supervisor.handleClientMessage(modernCall(90, tool));
+    supervisor.handleClientMessage(modernCall(90, tool, args));
     const pending = supervisor.pendingRequests.get("number:90") as { deadlineTimer?: NodeJS.Timeout } | undefined;
     assert.ok(pending?.deadlineTimer, `${tool} gets a deadline`);
     assert.equal(supervisor.runningValidateKey, "number:90");

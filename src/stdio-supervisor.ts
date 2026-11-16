@@ -35,7 +35,7 @@ import { decorateSyntheticReply } from "./synthetic-decorator.js";
 import {
   aliasDeprecation,
   isCatalogToolName,
-  isLongRunningToolName,
+  isLongRunningToolCall,
   type AliasDeprecation
 } from "./tools/inventory.js";
 import { finalizeNextActions } from "./tools/next-actions.js";
@@ -316,6 +316,15 @@ export type PendingRequestSnapshot = {
 type PendingRequest = PendingRequestSnapshot & {
   deadlineTimer?: NodeJS.Timeout;
   timeoutPhase?: "queue" | "running";
+  /**
+   * Whether this request gets the long-running deadline and exclusive
+   * dispatch, decided once by createPendingRequest from the tool name and
+   * arguments. Admission, dispatch, queue draining, the deadline and the
+   * response's cleanup all read this one answer: a request that took the
+   * barrier under one classification and was released under another would
+   * leave the barrier standing.
+   */
+  readonly longRunning: boolean;
 };
 
 type QueuedRequest = {
@@ -573,9 +582,12 @@ function isServedToolName(name: string | undefined): boolean {
   return name !== undefined && (registeredToolCount() === 0 || getToolSchema(name) !== undefined);
 }
 
-/** A served tool that gets the long-running deadline and exclusive dispatch. */
-function isServedLongRunningToolName(name: string | undefined): boolean {
-  return isLongRunningToolName(name) && isServedToolName(name);
+/**
+ * Whether a call of a served tool gets the long-running deadline and exclusive
+ * dispatch. Asked only at admission; see PendingRequest.longRunning.
+ */
+function isServedLongRunningCall(name: string | undefined, args: unknown): boolean {
+  return isLongRunningToolCall(name, args) && isServedToolName(name);
 }
 
 /**
@@ -675,10 +687,12 @@ export function buildValidateProjectTimeoutReply(
     hints: ["Retry the request or narrow the validation scope."]
   };
   const toolName = request.toolName;
+  // Only a request that held a deadline reaches this reply, so the 8.x retry
+  // is offered for the one 8.x tool it names as timed out, without asking
+  // again whether the call was long-running.
   if (
     catalogTool === undefined &&
-    toolName !== undefined &&
-    isServedLongRunningToolName(toolName) &&
+    toolName === timedOutTool &&
     request.toolArgsRedacted !== undefined &&
     !request.toolArgsRedactedModified &&
     getToolSchema(toolName) !== undefined
@@ -869,9 +883,11 @@ export function buildSyntheticCallToolResult(
     syntheticSource: "supervisor",
     restart
   };
-  if (catalogTool !== undefined) {
+  if (catalogTool !== undefined && ctx.retryRecommendation === "same-request") {
     // A catalog tool offers the retry as validated meta.nextActions instead
-    // of error.suggestedCall.
+    // of error.suggestedCall, and only when the advice is to send the same
+    // request: after repeated exits, a crash signal or an over-wide lookup,
+    // replaying the call that ended the worker would contradict the hint.
     const nextActions = catalogRetryNextActions(
       catalogTool,
       ctx.toolArgsRedacted,
@@ -1690,7 +1706,6 @@ export class StdioSupervisor {
       this.writeSyntheticReply(pending, reply);
       return;
     }
-    const isValidate = isServedLongRunningToolName(pending.toolName);
     const dispatchImmediately = this.canDispatchImmediately(pending);
     if (!dispatchImmediately && this.queuedRequests.length >= MAX_SUPERVISOR_QUEUE) {
       this.writeSyntheticReply(
@@ -1754,7 +1769,7 @@ export class StdioSupervisor {
       return;
     }
 
-    if (isValidate) {
+    if (pending.longRunning) {
       pending.timeoutPhase = "queue";
       const elapsedAtAdmission = Math.max(0, this.monotonicNow() - pending.startedAt);
       pending.deadlineTimer = this.timerScheduler(
@@ -1987,16 +2002,21 @@ export class StdioSupervisor {
    * "legacy", even when the initialize carries a _meta envelope).
    */
   private createPendingRequest(message: JSONRPCRequest): PendingRequest {
+    const params = message.method === "tools/call"
+      ? (message.params ?? {}) as { name?: unknown; arguments?: unknown }
+      : undefined;
+    const toolName = typeof params?.name === "string" ? params.name : undefined;
     const pending: PendingRequest = {
       id: message.id as RequestId,
       method: message.method,
       startedAt: this.monotonicNow(),
       mode: this.modeForMessage(message),
-      era: this.era
+      era: this.era,
+      // The arguments as sent, not their redacted copy: redaction can drop keys.
+      longRunning: params !== undefined && isServedLongRunningCall(toolName, params.arguments)
     };
-    if (message.method === "tools/call") {
-      const params = (message.params ?? {}) as { name?: unknown; arguments?: unknown };
-      if (typeof params.name === "string") pending.toolName = params.name;
+    if (params !== undefined) {
+      if (toolName !== undefined) pending.toolName = toolName;
       const redacted = redactToolArgs(params.arguments);
       pending.toolArgsRedacted = redacted.args;
       pending.toolArgsRedactedModified = redacted.modified;
@@ -2006,7 +2026,7 @@ export class StdioSupervisor {
 
   private canDispatchImmediately(pending: PendingRequest): boolean {
     if (!this.childReady || !this.child || this.child.stdin.destroyed) return false;
-    if (isServedLongRunningToolName(pending.toolName)) {
+    if (pending.longRunning) {
       return (
         this.pendingRequests.size === 0 &&
         this.runningValidateKey === undefined &&
@@ -2056,7 +2076,7 @@ export class StdioSupervisor {
     // legally retry with the same id after a synthetic terminal reply).
     this.syntheticTombstones.delete(requestKey(pending.id));
     this.pendingRequests.set(requestKey(pending.id), pending);
-    if (isServedLongRunningToolName(pending.toolName)) {
+    if (pending.longRunning) {
       pending.timeoutPhase = "running";
       this.runningValidateKey = requestKey(pending.id);
       this.validateBarrierKey = requestKey(pending.id);
@@ -2256,7 +2276,7 @@ export class StdioSupervisor {
     }
 
     const pending = this.pendingRequests.get(key);
-    if (!pending || !isServedLongRunningToolName(pending.toolName)) return;
+    if (!pending || !pending.longRunning) return;
     // The live entry at this key may be a LATER request that reused the id
     // after this timer's request was already settled; only the captured
     // instance may be timed out here.
@@ -2285,7 +2305,7 @@ export class StdioSupervisor {
       if (this.runningValidateKey) return;
       const next = this.queuedRequests[0];
       const nextKey = requestKey(next.pending.id);
-      if (isServedLongRunningToolName(next.pending.toolName)) {
+      if (next.pending.longRunning) {
         this.validateBarrierKey = nextKey;
         if (
           this.pendingRequests.size > 0 ||
@@ -3027,7 +3047,7 @@ export class StdioSupervisor {
         // on a writeToClient/drainQueue fault) never touches these two fields,
         // so leaving them ordered after a throwing call would strand the
         // barrier and every validate-project admitted behind it, permanently.
-        if (isServedLongRunningToolName(pending?.toolName)) {
+        if (pending?.longRunning) {
           this.runningValidateKey = undefined;
           if (this.validateBarrierKey === key) this.validateBarrierKey = undefined;
         }

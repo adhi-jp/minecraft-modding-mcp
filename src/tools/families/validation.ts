@@ -64,8 +64,9 @@ import { isRoutineNotice } from "../warnings.js";
  * Validation family: mixin source checked against a Minecraft version's
  * bytecode, a Loom workspace's discovered mixin configs, access wideners and
  * access transformers, one access widener or transformer, and one mixin
- * target member. `mixin-validate` and `project-validate` are long-running:
- * the stdio supervisor gives them its deadline and runs each call alone.
+ * target member. `project-validate`, and `mixin-validate` with `discover: true`,
+ * are long-running: the stdio supervisor gives those calls its deadline and
+ * runs each alone.
  */
 
 // ---------------------------------------------------------------------------
@@ -435,7 +436,7 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
   description:
     "Validate Mixin classes against a Minecraft version's bytecode. Pass exactly one of source, paths, configPaths " +
     "or discover:true (each *.mixins.json under projectPath). Without projectPath, version and mapping are required; " +
-    "with it, an omitted one is read from the project, else the call is blocked. Long-running. " +
+    "with it, an omitted one is read from the project, else the call is blocked. " +
     'Example: {"configPaths":["/p/src/main/resources/m.mixins.json"],"projectPath":"/p"}',
   annotations: { readOnlyHint: true },
   inputSchema: mixinValidateInput,

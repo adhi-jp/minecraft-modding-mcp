@@ -18,8 +18,12 @@ export type CatalogToolInventoryEntry = {
   readonly name: string;
   /** Runs behind the shared heavy-tool execution gate. */
   readonly heavy?: boolean;
-  /** Gets the supervisor's deadline and exclusive-dispatch protection. */
-  readonly longRunning?: boolean;
+  /**
+   * Gets the supervisor's deadline and exclusive-dispatch protection: `true`
+   * for every call, `"discover"` only for a call whose arguments have
+   * `discover: true`, the form that walks a whole project.
+   */
+  readonly longRunning?: true | "discover";
 };
 
 export type AliasToolInventoryEntry = {
@@ -64,7 +68,7 @@ export const CATALOG_TOOL_INVENTORY: readonly CatalogToolInventoryEntry[] = [
   { name: "mod-search" },
   { name: "mod-remap" },
   { name: "project-validate", longRunning: true },
-  { name: "mixin-validate", longRunning: true },
+  { name: "mixin-validate", longRunning: "discover" },
   { name: "access-validate" },
   { name: "mixin-verify-target" },
   { name: "nbt-decode" },
@@ -214,10 +218,12 @@ export const ALIAS_BATCH_TOOL_NAMES: ReadonlySet<string> = namesWhere(
   (entry) => entry.batch === true
 );
 
-/** Catalog and alias tools that get the supervisor's deadline and exclusive dispatch. */
-export const LONG_RUNNING_TOOL_NAMES: ReadonlySet<string> = new Set([
-  ...namesWhere(CATALOG_TOOL_INVENTORY, (entry) => entry.longRunning === true),
-  ...namesWhere(ALIAS_TOOL_INVENTORY, (entry) => entry.longRunning === true)
+/** Each catalog and alias tool with a long-running form, and which calls have it. */
+const LONG_RUNNING_BY_NAME: ReadonlyMap<string, true | "discover"> = new Map([
+  ...CATALOG_TOOL_INVENTORY.flatMap((entry) =>
+    entry.longRunning === undefined ? [] : [[entry.name, entry.longRunning] as const]
+  ),
+  ...ALIAS_TOOL_INVENTORY.flatMap((entry) => (entry.longRunning === true ? [[entry.name, true] as const] : []))
 ]);
 
 const ALIAS_BY_NAME: ReadonlyMap<string, AliasToolInventoryEntry> = new Map(
@@ -232,8 +238,25 @@ export function isAliasToolName(name: string | undefined): boolean {
   return name !== undefined && ALIAS_TOOL_NAMES.has(name);
 }
 
-export function isLongRunningToolName(name: string | undefined): boolean {
-  return name !== undefined && LONG_RUNNING_TOOL_NAMES.has(name);
+/**
+ * Whether a call of this tool with these arguments gets the supervisor's
+ * deadline and exclusive dispatch. A `"discover"` tool's call counts only with
+ * its own `discover` property set to the boolean `true`; any other value, or
+ * none, makes it an ordinary call, and the worker judges the arguments as it
+ * does for every call.
+ */
+export function isLongRunningToolCall(name: string | undefined, args: unknown): boolean {
+  const longRunning = name === undefined ? undefined : LONG_RUNNING_BY_NAME.get(name);
+  if (longRunning === "discover") {
+    return (
+      args !== null &&
+      typeof args === "object" &&
+      !Array.isArray(args) &&
+      Object.hasOwn(args, "discover") &&
+      (args as { discover?: unknown }).discover === true
+    );
+  }
+  return longRunning === true;
 }
 
 export function aliasInventoryEntry(name: string): AliasToolInventoryEntry | undefined {

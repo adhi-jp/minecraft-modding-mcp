@@ -1149,9 +1149,10 @@ test("a queue-limit rejection lowers a barrier a QUEUED namesake owns, which re-
   child.stdin.destroyed = true;
   // The third owner shape: not the rejected instance and not a RUNNING
   // namesake, but another QUEUED request at the same id holding the barrier.
+  // `longRunning` is what admission stores for a validate-project call.
   supervisor.queuedRequests.push({
     message: modernCall(32, "validate-project"),
-    pending: { id: 32, method: "tools/call", toolName: "validate-project" }
+    pending: { id: 32, method: "tools/call", toolName: "validate-project", longRunning: true }
   } as never);
   supervisor.validateBarrierKey = "number:32";
 
