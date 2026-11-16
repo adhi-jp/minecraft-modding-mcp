@@ -2,8 +2,11 @@ import { ResourceNotFoundError } from "@modelcontextprotocol/server";
 import type { CallToolResult, ReadResourceResult, ServerContext } from "@modelcontextprotocol/server";
 import { PROBLEM_DETAILS_READ_CACHE_FIELDS } from "./cache-policy.js";
 import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from "./era-classifier.js";
+import { buildSuggestedCall } from "./build-suggested-call.js";
 import { ERROR_CODES, type ErrorCode } from "./errors.js";
 import {
+  type ExampleCall,
+  type SuggestedCall,
   problemClassification,
   extractAllowlistedContext,
   extractDidYouMean,
@@ -12,6 +15,9 @@ import {
   toHints
 } from "./error-mapping.js";
 import { extractValidatedSuggestionAndExamples } from "./tool-guidance.js";
+import { containsPlaceholder, finalizeNextActions } from "./tools/next-actions.js";
+import { translateServiceSuggestedCall, translateToolNamesInText } from "./tools/translation.js";
+import type { CatalogNextAction } from "./tools/types.js";
 
 type ObjectResultOptions = {
   isError?: boolean;
@@ -103,13 +109,65 @@ function isModernEraRequest(ctx: Pick<ServerContext, "mcpReq"> | undefined): boo
   );
 }
 
+type ResourceSuggestions = {
+  suggestedCall?: SuggestedCall;
+  exampleCalls?: Array<Omit<ExampleCall, "reason"> & { reason?: string }>;
+};
+
+/**
+ * The executable catalog form of a follow-up call a service suggested under
+ * an 8.x tool name, through the translation and validation a catalog tool
+ * reply applies; `undefined` when it has none or is only a template.
+ */
+export function catalogSuggestedCall(call: SuggestedCall): SuggestedCall | undefined {
+  const translated = translateServiceSuggestedCall(call);
+  const [kept] = translated !== undefined ? finalizeNextActions([translated]) : [];
+  if (kept === undefined || kept.template === true) return undefined;
+  return buildSuggestedCall({ tool: kept.tool, params: kept.params }).suggestedCall;
+}
+
+/**
+ * The suggestions of a resource error in catalog form, for a server that does
+ * not serve the 8.x aliases: each goes through the translation and validation
+ * a catalog tool reply applies to the same service suggestions, and one with
+ * no catalog form is left out. A translated suggestion that is a template
+ * (a `<...>` value to fill in) is not a call to run as given, so it joins the
+ * example calls.
+ */
+function catalogSuggestions(suggestedCall?: SuggestedCall, exampleCalls?: ExampleCall[]): ResourceSuggestions {
+  const primary = suggestedCall !== undefined ? translateServiceSuggestedCall(suggestedCall) : undefined;
+  const examples = (exampleCalls ?? []).flatMap((example): CatalogNextAction[] => {
+    const translated = translateServiceSuggestedCall(example);
+    if (translated === undefined) return [];
+    return [containsPlaceholder(translated.params) ? { ...translated, template: true } : translated];
+  });
+  const [kept] = primary !== undefined ? finalizeNextActions([primary]) : [];
+  const keptExamples = finalizeNextActions(examples);
+  if (kept?.template === true) keptExamples.unshift(kept);
+  const asExample = ({ tool, params, reason }: CatalogNextAction) => ({ tool, params, ...(reason !== undefined ? { reason } : {}) });
+  return {
+    ...(kept !== undefined && kept.template !== true ? buildSuggestedCall({ tool: kept.tool, params: kept.params }) : {}),
+    ...(keptExamples.length > 0 ? { exampleCalls: keptExamples.map(asExample) } : {})
+  };
+}
+
+export type ErrorResourceOptions = {
+  /**
+   * The server does not serve the 8.x aliases, so 8.x tool names the shared
+   * services write into the error become catalog names.
+   */
+  catalogToolsOnly?: boolean;
+};
+
 export function errorResource(
   uri: string,
   error: string | { message: string; code?: ErrorCode; details?: unknown },
-  ctx?: Pick<ServerContext, "mcpReq">
+  ctx?: Pick<ServerContext, "mcpReq">,
+  options: ErrorResourceOptions = {}
 ): ReadResourceResult {
   const isStr = typeof error === "string";
-  const detail = isStr ? error : error.message;
+  const catalogText = (text: string): string => (options.catalogToolsOnly ? translateToolNamesInText(text) : text);
+  const detail = catalogText(isStr ? error : error.message);
   const code = isStr ? ERROR_CODES.INVALID_INPUT : error.code ?? ERROR_CODES.INTERNAL;
   if (!isStr && isModernEraRequest(ctx) && isResourceNotFoundErrorCode(code)) {
     throw new ResourceNotFoundError(uri, detail);
@@ -119,9 +177,15 @@ export function errorResource(
   // extracted from the AppError details (reusing the tool-error helpers as-is so
   // the suggestedCall is validated through the single buildSuggestedCall gate).
   const details = isStr ? undefined : error.details;
-  const hints = toHints(details);
-  const { suggestedCall, exampleCalls } = extractValidatedSuggestionAndExamples(details);
-  const fieldErrors = extractFieldErrorsFromDetails(details);
+  const hints = toHints(details)?.map(catalogText);
+  const validatedSuggestions = extractValidatedSuggestionAndExamples(details);
+  const { suggestedCall, exampleCalls }: ResourceSuggestions = options.catalogToolsOnly
+    ? catalogSuggestions(validatedSuggestions.suggestedCall, validatedSuggestions.exampleCalls)
+    : validatedSuggestions;
+  const fieldErrors = extractFieldErrorsFromDetails(details)?.map((fieldError) => ({
+    ...fieldError,
+    message: catalogText(fieldError.message)
+  }));
   const context = extractAllowlistedContext(details);
   const didYouMean = extractDidYouMean(details);
   // The field-returning form, so a SHORTENED inventory says so here too. The

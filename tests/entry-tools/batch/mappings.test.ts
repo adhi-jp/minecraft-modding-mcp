@@ -11,6 +11,7 @@ import type {
   FindMappingInput,
   FindMappingOutput
 } from "../../../src/source-service.ts";
+import "../../helpers/deprecated-tools-on.ts";
 import "../../../src/index.ts";
 
 function buildOkMapping(input: FindMappingInput): FindMappingOutput {

@@ -20,7 +20,8 @@ import {
 import { CATALOG_SIZE_BUDGET, listingSize, type ListedTool } from "../tools/catalog-lint.ts";
 
 /**
- * The default tools/list in both eras: the catalog tools first, then every
+ * The tools/list of both eras with `MCP_DEPRECATED_TOOLS=on` (set below,
+ * before the server module loads): the catalog tools first, then every
  * 8.x tool as a deprecated alias with a minimal entry — a description naming
  * the removal release and the replacing catalog tools, the permissive input
  * schema `{ "type": "object" }`, `_meta.deprecated`, and the 8.x annotations,
@@ -32,7 +33,7 @@ import { CATALOG_SIZE_BUDGET, listingSize, type ListedTool } from "../tools/cata
 const root = mkdtempSync(join(tmpdir(), "alias-listing-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
-delete process.env.MCP_DEPRECATED_TOOLS;
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 /** Σ of the 41 alias entries, same formula as the catalog budget. */
 const ALIAS_SIZE_BUDGET = 15_000;

@@ -573,7 +573,7 @@ function buildSyntheticToolResult(
  * Whether the server serves a tool of this name. The tool schema registry is
  * authoritative: src/cli.ts loads the server module before the supervisor
  * starts, under the same environment as the worker, so a deprecated alias
- * switched off with MCP_DEPRECATED_TOOLS=off is absent from it, exactly like
+ * not switched on with MCP_DEPRECATED_TOOLS=on is absent from it, exactly like
  * an unknown name. An empty registry (a supervisor constructed without the
  * server module) treats every name as served — the same population gate as
  * the legacy unknown-tool intercept.

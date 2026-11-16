@@ -26,6 +26,8 @@ import { startCatalogSession, type CatalogSession, type SessionFrame } from "./c
 const root = mkdtempSync(join(tmpdir(), "catalog-nbt-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 const INPUT_LIMIT = 4096;
 process.env.MCP_MAX_NBT_INPUT_BYTES = String(INPUT_LIMIT);
 

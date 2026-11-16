@@ -171,7 +171,7 @@ const BATCH_DETAIL_TOOL_NAMES = new Set([...ALIAS_BATCH_TOOL_NAMES]);
 // src/registration-adapter.ts: a validation-bypassing Standard Schema adapter
 // keeps runTool() the single source of truth for validation and error
 // envelopes, tools/list shows a minimal deprecation entry, and every reply
-// gains meta.deprecated. MCP_DEPRECATED_TOOLS=off leaves them unregistered.
+// gains meta.deprecated. They are registered only with MCP_DEPRECATED_TOOLS=on.
 
 const config = loadConfig();
 const nbtLimits = {
@@ -756,13 +756,13 @@ const server = new McpServer({
   instructions: serverInstructions(config.deprecatedToolsEnabled)
 });
 
-registerResources(server, sourceService);
+registerResources(server, sourceService, { deprecatedToolsEnabled: config.deprecatedToolsEnabled });
 
 // Deferred tool-registration capture: the adapter import is RENAMED to
 // registerAliasToolDirect, and this local wrapper function takes the original
 // name, so every call site below records {name, thunk} in call-site order;
 // the executor at the bottom of this function replays them in the
-// era-appropriate order. With MCP_DEPRECATED_TOOLS=off the aliases record
+// era-appropriate order. Unless MCP_DEPRECATED_TOOLS=on the aliases record
 // nothing, so they are neither listed nor callable.
 const pendingToolRegistrations: Array<{ name: string; register: () => void; catalog?: true }> = [];
 const registerAliasTool: typeof registerAliasToolDirect = (srv, name, annotations, handler) => {

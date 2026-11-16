@@ -24,6 +24,9 @@ import { errorResource } from "../../src/mcp-helpers.ts";
 import { mapErrorToProblem } from "../../src/tool-guidance.ts";
 import { legacyHandshake, startInProcessSession } from "../stdio/inprocess-era-serve.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 const dbDownRoot = await mkdtemp(join(tmpdir(), "mcp-tool-envelope-db-down-"));
 const blockingParent = join(dbDownRoot, "regular-file");
 await writeFile(blockingParent, "not a directory", "utf8");

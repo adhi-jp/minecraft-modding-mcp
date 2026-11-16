@@ -16,6 +16,8 @@ import { startCatalogSession } from "./catalog-session.ts";
 const root = mkdtempSync(join(tmpdir(), "catalog-registration-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 function probeSpec(name: string): CatalogToolSpec {
   return {

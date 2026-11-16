@@ -114,7 +114,8 @@ test("tool-reference.md lists the tool catalog first and the deprecated 8.x tool
   const deprecated = topSection(doc, "## Deprecated 8.x tools");
   assert.match(deprecated, /deprecated aliases, removed in 10\.0\.0 at the earliest/);
   assert.match(deprecated, /still accepts its 8\.x inputs/);
-  assert.match(deprecated, /`MCP_DEPRECATED_TOOLS=off`/);
+  assert.match(deprecated, /only with `MCP_DEPRECATED_TOOLS=on`/);
+  assert.doesNotMatch(doc, /`MCP_DEPRECATED_TOOLS=off` (leaves|to leave)/, "leaving the aliases out takes no setting");
   for (const heading of [
     "### Which Tool for Which Question",
     "### Essential Conventions",

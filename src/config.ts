@@ -185,8 +185,10 @@ function buildArtifactsDirectory(cacheDir: string): string {
 /** The service configuration plus the server's own tool-surface switch. */
 export type ServerConfig = Config & {
   /**
-   * Registers the deprecated aliases of the 8.x tools (default `true`);
-   * `MCP_DEPRECATED_TOOLS=off` leaves them unlisted and uncallable.
+   * Registers the deprecated aliases of the 8.x tools only when
+   * `MCP_DEPRECATED_TOOLS=on`; otherwise they are unlisted and uncallable,
+   * because a client that lists tools by name alone cannot show which ones
+   * are deprecated.
    */
   deprecatedToolsEnabled: boolean;
 };
@@ -330,7 +332,7 @@ export function loadConfig(): ServerConfig {
       64,
       Number.MAX_SAFE_INTEGER
     ),
-    deprecatedToolsEnabled: parseBoolean(process.env.MCP_DEPRECATED_TOOLS, true)
+    deprecatedToolsEnabled: parseBoolean(process.env.MCP_DEPRECATED_TOOLS, false)
   };
 }
 

@@ -1,6 +1,6 @@
 # Example Requests
 
-The requests under [Catalog Tools](#catalog-tools) come first. The requests for the deprecated 8.x tools follow under [Deprecated 8.x Tools](#deprecated-8x-tools); those tools still accept them until their removal in 10.0.0 at the earliest, and [tool-reference.md → Migration from 8.x](tool-reference.md#migration-from-8x) names the catalog tools that replace each one.
+The requests under [Catalog Tools](#catalog-tools) come first. The requests for the deprecated 8.x tools follow under [Deprecated 8.x Tools](#deprecated-8x-tools); a server started with `MCP_DEPRECATED_TOOLS=on` still accepts them until those tools are removed in 10.0.0 at the earliest, and [tool-reference.md → Migration from 8.x](tool-reference.md#migration-from-8x) names the catalog tools that replace each one.
 
 ## Catalog Tools
 
@@ -593,7 +593,7 @@ The preview deletes nothing: `result.cache.deletedEntries` and `deletedBytes` co
 
 ## Deprecated 8.x Tools
 
-These requests are for the deprecated 8.x tools, which accept them until their removal in 10.0.0 at the earliest. [tool-reference.md → Migration from 8.x](tool-reference.md#migration-from-8x) names the catalog tools that replace each one, and the catalog requests above show the same work.
+These requests are for the deprecated 8.x tools, which the server registers only when its environment sets `MCP_DEPRECATED_TOOLS=on` and which accept them until their removal in 10.0.0 at the earliest. [tool-reference.md → Migration from 8.x](tool-reference.md#migration-from-8x) names the catalog tools that replace each one, and the catalog requests above show the same work.
 
 ### 8.x Workflow Tools
 

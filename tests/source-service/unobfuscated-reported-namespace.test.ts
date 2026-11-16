@@ -134,7 +134,7 @@ async function readArtifactMetadataResource(service: SourceServiceType, artifact
       if (name === "artifact-metadata") handler = registered;
     }
   };
-  registerResources(server as never, service);
+  registerResources(server as never, service, { deprecatedToolsEnabled: false });
   const result = await handler!(new URL(`mc://artifact/${artifactId}`), { artifactId });
   return JSON.parse(result.contents[0].text).result as Record<string, unknown>;
 }

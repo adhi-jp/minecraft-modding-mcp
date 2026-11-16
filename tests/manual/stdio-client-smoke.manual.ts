@@ -509,7 +509,9 @@ async function main(): Promise<boolean> {
     NODE_ENV: "production",
     MCP_CACHE_DIR: cacheDir,
     MCP_SQLITE_PATH: sqlitePath,
-    MCP_SUPERVISOR_CHILD_PID_FILE: workerPidFile
+    MCP_SUPERVISOR_CHILD_PID_FILE: workerPidFile,
+    // The smoke drives the 8.x tools, which the server registers only on request.
+    MCP_DEPRECATED_TOOLS: "on"
   };
 
   await mkdir(cacheDir, { recursive: true });

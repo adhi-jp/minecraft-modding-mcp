@@ -12,6 +12,7 @@ import type {
   GetClassSourceInput,
   ResolveArtifactInput
 } from "../../../src/source-service.ts";
+import "../../helpers/deprecated-tools-on.ts";
 import "../../../src/index.ts";
 import { buildOkSource, buildResolved } from "../../helpers/batch-fixtures.ts";
 

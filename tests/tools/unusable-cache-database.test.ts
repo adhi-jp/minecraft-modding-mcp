@@ -28,6 +28,8 @@ const sqlitePath = join(cacheDir, "source-cache.db");
 process.env.MCP_CACHE_DIR = cacheDir;
 process.env.MCP_SQLITE_PATH = sqlitePath;
 process.env.MCP_FETCH_RETRIES = "0";
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const fetchedUrls: string[] = [];
 const originalFetch = globalThis.fetch;

@@ -9,6 +9,9 @@ import test from "node:test";
 import { selectManualStdioMode } from "../helpers/manual-stdio-bridge.ts";
 import { skipWithoutCapability } from "../helpers/runtime-capabilities.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 const execFileAsync = promisify(execFile);
 
 async function waitForFileText(path: string, timeoutMs: number): Promise<string> {

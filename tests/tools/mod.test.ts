@@ -52,6 +52,8 @@ process.env.MCP_SQLITE_PATH = join(cacheDir, "source-cache.db");
 process.env.MCP_LOCAL_M2 = join(root, "m2");
 process.env.MCP_FETCH_RETRIES = "0";
 process.env.MCP_FETCH_TIMEOUT_MS = "1000";
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const fetchedUrls: string[] = [];
 const originalFetch = globalThis.fetch;

@@ -14,6 +14,9 @@ import { skipWithoutCapability } from "../helpers/runtime-capabilities.ts";
 import { stopSupervisor } from "../helpers/stdio-child-lifecycle.ts";
 import { startWireSession as startSupervisor, waitFor } from "../helpers/stdio-wire-session.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 /**
  * Live-SDK structural drift guard.
  *

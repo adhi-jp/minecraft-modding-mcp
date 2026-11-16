@@ -15,6 +15,9 @@ import {
 } from "../../src/stdio-supervisor.ts";
 import * as supervisorModule from "../../src/stdio-supervisor.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 const supervisorExports = supervisorModule as Record<string, unknown>;
 
 test("validate-project timeout configuration accepts only bounded ASCII decimals", () => {

@@ -262,6 +262,19 @@ test("loadConfig parses indexed search flag values", async () => {
   );
 });
 
+test("loadConfig registers the deprecated 8.x aliases only when MCP_DEPRECATED_TOOLS asks for them", async () => {
+  for (const value of [undefined, "", "off", "0", "false", "no"]) {
+    await withEnv({ MCP_DEPRECATED_TOOLS: value }, () => {
+      assert.equal(loadConfig().deprecatedToolsEnabled, false, `MCP_DEPRECATED_TOOLS=${JSON.stringify(value)}`);
+    });
+  }
+  for (const value of ["on", "1", "true", "yes", " ON "]) {
+    await withEnv({ MCP_DEPRECATED_TOOLS: value }, () => {
+      assert.equal(loadConfig().deprecatedToolsEnabled, true, `MCP_DEPRECATED_TOOLS=${JSON.stringify(value)}`);
+    });
+  }
+});
+
 test("buildArtifactAlias produces a deterministic, canonical alias for version targets", () => {
   const artifactId = stableArtifactId(["version-marker", "1.21.10", "client"]);
   const alias = buildArtifactAlias({

@@ -7,8 +7,10 @@ import {
   VERSIONS_LIST_READ_CACHE_HINT
 } from "./cache-policy.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
-import { textResource, objectResource, errorResource } from "./mcp-helpers.js";
+import type { SuggestedCall } from "./error-mapping.js";
+import { catalogSuggestedCall, textResource, objectResource, errorResource } from "./mcp-helpers.js";
 import type { SourceService } from "./source-service.js";
+import { translateToolNamesInText } from "./tools/translation.js";
 
 function decodeTemplateParam(params: Record<string, string>, key: string): string {
   const value = params[key];
@@ -40,23 +42,71 @@ function decodeTemplateParam(params: Record<string, string>, key: string): strin
 
 type ResourceErrorCtx = Parameters<typeof errorResource>[2];
 
-async function withResourceErrors(
-  uri: URL,
-  ctx: ResourceErrorCtx,
-  fn: () => Promise<ReadResourceResult> | ReadResourceResult
-): Promise<ReadResourceResult> {
-  try {
-    return await fn();
-  } catch (e: unknown) {
-    if (isAppError(e)) return errorResource(uri.href, e, ctx);
-    throw e;
+/**
+ * A service result with the guidance it writes for 8.x callers in catalog
+ * form, for a server that does not serve the 8.x aliases. In the results of
+ * class-source-json and class-members only `warnings` and `suggestedCall` can
+ * name a tool; every other field is data and keeps its value. A suggested call
+ * with no catalog form is left out.
+ */
+function withCatalogGuidance(result: { warnings?: string[]; suggestedCall?: SuggestedCall }): Record<string, unknown> {
+  const guided: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(result)) {
+    if (key === "warnings" && Array.isArray(value)) {
+      guided[key] = value.map((warning: string) => translateToolNamesInText(warning));
+    } else if (key === "suggestedCall" && value !== undefined) {
+      const call = catalogSuggestedCall(value as SuggestedCall);
+      if (call !== undefined) guided[key] = call;
+    } else {
+      guided[key] = value;
+    }
   }
+  return guided;
 }
+
+const FIND_MAPPING_DESCRIPTION = {
+  aliases:
+    "Look up a CLASS mapping between two naming namespaces. This URI carries no owner, so field/method lookups (which need an owner) must use the find-member-mapping resource or the find-mapping tool.",
+  catalog:
+    "Look up a CLASS mapping between two naming namespaces. This URI carries no owner, so field/method lookups (which need an owner) must use the find-member-mapping resource or the symbol-map tool."
+};
+
+const FIND_MEMBER_MAPPING_DESCRIPTION = {
+  aliases:
+    "Look up a FIELD or METHOD mapping between two naming namespaces, including the owner class the member belongs to (required for member lookups). For exact method overload resolution, use the find-mapping tool with a descriptor.",
+  catalog:
+    "Look up a FIELD or METHOD mapping between two naming namespaces, including the owner class the member belongs to (required for member lookups). " +
+    'For exact method overload resolution, use the symbol-map tool with the method\'s `descriptor` in its `symbols` entry and `exact: true`.'
+};
+
+export type ResourceOptions = {
+  /** Whether the server serves the 8.x aliases that the shared services' suggestions name. */
+  deprecatedToolsEnabled: boolean;
+};
 
 export function registerResources(
   server: McpServer,
-  sourceService: SourceService
+  sourceService: SourceService,
+  options: ResourceOptions
 ): void {
+  const descriptions = options.deprecatedToolsEnabled ? "aliases" : "catalog";
+  const guided = (result: { warnings?: string[]; suggestedCall?: SuggestedCall }): Record<string, unknown> =>
+    options.deprecatedToolsEnabled ? (result as Record<string, unknown>) : withCatalogGuidance(result);
+  const withResourceErrors = async (
+    uri: URL,
+    ctx: ResourceErrorCtx,
+    fn: () => Promise<ReadResourceResult> | ReadResourceResult
+  ): Promise<ReadResourceResult> => {
+    try {
+      return await fn();
+    } catch (e: unknown) {
+      if (isAppError(e)) {
+        return errorResource(uri.href, e, ctx, { catalogToolsOnly: !options.deprecatedToolsEnabled });
+      }
+      throw e;
+    }
+  };
+
   // ── Fixed resources ──────────────────────────────────────────────
 
   server.registerResource("versions-list", "mc://versions/list",
@@ -101,7 +151,7 @@ export function registerResources(
         className: decodeTemplateParam(params as Record<string, string>, "className"),
         mode: "full"
       });
-      return objectResource(uri.href, result as unknown as Record<string, unknown>);
+      return objectResource(uri.href, guided(result));
     })
   );
 
@@ -119,7 +169,7 @@ export function registerResources(
 
   server.registerResource("find-mapping",
     new ResourceTemplate("mc://mappings/{version}/{sourceMapping}/{targetMapping}/{kind}/{name}", { list: undefined }),
-    { description: "Look up a CLASS mapping between two naming namespaces. This URI carries no owner, so field/method lookups (which need an owner) must use the find-member-mapping resource or the find-mapping tool.", mimeType: "application/json", cacheHint: RESOURCE_READ_CACHE_HINT },
+    { description: FIND_MAPPING_DESCRIPTION[descriptions], mimeType: "application/json", cacheHint: RESOURCE_READ_CACHE_HINT },
     async (uri, params, ctx) => withResourceErrors(uri, ctx, async () => {
       const result = await sourceService.findMapping({
         version: params.version as string,
@@ -134,7 +184,7 @@ export function registerResources(
 
   server.registerResource("find-member-mapping",
     new ResourceTemplate("mc://mappings/{version}/{sourceMapping}/{targetMapping}/{kind}/{owner}/{name}", { list: undefined }),
-    { description: "Look up a FIELD or METHOD mapping between two naming namespaces, including the owner class the member belongs to (required for member lookups). For exact method overload resolution, use the find-mapping tool with a descriptor.", mimeType: "application/json", cacheHint: RESOURCE_READ_CACHE_HINT },
+    { description: FIND_MEMBER_MAPPING_DESCRIPTION[descriptions], mimeType: "application/json", cacheHint: RESOURCE_READ_CACHE_HINT },
     async (uri, params, ctx) => withResourceErrors(uri, ctx, async () => {
       const result = await sourceService.findMapping({
         version: params.version as string,
@@ -156,7 +206,7 @@ export function registerResources(
         artifactId: params.artifactId as string,
         className: decodeTemplateParam(params as Record<string, string>, "className")
       });
-      return objectResource(uri.href, result as unknown as Record<string, unknown>);
+      return objectResource(uri.href, guided(result));
     })
   );
 

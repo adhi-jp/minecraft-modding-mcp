@@ -29,7 +29,7 @@ import { ALIAS_TOOL_NAMES } from "../../src/tools/inventory.ts";
 const root = mkdtempSync(join(tmpdir(), "alias-input-schema-parity-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
-delete process.env.MCP_DEPRECATED_TOOLS;
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const CONTRACTS_DIR = fileURLToPath(new URL("../fixtures/premigration/tool-contracts/", import.meta.url));
 

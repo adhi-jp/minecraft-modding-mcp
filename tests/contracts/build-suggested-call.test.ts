@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 process.env.MCP_CACHE_DIR ??= join(tmpdir(), "mcp-build-suggested-call-cache");
 
 test.before(async () => {

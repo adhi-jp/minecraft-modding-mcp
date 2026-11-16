@@ -50,6 +50,8 @@ delete process.env.MCP_VERSION_MANIFEST_URL;
 const root = mkdtempSync(join(tmpdir(), "alias-problemdetails-replay-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const FIXTURE_DIR = fileURLToPath(new URL("../fixtures/premigration/problemdetails/", import.meta.url));
 const CONTRACTS_DIR = fileURLToPath(new URL("../fixtures/premigration/tool-contracts/", import.meta.url));

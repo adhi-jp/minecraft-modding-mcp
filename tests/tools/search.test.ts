@@ -56,6 +56,8 @@ process.env.MCP_FETCH_RETRIES = "0";
 process.env.MCP_FETCH_TIMEOUT_MS = "1000";
 process.env.GRADLE_USER_HOME = join(root, "gradle-home");
 process.env.MCP_SEARCH_SCAN_MAX_BYTES = "1024";
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const MANIFEST_URL = "https://manifest.test/version_manifest_v2.json";
 process.env.MCP_VERSION_MANIFEST_URL = MANIFEST_URL;

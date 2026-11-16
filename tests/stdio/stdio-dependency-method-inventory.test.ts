@@ -8,6 +8,9 @@ import { skipWithoutCapability } from "../helpers/runtime-capabilities.ts";
 import { stopSupervisor } from "../helpers/stdio-child-lifecycle.ts";
 import { startWireSession, waitFor, type WireSession } from "../helpers/stdio-wire-session.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 /**
  * Dependency-method inventory (per-method × per-era), over the REAL wire
  * (production supervisor + production SDK worker).

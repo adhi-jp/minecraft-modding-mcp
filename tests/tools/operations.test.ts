@@ -29,6 +29,8 @@ const cacheDir = join(root, "cache");
 const sqlitePath = join(cacheDir, "source-cache.db");
 process.env.MCP_CACHE_DIR = cacheDir;
 process.env.MCP_SQLITE_PATH = sqlitePath;
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const ALIAS_NAME_PATTERN = new RegExp(
   `(?<![A-Za-z0-9_-])(${ALIAS_TOOL_INVENTORY.map((entry) => entry.name).join("|")})(?![A-Za-z0-9_-])`

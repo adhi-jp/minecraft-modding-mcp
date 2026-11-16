@@ -31,7 +31,7 @@ import { expectedDeprecation } from "./deprecation.ts";
 const root = mkdtempSync(join(tmpdir(), "alias-replies-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
-delete process.env.MCP_DEPRECATED_TOOLS;
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 test("aliasDeprecation names an alias's replacements and the removal release, and nothing for other names", () => {
   assert.equal(ALIAS_REMOVAL_VERSION, "10.0.0");
@@ -140,4 +140,45 @@ test("an alias error reply adds meta.deprecated, narrowed to the task's tool whe
   assert.equal(unknownTask.envelope.error?.code, "ERR_INVALID_INPUT");
   assert.deepEqual(unknownTask.envelope.meta.deprecated, expectedDeprecation("inspect-minecraft"));
   assert.equal((unknownTask.envelope.meta.deprecated as { replacedBy: string[] }).replacedBy.length, 8);
+});
+
+test("a resource error keeps the 8.x suggestions of the shared services while the aliases are served", async () => {
+  const uri = "mc://artifact/0123456789abcdef";
+  const frame = await legacy.request({ jsonrpc: "2.0", id: "alias-replies-resource-error", method: "resources/read", params: { uri } });
+  assert.deepEqual(frame.result?.contents, [
+    {
+      uri,
+      mimeType: "application/json",
+      text: JSON.stringify({
+        error: {
+          type: "https://minecraft-modding-mcp.dev/problems/resource",
+          title: "Resource read failed",
+          detail: "Artifact not found. Resolve context first.",
+          status: 404,
+          code: "ERR_SOURCE_NOT_FOUND",
+          instance: uri,
+          retryClass: "permanent",
+          issueOrigin: "code_issue",
+          hints: ["Use resolve-artifact to resolve a source artifact first."],
+          suggestedCall: { tool: "resolve-artifact", params: { target: { kind: "version", value: "latest" } } },
+          context: { artifactId: "0123456789abcdef" }
+        },
+        meta: { uri }
+      })
+    }
+  ]);
+});
+
+test("the mapping resource templates keep recommending the 8.x find-mapping tool while the aliases are served", async () => {
+  const frame = await legacy.request({ jsonrpc: "2.0", id: "alias-replies-templates", method: "resources/templates/list", params: {} });
+  const templates = frame.result?.resourceTemplates as Array<{ name: string; description?: string }>;
+  const description = (name: string) => templates.find((template) => template.name === name)?.description;
+  assert.equal(
+    description("find-mapping"),
+    "Look up a CLASS mapping between two naming namespaces. This URI carries no owner, so field/method lookups (which need an owner) must use the find-member-mapping resource or the find-mapping tool."
+  );
+  assert.equal(
+    description("find-member-mapping"),
+    "Look up a FIELD or METHOD mapping between two naming namespaces, including the owner class the member belongs to (required for member lookups). For exact method overload resolution, use the find-mapping tool with a descriptor."
+  );
 });

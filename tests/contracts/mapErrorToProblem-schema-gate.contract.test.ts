@@ -6,6 +6,9 @@ import test from "node:test";
 
 import { createError, ERROR_CODES } from "../../src/errors.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 process.env.MCP_CACHE_DIR ??= join(tmpdir(), "mcp-map-error-contract-cache");
 
 test.before(async () => {

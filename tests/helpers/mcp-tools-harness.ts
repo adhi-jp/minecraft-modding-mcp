@@ -28,6 +28,9 @@ import {
   type InProcessSession
 } from "../stdio/inprocess-era-serve.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 // A per-process, never-shared cache dir: Node's test runner gives each split
 // file its own process, so this only fires once per file and never collides
 // with a sibling file's cache. `??=` semantics are preserved by hand (rather

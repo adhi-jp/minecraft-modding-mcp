@@ -7,6 +7,9 @@ import { z } from "zod";
 
 import { ALIAS_TOOL_NAMES, CATALOG_TOOL_NAMES } from "../../src/tools/inventory.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 /** Every public tool name: the catalog plus the deprecated 8.x aliases. */
 const PUBLIC_TOOLS = [...CATALOG_TOOL_NAMES, ...ALIAS_TOOL_NAMES];
 

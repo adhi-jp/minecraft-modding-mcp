@@ -11,6 +11,9 @@ import { createDirectWorkerBridgeTransport, selectManualStdioMode } from "../hel
 import { hasRuntimeCapability } from "../helpers/runtime-capabilities.ts";
 import { createJar } from "../helpers/zip.ts";
 
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
+
 type SearchResult = {
   task: string;
   summary: { counts: { hits: number }; status: string };

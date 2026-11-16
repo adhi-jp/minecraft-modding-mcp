@@ -35,7 +35,8 @@ function captureResources(sourceServiceOverrides: Record<string, unknown> = {}) 
     }
   } as unknown as McpServer;
 
-  registerResources(server, createStubSourceService(sourceServiceOverrides) as never);
+  // The 8.x suggestions these tests forward are kept only while the aliases are served.
+  registerResources(server, createStubSourceService(sourceServiceOverrides) as never, { deprecatedToolsEnabled: true });
   return registrations;
 }
 
@@ -57,7 +58,7 @@ test("registerResources registers exactly 9 resources (2 fixed + 7 template)", (
     return origRegisterResource(...args);
   }) as typeof server.registerResource;
 
-  registerResources(server, stub as never);
+  registerResources(server, stub as never, { deprecatedToolsEnabled: false });
 
   assert.equal(resourceCount, 9, "expected 9 total resources (2 fixed + 7 template)");
 });

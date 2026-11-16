@@ -31,6 +31,8 @@ import { seedIndexedArtifact, stubExplorer } from "../helpers/seed-artifact.ts";
 const root = mkdtempSync(join(tmpdir(), "p3-result-type-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
 process.env.MCP_SQLITE_PATH = join(root, "cache", "source-cache.db");
+// This file calls 8.x tool names, which the server registers only with MCP_DEPRECATED_TOOLS=on.
+process.env.MCP_DEPRECATED_TOOLS = "on";
 
 const ARTIFACT_ID = "p3-rt-artifact";
 const CLASS_FQN = "com.example.Probe";

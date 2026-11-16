@@ -8,6 +8,7 @@ import {
   type BatchClassMembersInput
 } from "../../../src/entry-tools/batch-class-members-service.ts";
 import type { GetClassMembersInput } from "../../../src/source-service.ts";
+import "../../helpers/deprecated-tools-on.ts";
 import "../../../src/index.ts";
 import { buildOkMembers, buildResolved } from "../../helpers/batch-fixtures.ts";
 
