@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 
 import {
+  __getOpenZipHandleCount,
   collectMatchedJarEntriesAsBuffers,
   collectMatchedJarEntriesAsUtf8,
+  createJarEntryReader,
   detectFabricLikeInputNamespace,
   EntryTooLargeError,
   hasAnyJarEntry,
@@ -575,4 +578,31 @@ test("sourceJarReader: readJarEntryAsBuffer's streaming counter stops an entry t
     servedChunks < maxChunks,
     `the read must stop early; served ${servedChunks} of ${maxChunks} chunks`
   );
+});
+
+test("a jar entry reader's close settles once the jar's file handle is closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "reader-close-"));
+  const jarPath = join(root, "sample.jar");
+  await createJar(jarPath, { "a.txt": "alpha" });
+  const reader = await createJarEntryReader(jarPath);
+  assert.equal((await reader.getEntryBuffer("a.txt")).toString("utf8"), "alpha");
+  assert.equal(__getOpenZipHandleCount(), 1);
+  await reader.close();
+  assert.equal(__getOpenZipHandleCount(), 0);
+});
+
+test("a jar entry reader still releases its file handle after an entry fails mid-stream", async () => {
+  const root = await mkdtemp(join(tmpdir(), "reader-corrupt-"));
+  const jarPath = join(root, "corrupt.jar");
+  // Incompressible content leaves most of the compressed data unread when
+  // inflating fails at the first block.
+  await createCraftedJar(jarPath, [{ name: "big.bin", data: randomBytes(4 * 1024 * 1024), method: "deflate" }]);
+  const bytes = await readFile(jarPath);
+  bytes[30 + "big.bin".length] = 0xff; // an invalid deflate block type
+  await writeFile(jarPath, bytes);
+
+  const reader = await createJarEntryReader(jarPath);
+  await assert.rejects(reader.getEntryBuffer("big.bin"), /invalid block type/);
+  await reader.close();
+  assert.equal(__getOpenZipHandleCount(), 0);
 });

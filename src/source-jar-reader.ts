@@ -16,6 +16,12 @@ export function __getZipOpenCount(): number {
 export function __resetZipOpenCount(): void {
   zipOpenCount = 0;
 }
+// Test-only instrumentation: jar file handles opened and not yet closed, so
+// tests can assert that no handle outlives the call that opened it.
+let openZipHandleCount = 0;
+export function __getOpenZipHandleCount(): number {
+  return openZipHandleCount;
+}
 
 interface ZipEntry {
   fileName: string;
@@ -28,6 +34,7 @@ export interface ZipFile {
   once(event: "entry", listener: (entry: ZipEntry) => void): this;
   once(event: "end", listener: () => void): this;
   once(event: "error", listener: (error: Error) => void): this;
+  once(event: "close", listener: () => void): this;
   removeListener(event: "entry", listener: (entry: ZipEntry) => void): this;
   removeListener(event: "end", listener: () => void): this;
   removeListener(event: "error", listener: (error: Error) => void): this;
@@ -91,6 +98,11 @@ export function openZipFile(jarPath: string): Promise<ZipFile> {
           return;
         }
         zipOpenCount += 1;
+        openZipHandleCount += 1;
+        // yauzl emits "close" once the descriptor itself has been closed.
+        zipFile.once("close", () => {
+          openZipHandleCount -= 1;
+        });
         void bufferCentralDirectory(zipFile).then(() => resolve(zipFile as unknown as ZipFile));
       }
     );
@@ -304,6 +316,9 @@ function readEntryStream(
         chunks.push(buf);
       });
       stream.once("error", (streamError: Error) => {
+        // A failed inflate leaves the raw read of the entry paused and holding
+        // its reference to the jar's descriptor, which then never closes.
+        stream.destroy();
         if (settled) return;
         settled = true;
         reject(
@@ -611,9 +626,13 @@ function readEntryStreamPrefix(
   });
 }
 
-interface JarEntryReader {
+export interface JarEntryReader {
   getEntryBuffer(entryPath: string): Promise<Buffer>;
-  close(): void;
+  /**
+   * Releases the jar. The descriptor itself closes only once every entry
+   * stream has ended, and asynchronously; the promise settles when it has.
+   */
+  close(): Promise<void>;
 }
 
 /**
@@ -622,13 +641,14 @@ interface JarEntryReader {
  * single logical operation reads many entries from the same jar (e.g. walking a
  * class hierarchy) instead of calling {@link readJarEntryAsBuffer} per entry,
  * which re-opens and re-scans the jar each time. Callers MUST close() the reader
- * (in a finally) to release the file descriptor. getEntryBuffer throws the same
+ * (in a finally) to release the file descriptor; await it where the handle
+ * must be gone before going on. getEntryBuffer throws the same
  * INVALID_INPUT (unsafe path) / SOURCE_NOT_FOUND (missing entry) errors as
  * readJarEntryAsBuffer; duplicate entry names resolve to the first occurrence.
  */
 export async function createJarEntryReader(jarPath: string): Promise<JarEntryReader> {
   const zipFile = await openZipFile(jarPath);
-  let closed = false;
+  let closing: Promise<void> | undefined;
   const index = new Map<string, ZipEntry>();
   try {
     while (true) {
@@ -657,11 +677,16 @@ export async function createJarEntryReader(jarPath: string): Promise<JarEntryRea
       }
       return readEntryStream(zipFile, entry, jarPath);
     },
-    close(): void {
-      if (!closed) {
-        closed = true;
+    close(): Promise<void> {
+      if (closing === undefined) {
+        closing = new Promise<void>((resolve) => {
+          zipFile.once("close", resolve);
+          // A failed close(2) is reported as an error instead; nothing is left to wait for.
+          zipFile.once("error", () => resolve());
+        });
         zipFile.close();
       }
+      return closing;
     }
   };
 }

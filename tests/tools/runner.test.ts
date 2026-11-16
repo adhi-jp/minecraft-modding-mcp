@@ -8,7 +8,8 @@ import { z } from "zod";
 
 import { buildSuggestedCall } from "../../src/build-suggested-call.ts";
 import { createError, ERROR_CODES } from "../../src/errors.ts";
-import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
+import { heavyToolExecutionGate, ToolExecutionGate } from "../../src/tool-execution-gate.ts";
+import { resolveCatalogTarget } from "../../src/tools/artifact-target.ts";
 import { ALIAS_TOOL_INVENTORY, isAliasToolName } from "../../src/tools/inventory.ts";
 import { runCatalogTool } from "../../src/tools/runner.ts";
 import { numericInput, TARGET_KINDS, targetSchema } from "../../src/tools/schemas.ts";
@@ -316,6 +317,50 @@ test("an unknown key fails with ERR_INVALID_INPUT naming its path, with did-you-
   ]);
 });
 
+test("an unknown key that differs from a declared key only in letter case is offered that key first", async () => {
+  const topLevel = await call({ scenario: "ok", Limit: 3 });
+  assert.deepEqual(topLevel.envelope.error?.fieldErrors, [
+    {
+      path: "Limit",
+      code: "unrecognized_keys",
+      message: 'Unknown key "Limit"; did you mean "limit"?',
+      suggestions: ["limit"]
+    }
+  ]);
+
+  const caseSpec: CatalogToolSpec = {
+    ...probeSpec,
+    name: "probe-case",
+    inputSchema: z.strictObject({ target: targetSchema(TARGET_KINDS), classes: z.array(z.string()).optional() }),
+    examples: [{ target: { kind: "version", version: "1.21.10" } }],
+    handler: async () => ({ result: {} })
+  };
+  const runtime: CatalogRuntime = {
+    heavyGate: heavyToolExecutionGate,
+    isHeavy: () => false,
+    recordToolCall: () => {},
+    sqlitePath: process.env.MCP_SQLITE_PATH!,
+    services: {} as CatalogServices
+  };
+  const suggestionsFor = async (input: Record<string, unknown>, path: string) => {
+    const envelope = (await runCatalogTool(caseSpec, input, runtime)).structuredContent as Envelope;
+    assert.equal(envelope.error?.code, "ERR_INVALID_INPUT", JSON.stringify(input));
+    return envelope.error?.fieldErrors?.find((entry) => entry.path === path)?.suggestions;
+  };
+  assert.deepEqual(
+    (await suggestionsFor({ target: { kind: "artifact", artifactID: "a" } }, "target.artifactID"))?.[0],
+    "artifactId"
+  );
+  assert.deepEqual(
+    (await suggestionsFor({ target: { kind: "version", Version: "1.21.10" } }, "target.Version"))?.[0],
+    "version"
+  );
+  assert.deepEqual(
+    (await suggestionsFor({ target: { kind: "version", version: "1.21.10" }, Classes: ["a.B"] }, "Classes"))?.[0],
+    "classes"
+  );
+});
+
 test("an unknown target key fails with ERR_INVALID_INPUT naming target.<key>", async () => {
   const { envelope, isError } = await call({
     scenario: "ok",
@@ -571,4 +616,162 @@ test("heavy catalog calls share the 8.x tools' heavy-tool gate and light calls b
   for (const reply of await Promise.all(held)) {
     assert.deepEqual((reply.structuredContent as Envelope).result, { done: true });
   }
+});
+
+/** A resolver output for a version request served by a neighbouring version, as the resolver reports it. */
+function approximatedResolution(requestedVersion: string, servedVersion: string) {
+  return {
+    artifactId: `art-${servedVersion}`,
+    origin: "loom-cache",
+    isDecompiled: false,
+    mappingApplied: "mojang",
+    version: requestedVersion,
+    qualityFlags: ["version-approximated"],
+    warnings: [
+      `Requested version "${requestedVersion}" but resolved source jar does not contain exact version string: `
+        + `/loom/minecraft-${servedVersion}-sources.jar (serving Minecraft ${servedVersion})`
+    ],
+    provenance: {
+      target: { kind: "version", value: requestedVersion },
+      resolvedFrom: { origin: "loom-cache", version: servedVersion },
+      versionApproximation: {
+        requestedVersion,
+        servedVersion,
+        sourceJarPath: `/loom/minecraft-${servedVersion}-sources.jar`
+      }
+    }
+  };
+}
+
+/** Requested version -> served version; versions not listed resolve exactly. */
+const SERVED_BY: Record<string, string> = { "1.21.4": "1.21.3", "1.21.6": "1.21.5" };
+
+const approximatingServices = {
+  resolveArtifact: async (input: { target: { value: string } }) => {
+    const requested = input.target.value;
+    const served = SERVED_BY[requested];
+    if (served !== undefined) return approximatedResolution(requested, served);
+    return {
+      artifactId: `art-${requested}`,
+      origin: "loom-cache",
+      isDecompiled: false,
+      mappingApplied: "mojang",
+      version: requested,
+      qualityFlags: [],
+      warnings: [],
+      provenance: { target: { kind: "version", value: requested }, resolvedFrom: { origin: "loom-cache", version: requested } }
+    };
+  }
+} as unknown as CatalogServices;
+
+const versionMismatch = (requested: string, served: string) => ({
+  code: "version-mismatch",
+  severity: "warning",
+  message:
+    `Minecraft ${requested} has no exact source jar; this reply serves Minecraft ${served} from `
+    + `/loom/minecraft-${served}-sources.jar. Pass strictVersion: true to artifact-resolve to fail instead.`
+});
+
+/**
+ * Resolves `target`, then waits for `gate` (when given), then either fails
+ * with a file-not-found error or returns the resolution's warnings.
+ */
+function resolvingSpec(name: string, gates: Map<string, Promise<void>> = new Map()): CatalogToolSpec {
+  return {
+    ...probeSpec,
+    name,
+    inputSchema: z.strictObject({
+      target: targetSchema(["version"]),
+      outcome: z.enum(["fail", "succeed"]),
+      gate: z.string().optional()
+    }),
+    examples: [{ target: { kind: "version", version: "1.21.10" }, outcome: "succeed" }],
+    handler: async (input: { target: { kind: "version"; version: string }; outcome: "fail" | "succeed"; gate?: string }, call) => {
+      const resolved = await resolveCatalogTarget(call.services, input.target);
+      if (input.gate !== undefined) await gates.get(input.gate);
+      if (input.outcome === "fail") {
+        throw createError({
+          code: ERROR_CODES.SOURCE_NOT_FOUND,
+          message: `File "net/minecraft/NewIn.java" was not found in artifact ${resolved.artifactId}.`
+        });
+      }
+      return { result: { artifact: resolved.artifact }, warnings: resolved.warnings };
+    }
+  };
+}
+
+function resolvingRuntime(overrides: Partial<CatalogRuntime> = {}): CatalogRuntime {
+  return {
+    heavyGate: heavyToolExecutionGate,
+    isHeavy: () => false,
+    recordToolCall: () => {},
+    sqlitePath: process.env.MCP_SQLITE_PATH!,
+    services: approximatingServices,
+    config: {} as CatalogRuntime["config"],
+    ...overrides
+  };
+}
+
+test("an error after an approximated resolution carries the version-mismatch warning in meta.warnings", async () => {
+  const reply = await runCatalogTool(
+    resolvingSpec("probe-resolve"),
+    { target: { kind: "version", version: "1.21.4" }, outcome: "fail" },
+    resolvingRuntime()
+  );
+  const envelope = reply.structuredContent as Envelope;
+  assert.equal(reply.isError, true);
+  assert.equal(envelope.error?.code, "ERR_SOURCE_NOT_FOUND");
+  assert.deepEqual(envelope.meta.warnings, [versionMismatch("1.21.4", "1.21.3")]);
+});
+
+test("a success whose handler also returns the resolution's warnings reports each warning once", async () => {
+  const reply = await runCatalogTool(
+    resolvingSpec("probe-resolve"),
+    { target: { kind: "version", version: "1.21.4" }, outcome: "succeed" },
+    resolvingRuntime()
+  );
+  const envelope = reply.structuredContent as Envelope;
+  assert.equal(envelope.error, undefined);
+  assert.deepEqual(envelope.meta.warnings, [versionMismatch("1.21.4", "1.21.3")]);
+});
+
+test("an error without collected warnings has no meta.warnings", async () => {
+  const reply = await runCatalogTool(
+    resolvingSpec("probe-resolve"),
+    { target: { kind: "version", version: "1.21.10" }, outcome: "fail" },
+    resolvingRuntime()
+  );
+  const envelope = reply.structuredContent as Envelope;
+  assert.equal(envelope.error?.code, "ERR_SOURCE_NOT_FOUND");
+  assert.equal(envelope.meta.warnings, undefined);
+});
+
+test("two overlapping calls never see each other's collected warnings", async () => {
+  let releaseFirst!: () => void;
+  const gates = new Map([["first", new Promise<void>((resolve) => { releaseFirst = resolve; })]]);
+  const spec = resolvingSpec("probe-resolve", gates);
+  const runtime = resolvingRuntime();
+  const first = runCatalogTool(spec, { target: { kind: "version", version: "1.21.4" }, outcome: "fail", gate: "first" }, runtime);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const exact = await runCatalogTool(spec, { target: { kind: "version", version: "1.21.10" }, outcome: "fail" }, runtime);
+  const other = await runCatalogTool(spec, { target: { kind: "version", version: "1.21.6" }, outcome: "fail" }, runtime);
+  releaseFirst();
+  assert.equal((exact.structuredContent as Envelope).meta.warnings, undefined, "the exact call sees no warning");
+  assert.deepEqual((other.structuredContent as Envelope).meta.warnings, [versionMismatch("1.21.6", "1.21.5")]);
+  assert.deepEqual(((await first).structuredContent as Envelope).meta.warnings, [versionMismatch("1.21.4", "1.21.3")]);
+});
+
+test("a call queued behind a heavy call collects its warnings in its own scope", async () => {
+  let releaseFirst!: () => void;
+  const gates = new Map([["first", new Promise<void>((resolve) => { releaseFirst = resolve; })]]);
+  const runtime = resolvingRuntime({ heavyGate: new ToolExecutionGate({ maxConcurrent: 1, maxQueue: 2 }), isHeavy: () => true });
+  const spec = resolvingSpec("probe-resolve-heavy", gates);
+  const first = runCatalogTool(spec, { target: { kind: "version", version: "1.21.4" }, outcome: "fail", gate: "first" }, runtime);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const queued = runCatalogTool(spec, { target: { kind: "version", version: "1.21.6" }, outcome: "fail" }, runtime);
+  const queuedExact = runCatalogTool(spec, { target: { kind: "version", version: "1.21.10" }, outcome: "fail" }, runtime);
+  releaseFirst();
+  assert.deepEqual(((await first).structuredContent as Envelope).meta.warnings, [versionMismatch("1.21.4", "1.21.3")]);
+  assert.deepEqual(((await queued).structuredContent as Envelope).meta.warnings, [versionMismatch("1.21.6", "1.21.5")]);
+  assert.equal(((await queuedExact).structuredContent as Envelope).meta.warnings, undefined);
 });

@@ -1,10 +1,10 @@
 import { realpathSync } from "node:fs";
 
+import { withJarEntryReader } from "./call-scope.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { loadConfig } from "./config.js";
 import { LruList } from "./lru-list.js";
 import { normalizeJarPath, readJarStatStamp } from "./path-resolver.js";
-import { createJarEntryReader } from "./source-jar-reader.js";
 import { artifactIdNamesMinecraftRuntime, firstMinecraftVersionToken } from "./source/artifact-resolver.js";
 import { matchesMemberPattern } from "./source/member-pattern.js";
 import { normalizePathStyle } from "./source/shared-utils.js";
@@ -865,139 +865,138 @@ export class MinecraftExplorerService {
     }
 
     const classEntryPath = `${toInternalName(fqn)}.class`;
-    // Open the jar ONCE for this call; every hierarchy class is served from the
-    // same handle (see reader.close() after hierarchy construction below).
-    const reader = await createJarEntryReader(jarPath);
-    let parsed: ParsedClassFile;
-    try {
-      let classBuffer: Buffer;
-      try {
-        classBuffer = await reader.getEntryBuffer(classEntryPath);
-      } catch {
-        throw createError({
-          code: ERROR_CODES.CLASS_NOT_FOUND,
-          message: `Class "${fqn}" was not found in "${jarPath}".`,
-          details: { fqn, jarPath, classEntryPath }
-        });
-      }
-      try {
-        parsed = parseClassFile(classBuffer);
-      } catch (error) {
-        // A primary-class parse failure of ANY origin - a raw Buffer bounds
-        // error (ByteReader has no bounds checks), or one of parseClassFile's
-        // own deliberate throws (bad magic, unsupported constant-pool tag) -
-        // is third-party jar content, never blamed on the caller as
-        // ERR_INTERNAL. An AppError that already carries ERR_CLASS_NOT_FOUND
-        // (readUtf8/readClassName) is already in the right shape and passes
-        // through unchanged.
-        if (isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND) {
-          throw error;
+    // Every hierarchy class is read through one reader. Inside a catalog call
+    // the reader is shared with the call's other reads of this jar and the
+    // call closes it; otherwise it is opened for this read and closed after.
+    const { parsed, hierarchyClasses, warnings } = await withJarEntryReader(
+      jarPath,
+      `${jarStat.signatureParts.size}|${jarStat.signatureParts.mtimeMs}`,
+      async (reader) => {
+        let parsed: ParsedClassFile;
+        let classBuffer: Buffer;
+        try {
+          classBuffer = await reader.getEntryBuffer(classEntryPath);
+        } catch {
+          throw createError({
+            code: ERROR_CODES.CLASS_NOT_FOUND,
+            message: `Class "${fqn}" was not found in "${jarPath}".`,
+            details: { fqn, jarPath, classEntryPath }
+          });
         }
-        throw createError({
-          code: ERROR_CODES.CLASS_NOT_FOUND,
-          message: `Class "${fqn}" in "${jarPath}" is malformed or truncated. Class file may be corrupted.`,
-          details: { fqn, jarPath, classEntryPath }
-        });
-      }
-    } catch (error) {
-      reader.close();
-      throw error;
-    }
-    const parsedClassCache = new Map<string, ParsedClassFile>([[parsed.internalName, parsed]]);
-    const warnings: string[] = [];
-    const warnMissingInheritedClass = (internalName: string, relation: "super" | "interface"): void => {
-      if (KNOWN_ABSENT_PLATFORM_PREFIXES.some((prefix) => internalName.startsWith(prefix))) {
-        return;
-      }
-      warnings.push(
-        `Could not resolve ${relation} class "${internalName.replace(/\//g, ".")}" while expanding inherited members.`
-      );
-    };
-    const readParsedClassByInternalName = async (
-      internalName: string,
-      relation: "super" | "interface"
-    ): Promise<ParsedClassFile | undefined> => {
-      const cachedParsed = parsedClassCache.get(internalName);
-      if (cachedParsed) {
-        return cachedParsed;
-      }
-
-      const classPath = `${internalName}.class`;
-      try {
-        const classBytes = await reader.getEntryBuffer(classPath);
-        const parsedClass = parseClassFile(classBytes);
-        parsedClassCache.set(parsedClass.internalName, parsedClass);
-        return parsedClass;
-      } catch {
-        warnMissingInheritedClass(internalName, relation);
-        return undefined;
-      }
-    };
-
-    const hierarchyClasses: ParsedClassFile[] = [parsed];
-    if (includeInherited) {
-      const visited = new Set<string>([parsed.internalName]);
-      let currentSuper = parsed.superInternalName;
-      let depth = 0;
-      while (currentSuper) {
-        if (depth >= MAX_INHERITANCE_DEPTH) {
-          warnings.push(
-            `Stopped inherited member expansion at depth ${MAX_INHERITANCE_DEPTH} while resolving "${fqn}".`
-          );
-          break;
-        }
-        if (visited.has(currentSuper)) {
-          warnings.push(`Detected class hierarchy cycle at "${currentSuper.replace(/\//g, ".")}".`);
-          break;
-        }
-        const parsedSuper = await readParsedClassByInternalName(currentSuper, "super");
-        if (!parsedSuper) {
-          break;
-        }
-        visited.add(parsedSuper.internalName);
-        hierarchyClasses.push(parsedSuper);
-        currentSuper = parsedSuper.superInternalName;
-        depth += 1;
-      }
-
-      const queue: string[] = [];
-      const queued = new Set<string>();
-      const interfaceClasses: ParsedClassFile[] = [];
-      const enqueueInterfaces = (classFile: ParsedClassFile): void => {
-        for (const interfaceInternalName of classFile.interfaceInternalNames) {
-          if (visited.has(interfaceInternalName) || queued.has(interfaceInternalName)) {
-            continue;
+        try {
+          parsed = parseClassFile(classBuffer);
+        } catch (error) {
+          // A primary-class parse failure of ANY origin - a raw Buffer bounds
+          // error (ByteReader has no bounds checks), or one of parseClassFile's
+          // own deliberate throws (bad magic, unsupported constant-pool tag) -
+          // is third-party jar content, never blamed on the caller as
+          // ERR_INTERNAL. An AppError that already carries ERR_CLASS_NOT_FOUND
+          // (readUtf8/readClassName) is already in the right shape and passes
+          // through unchanged.
+          if (isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND) {
+            throw error;
           }
-          queue.push(interfaceInternalName);
-          queued.add(interfaceInternalName);
+          throw createError({
+            code: ERROR_CODES.CLASS_NOT_FOUND,
+            message: `Class "${fqn}" in "${jarPath}" is malformed or truncated. Class file may be corrupted.`,
+            details: { fqn, jarPath, classEntryPath }
+          });
         }
-      };
+        const parsedClassCache = new Map<string, ParsedClassFile>([[parsed.internalName, parsed]]);
+        const warnings: string[] = [];
+        const warnMissingInheritedClass = (internalName: string, relation: "super" | "interface"): void => {
+          if (KNOWN_ABSENT_PLATFORM_PREFIXES.some((prefix) => internalName.startsWith(prefix))) {
+            return;
+          }
+          warnings.push(
+            `Could not resolve ${relation} class "${internalName.replace(/\//g, ".")}" while expanding inherited members.`
+          );
+        };
+        const readParsedClassByInternalName = async (
+          internalName: string,
+          relation: "super" | "interface"
+        ): Promise<ParsedClassFile | undefined> => {
+          const cachedParsed = parsedClassCache.get(internalName);
+          if (cachedParsed) {
+            return cachedParsed;
+          }
 
-      for (const classFile of hierarchyClasses) {
-        enqueueInterfaces(classFile);
+          const classPath = `${internalName}.class`;
+          try {
+            const classBytes = await reader.getEntryBuffer(classPath);
+            const parsedClass = parseClassFile(classBytes);
+            parsedClassCache.set(parsedClass.internalName, parsedClass);
+            return parsedClass;
+          } catch {
+            warnMissingInheritedClass(internalName, relation);
+            return undefined;
+          }
+        };
+
+        const hierarchyClasses: ParsedClassFile[] = [parsed];
+        if (includeInherited) {
+          const visited = new Set<string>([parsed.internalName]);
+          let currentSuper = parsed.superInternalName;
+          let depth = 0;
+          while (currentSuper) {
+            if (depth >= MAX_INHERITANCE_DEPTH) {
+              warnings.push(
+                `Stopped inherited member expansion at depth ${MAX_INHERITANCE_DEPTH} while resolving "${fqn}".`
+              );
+              break;
+            }
+            if (visited.has(currentSuper)) {
+              warnings.push(`Detected class hierarchy cycle at "${currentSuper.replace(/\//g, ".")}".`);
+              break;
+            }
+            const parsedSuper = await readParsedClassByInternalName(currentSuper, "super");
+            if (!parsedSuper) {
+              break;
+            }
+            visited.add(parsedSuper.internalName);
+            hierarchyClasses.push(parsedSuper);
+            currentSuper = parsedSuper.superInternalName;
+            depth += 1;
+          }
+
+          const queue: string[] = [];
+          const queued = new Set<string>();
+          const interfaceClasses: ParsedClassFile[] = [];
+          const enqueueInterfaces = (classFile: ParsedClassFile): void => {
+            for (const interfaceInternalName of classFile.interfaceInternalNames) {
+              if (visited.has(interfaceInternalName) || queued.has(interfaceInternalName)) {
+                continue;
+              }
+              queue.push(interfaceInternalName);
+              queued.add(interfaceInternalName);
+            }
+          };
+
+          for (const classFile of hierarchyClasses) {
+            enqueueInterfaces(classFile);
+          }
+
+          while (queue.length > 0) {
+            const interfaceInternalName = queue.shift() as string;
+            queued.delete(interfaceInternalName);
+            if (visited.has(interfaceInternalName)) {
+              continue;
+            }
+
+            const parsedInterface = await readParsedClassByInternalName(interfaceInternalName, "interface");
+            if (!parsedInterface) {
+              continue;
+            }
+            visited.add(parsedInterface.internalName);
+            interfaceClasses.push(parsedInterface);
+            enqueueInterfaces(parsedInterface);
+          }
+
+          hierarchyClasses.push(...interfaceClasses);
+        }
+        return { parsed, hierarchyClasses, warnings };
       }
-
-      while (queue.length > 0) {
-        const interfaceInternalName = queue.shift() as string;
-        queued.delete(interfaceInternalName);
-        if (visited.has(interfaceInternalName)) {
-          continue;
-        }
-
-        const parsedInterface = await readParsedClassByInternalName(interfaceInternalName, "interface");
-        if (!parsedInterface) {
-          continue;
-        }
-        visited.add(parsedInterface.internalName);
-        interfaceClasses.push(parsedInterface);
-        enqueueInterfaces(parsedInterface);
-      }
-
-      hierarchyClasses.push(...interfaceClasses);
-    }
-    // All jar reads are done; release the file descriptor before member projection
-    // (which performs no IO but may throw on malformed descriptors).
-    reader.close();
+    );
 
     const toSignatureMember = (
       ownerFqn: string,

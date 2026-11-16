@@ -1,6 +1,7 @@
 import type { CallToolResult, ServerContext } from "@modelcontextprotocol/server";
 import { ZodError, z } from "zod";
 
+import { CallScope, runInCallScope } from "../call-scope.js";
 import { problemClassification, type ProblemDetails, type ProblemFieldError } from "../error-mapping.js";
 import { ERROR_CODES, isAppError } from "../errors.js";
 import { log } from "../logger.js";
@@ -60,6 +61,10 @@ export async function runCatalogTool<TInput>(
   const tool = spec.name;
   const requestId = buildRequestId();
   const startedAt = Date.now();
+  // Entered inside the callback the heavy-tool gate runs: a queued call is
+  // started from the previous call's completion chain and must not run in
+  // that call's scope.
+  const scope = new CallScope();
 
   try {
     const input = spec.inputSchema.parse(rawInput);
@@ -72,15 +77,16 @@ export async function runCatalogTool<TInput>(
       ...(serverContext !== undefined ? { serverContext } : {}),
       ...(runtime.stageEmitterFor !== undefined ? { stageEmitter: runtime.stageEmitterFor(serverContext) } : {})
     };
+    const runHandler = () => runInCallScope(scope, () => spec.handler(input, call));
     const output = await (
       runtime.isHeavy(tool)
-        ? runtime.heavyGate.run(tool, () => spec.handler(input, call))
-        : spec.handler(input, call)
+        ? runtime.heavyGate.run(tool, runHandler)
+        : runHandler()
     );
     const durationMs = Date.now() - startedAt;
     runtime.recordToolCall(tool, durationMs);
 
-    const warnings = buildCatalogWarnings(output.warnings ?? [], tool);
+    const warnings = buildCatalogWarnings([...scope.warnings, ...(output.warnings ?? [])], tool);
     const serviceActions = (output.serviceSuggestedCalls ?? [])
       .map((suggestion) => translateServiceSuggestedCall(suggestion, tool))
       .filter((action): action is CatalogNextAction => action !== undefined);
@@ -132,10 +138,12 @@ export async function runCatalogTool<TInput>(
     runtime.recordToolCall(tool, durationMs);
     const extensionMeta: ToolMeta = { requestId, tool, durationMs };
     applyErrorMetaExtensions(extensionMeta, reportedError);
+    const warnings = buildCatalogWarnings(scope.warnings, tool);
     const meta: CatalogMeta = {
       requestId,
       tool,
       durationMs,
+      ...(warnings.length > 0 ? { warnings } : {}),
       ...(extensionMeta.stageBudgetExhausted !== undefined
         ? { stageBudgetExhausted: extensionMeta.stageBudgetExhausted }
         : {}),
@@ -224,7 +232,15 @@ function invalidInputProblem(error: ZodError, schema: z.ZodType, rawInput: unkno
           });
           continue;
         }
-        const suggestions = suggestSimilar(key, declared);
+        // suggestSimilar compares case-insensitively and drops distance zero,
+        // so a key that differs only in letter case is matched here, first.
+        const caseMatches = declared.filter(
+          (entry) => entry !== key && entry.toLowerCase() === key.toLowerCase()
+        );
+        const suggestions = [
+          ...caseMatches,
+          ...suggestSimilar(key, declared).filter((entry) => !caseMatches.includes(entry))
+        ].slice(0, 3);
         fieldErrors.push({
           path,
           code: "unrecognized_keys",

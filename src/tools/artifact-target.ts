@@ -1,3 +1,4 @@
+import { recordCallWarnings } from "../call-scope.js";
 import { createError, isAppError } from "../errors.js";
 import { reportedResolveNamespace } from "../source/artifact-resolver.js";
 import type { ResolveArtifactInput, ResolveArtifactOutput } from "../source-service.js";
@@ -262,6 +263,8 @@ export async function resolveCatalogTarget(
     services.resolveArtifact({ ...toResolveArtifactRequest(target), ...tuning })
   );
   const described = describeResolvedArtifact(resolved);
+  // Registered now, so a failure later in the call still reports what was served.
+  recordCallWarnings(described.warnings);
   return { artifactId: resolved.artifactId, artifact: described.artifact, resolved, warnings: described.warnings };
 }
 
