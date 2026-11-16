@@ -922,3 +922,171 @@ test("class-find offers no source-read follow-up that names a class by its simpl
     }
   }
 });
+
+/** Services that record every resolver request and serve one artifact in the namespace asked for. */
+function recordingServices(requests: Array<Record<string, unknown>>): CatalogServices {
+  return {
+    resolveArtifact: async (input: any) => {
+      requests.push(input);
+      const mapping = input.mapping ?? "obfuscated";
+      return {
+        artifactId: "artifact-recorded",
+        origin: "decompiled",
+        isDecompiled: true,
+        requestedMapping: mapping,
+        mappingApplied: mapping,
+        version: input.target.value,
+        provenance: { target: input.target, resolvedAt: "", resolvedFrom: { origin: "decompiled" }, transformChain: [] },
+        qualityFlags: [],
+        artifactContents: { sourceKind: "decompiled-binary", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+        warnings: []
+      };
+    },
+    indexArtifact: async () => ({
+      artifactId: "artifact-recorded",
+      reindexed: false,
+      reason: "already_current",
+      counts: { files: 0, symbols: 0, ftsRows: 0 },
+      indexedAt: "",
+      durationMs: 0
+    }),
+    listArtifactFiles: async () => ({ items: [], warnings: [] }),
+    getArtifactFile: async () => ({ filePath: "a/B.java", content: "", contentBytes: 0, truncated: false }),
+    findClassIncludingNested: async () => ({ matches: [], total: 0, warnings: [] }),
+    getClassSource: async () => {
+      throw new Error("not read in this test");
+    },
+    getClassMembers: async () => {
+      throw new Error("not read in this test");
+    },
+    searchClassSource: async () => ({ hits: [], warnings: [] })
+  } as unknown as CatalogServices;
+}
+
+/** Every target-taking tool whose version target is resolved by the catalog, with a request beside the target. */
+const VERSION_TARGET_TOOLS: Array<[string, Record<string, unknown>]> = [
+  ["artifact-resolve", {}],
+  ["artifact-index", {}],
+  ["file-list", {}],
+  ["file-read", { filePath: "a/B.java" }],
+  ["class-find", { className: "B" }],
+  ["source-read", { classes: ["a.B"] }],
+  ["source-export", { classes: ["a.B"], outputDir: join(root, "default-namespace-export") }],
+  ["member-list", { classes: ["a.B"] }],
+  ["source-search", { query: "B" }]
+];
+
+function catalogSpecOf(name: string) {
+  const spec = CATALOG_TOOL_SPECS.find((entry) => entry.name === name);
+  assert.ok(spec, `${name} is a catalog spec`);
+  return spec;
+}
+
+/** The resolver request each tool sends for `target` plus `extra`. */
+async function resolverRequests(target: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  const requests: Array<Record<string, unknown>> = [];
+  const runtime = injectedRuntime(recordingServices(requests));
+  const byTool: Record<string, Record<string, unknown>> = {};
+  for (const [name, args] of VERSION_TARGET_TOOLS) {
+    // A tool without a mapping input takes no explicit mapping.
+    if (extra.mapping !== undefined && !("mapping" in shapeOf(name))) continue;
+    const before = requests.length;
+    await runCatalogTool(catalogSpecOf(name), { target, ...args, ...extra }, runtime);
+    assert.equal(requests.length, before + 1, `${name} resolves its target once`);
+    const { target: serviceTarget, mapping, scope, projectPath } = requests.at(-1)!;
+    byTool[name] = { target: serviceTarget, ...defined({ mapping, scope, projectPath }) };
+  }
+  return byTool;
+}
+
+function shapeOf(name: string): Record<string, unknown> {
+  return (catalogSpecOf(name).inputSchema as unknown as { shape: Record<string, unknown> }).shape;
+}
+
+function defined(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
+}
+
+test("a plain version target on a release before 26.1 resolves as vanilla Minecraft in Mojang names", async () => {
+  const requests = await resolverRequests({ kind: "version", version: "1.21.10" });
+  for (const [name] of VERSION_TARGET_TOOLS) {
+    assert.deepEqual(
+      requests[name],
+      { target: { kind: "version", value: "1.21.10" }, mapping: "mojang", scope: "vanilla" },
+      name
+    );
+  }
+});
+
+test("an explicit mapping, scope or projectPath, and a release from 26.1, keep the resolver's own defaults", async () => {
+  const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, Record<string, unknown>]> = [
+    ["explicit obfuscated mapping", { kind: "version", version: "1.21.10" }, { mapping: "obfuscated" }, { mapping: "obfuscated" }],
+    ["explicit mojang mapping", { kind: "version", version: "1.21.10" }, { mapping: "mojang" }, { mapping: "mojang" }],
+    ["explicit scope", { kind: "version", version: "1.21.10", scope: "merged" }, {}, { scope: "merged" }],
+    ["projectPath", { kind: "version", version: "1.21.10", projectPath: "/w" }, {}, { projectPath: "/w" }],
+    ["unobfuscated release", { kind: "version", version: "26.1" }, {}, {}]
+  ];
+  for (const [label, target, extra, expected] of cases) {
+    const requests = await resolverRequests(target, extra);
+    assert.ok(Object.keys(requests).length >= 6, `${label}: positive control: the tools ran`);
+    for (const name of Object.keys(requests)) {
+      assert.deepEqual(
+        requests[name],
+        { target: { kind: "version", value: target.version }, ...expected },
+        `${label}: ${name}`
+      );
+    }
+  }
+});
+
+test("class-find takes the namespace of its class name as mapping", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const reply = await runCatalogTool(
+    specOf("class-find"),
+    { target: { kind: "version", version: "1.21.10" }, className: "a", mapping: "obfuscated" },
+    injectedRuntime(recordingServices(requests))
+  );
+  const envelope = reply.structuredContent as Envelope;
+  assert.equal(envelope.error, undefined, JSON.stringify(envelope.error));
+  assert.equal(requests[0]?.mapping, "obfuscated");
+  assert.equal(envelope.result!.artifact.mappingApplied, "obfuscated");
+
+  // A stored artifact keeps the namespace it was resolved in, and class-find translates no name.
+  const stored = await catalog("class-find", {
+    target: { kind: "artifact", artifactId: jarArtifactId },
+    className: "FixtureGadget",
+    mapping: "mojang"
+  });
+  assert.equal(stored.envelope.error?.code, "ERR_INVALID_INPUT");
+  assert.deepEqual(stored.envelope.error?.fieldErrors?.map((entry) => entry.path), ["mapping"]);
+});
+
+test("a plain version target that cannot be remapped fails instead of serving obfuscated names", async () => {
+  const target = { kind: "version", version: APPROX_VERSION };
+  const resolved = await catalog("artifact-resolve", { target });
+  assert.equal(resolved.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", JSON.stringify(resolved.envelope));
+  assert.deepEqual(resolved.envelope.meta.nextActions, [{ tool: "artifact-resolve", params: { target, mapping: "obfuscated" } }]);
+  assert.match(resolved.envelope.error!.hints!.join(" "), /mapping: "obfuscated"/);
+
+  const listed = await catalog("file-list", { target });
+  assert.equal(listed.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED");
+  assert.deepEqual(
+    listed.envelope.meta.nextActions?.map((action) => [action.tool, action.params]),
+    [["artifact-resolve", { target, mapping: "obfuscated" }]],
+    "a tool without a mapping input offers the obfuscated artifact"
+  );
+
+  // A class name in the request is a Mojang name, so an obfuscated retry would not find it.
+  const found = await catalog("class-find", { target, className: "Blocks" });
+  assert.equal(found.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED");
+  assert.equal(
+    (found.envelope.meta.nextActions ?? []).some((action) => action.params.mapping === "obfuscated"),
+    false,
+    JSON.stringify(found.envelope.meta.nextActions)
+  );
+  assert.match(found.envelope.error!.hints!.join(" "), /symbol-map/);
+
+  // The 8.x tool keeps the obfuscated default: it never asks for Mojang names.
+  const legacy = await eightX("resolve-artifact", { target: { kind: "version", value: APPROX_VERSION } });
+  assert.notEqual(legacy.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", JSON.stringify(legacy.envelope));
+});

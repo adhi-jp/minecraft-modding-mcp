@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { before } from "node:test";
@@ -16,7 +16,10 @@ import {
   CATALOG_TOOL_NAMES,
   isLongRunningToolCall
 } from "../../src/tools/inventory.ts";
+import { createError, ERROR_CODES } from "../../src/errors.ts";
+import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
+import { runCatalogTool } from "../../src/tools/runner.ts";
 import {
   detailSchema,
   mappingSchema,
@@ -24,7 +27,7 @@ import {
   symbolSchema,
   targetSchema
 } from "../../src/tools/schemas.ts";
-import type { CatalogToolSpec } from "../../src/tools/types.ts";
+import type { CatalogServices, CatalogToolSpec } from "../../src/tools/types.ts";
 import {
   CATALOG_SIZE_BUDGET,
   lintAnnotations,
@@ -428,4 +431,208 @@ test("the long-running calls match an independent oracle", () => {
     ["mixin-validate", "project-validate"],
     "no other catalog tool is long-running in any form"
   );
+});
+
+// ---------------------------------------------------------------------------
+// Work-item counts
+// ---------------------------------------------------------------------------
+
+const stubArtifact = (input: { target: unknown }) => ({
+  artifactId: "artifact-stub",
+  origin: "local-jar",
+  isDecompiled: false,
+  requestedMapping: "obfuscated",
+  mappingApplied: "obfuscated",
+  version: "1.0.0",
+  provenance: { target: input.target, resolvedAt: "", resolvedFrom: { origin: "local-jar" }, transformChain: [] },
+  qualityFlags: [],
+  artifactContents: { sourceKind: "source-jar", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+  warnings: []
+});
+
+const classNotFound = (className: string) =>
+  createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: `Class "${className}" was not found.` });
+
+const classSource = async (input: { className: string }) => {
+  if (input.className === "a.Missing") throw classNotFound(input.className);
+  return {
+    className: input.className,
+    mode: "full",
+    sourceText: "class Ok {}",
+    totalLines: 1,
+    returnedRange: { start: 1, end: 1 },
+    truncated: false,
+    origin: "local-jar",
+    artifactId: "artifact-stub",
+    requestedMapping: "obfuscated",
+    mappingApplied: "obfuscated",
+    returnedNamespace: "obfuscated",
+    provenance: {},
+    qualityFlags: [],
+    artifactContents: {},
+    warnings: []
+  };
+};
+
+const symbolLookup = async (input: { name: string; owner?: string }) => ({
+  querySymbol: { kind: "class", name: input.name, symbol: input.name },
+  mappingContext: { version: "1.21.10", sourceMapping: "obfuscated", targetMapping: "mojang" },
+  resolved: input.name === "a.Ok",
+  status: input.name === "a.Ok" ? "resolved" : input.name === "a.Missing" ? "not_found" : "mapping_unavailable",
+  ...(input.name === "a.Ok" ? { resolvedSymbol: { kind: "class", name: input.name, symbol: input.name } } : {}),
+  candidates: [],
+  candidateCount: input.name === "a.Ok" ? 1 : 0,
+  warnings: []
+});
+
+const SYMBOLS = ["a.Ok", "a.Missing", "a.Unmapped"].map((className) => ({ kind: "class", className }));
+
+/**
+ * Oracle: the catalog tools that answer work items, each with a request
+ * whose items end in more than one status where the stubs allow it
+ * (including statuses that carry no error), and the services that produce them.
+ */
+function workItemCases(): Array<[string, Record<string, unknown>, Record<string, unknown>]> {
+  const exportDir = mkdtempSync(join(root, "export-"));
+  const project = mkdtempSync(join(root, "project-"));
+  mkdirSync(join(project, "src", "main", "resources"), { recursive: true });
+  writeFileSync(join(project, "src", "main", "resources", "probe.mixins.json"), "{}");
+  const workspaceMappingService = {
+    detectProjectMinecraftVersion: async () => undefined,
+    detectCompileMapping: async () => ({ resolved: false, evidence: [], warnings: ["no build mapping"] })
+  };
+  const jar = { kind: "jar", jarPath: "/stub.jar" };
+  return [
+    ["source-read", { target: jar, classes: ["a.Ok", "a.Missing"], mode: "full" }, { resolveArtifact: stubArtifact, getClassSource: classSource }],
+    ["source-export", { target: jar, classes: ["a.Ok", "a.Missing"], outputDir: exportDir }, { resolveArtifact: stubArtifact, getClassSource: classSource }],
+    [
+      "member-list",
+      { target: jar, classes: ["a.Ok", "a.Bare", "a.Missing"] },
+      {
+        resolveArtifact: stubArtifact,
+        findClassIncludingNested: async () => ({ matches: [], total: 0, warnings: [] }),
+        getClassMembers: async (input: { className: string }) => {
+          if (input.className === "a.Missing") throw classNotFound(input.className);
+          return {
+            className: input.className,
+            artifactId: "artifact-stub",
+            mappingApplied: "obfuscated",
+            returnedNamespace: "obfuscated",
+            status: input.className === "a.Ok" ? "ok" : "members_unavailable",
+            members: { constructors: [], fields: [], methods: [] },
+            counts: { constructors: 0, fields: 0, methods: 0, total: 0 },
+            warnings: []
+          };
+        }
+      }
+    ],
+    [
+      "symbol-check",
+      { target: { kind: "version", version: "1.21.10" }, mapping: "obfuscated", symbols: SYMBOLS },
+      { checkSymbolExists: symbolLookup }
+    ],
+    [
+      "symbol-map",
+      { target: { kind: "version", version: "1.21.10" }, mapping: "obfuscated", toMapping: "mojang", symbols: SYMBOLS },
+      { findMapping: symbolLookup }
+    ],
+    [
+      "mixin-validate",
+      { paths: ["/m/Uncertain.java", "/m/Broken.java"], version: "1.21.10", mapping: "mojang" },
+      {
+        workspaceMappingService,
+        validateMixin: async () => ({
+          mode: "paths",
+          results: [
+            {
+              source: { kind: "path", label: "/m/Uncertain.java", path: "/m/Uncertain.java" },
+              result: {
+                className: "Uncertain",
+                targets: ["a.b.C"],
+                valid: true,
+                validationStatus: "partial",
+                issues: [],
+                summary: { injections: 0, shadows: 0, accessors: 0, total: 0, membersValidated: 0, membersSkipped: 0, membersMissing: 0, errors: 0, warnings: 2 },
+                warnings: []
+              }
+            },
+            {
+              source: { kind: "path", label: "/m/Broken.java", path: "/m/Broken.java" },
+              error: "boom",
+              errorCode: "ERR_INTERNAL"
+            }
+          ],
+          summary: { total: 2, valid: 1, partial: 1, invalid: 0, processingErrors: 1, totalValidationErrors: 3, totalValidationWarnings: 2 },
+          warnings: []
+        })
+      }
+    ],
+    ["project-validate", { projectPath: project, discover: ["mixins"] }, { workspaceMappingService }]
+  ];
+}
+
+/** The block of a reply that holds `items` and `counts`: the result itself or one of its direct children. */
+function itemBlock(result: Record<string, any>): { items: Array<{ status: string }>; counts: Record<string, number>; owner: Record<string, any> } | undefined {
+  for (const candidate of [result, ...Object.values(result)]) {
+    if (candidate !== null && typeof candidate === "object" && Array.isArray(candidate.items) && typeof candidate.counts === "object") {
+      return { items: candidate.items, counts: candidate.counts, owner: candidate };
+    }
+  }
+  return undefined;
+}
+
+test("every work-item tool counts its items by each status it declares, and the counts add up to total", async () => {
+  const cases = workItemCases();
+  assert.deepEqual(
+    cases.map(([name]) => name).sort(),
+    ["member-list", "mixin-validate", "project-validate", "source-export", "source-read", "symbol-check", "symbol-map"]
+  );
+  for (const [name, request, services] of cases) {
+    const spec = CATALOG_TOOL_SPECS.find((entry) => entry.name === name)!;
+    const reply = await runCatalogTool(spec, request, {
+      heavyGate: heavyToolExecutionGate,
+      isHeavy: () => false,
+      recordToolCall: () => {},
+      sqlitePath: process.env.MCP_SQLITE_PATH!,
+      services: services as unknown as CatalogServices,
+      config: {} as never
+    });
+    const envelope = reply.structuredContent as { result?: Record<string, any>; error?: unknown };
+    assert.equal(envelope.error, undefined, `${name}: ${JSON.stringify(envelope.error)}`);
+    const block = itemBlock(envelope.result!);
+    assert.ok(block, `${name} replies with items and counts`);
+    const statuses = new Set(block.items.map((item) => item.status));
+    // A project without its version and mapping blocks every file it found.
+    const expectedStatuses = name === "project-validate" ? 1 : 2;
+    assert.ok(statuses.size >= expectedStatuses, `${name}: positive control: the items' statuses (${[...statuses]})`);
+    assert.deepEqual(Object.keys(block.counts).sort(), ["total", ...spec.statuses].sort(), `${name}: counts keys`);
+    assert.equal(block.counts.total, block.items.length, `${name}: total`);
+    for (const status of spec.statuses) {
+      assert.equal(block.counts[status], block.items.filter((item) => item.status === status).length, `${name}: ${status}`);
+    }
+    const sum = spec.statuses.reduce((total, status) => total + block.counts[status]!, 0);
+    assert.equal(sum, block.counts.total, `${name}: the status counts add up to total`);
+    if (name === "mixin-validate") {
+      assert.deepEqual(block.owner.issueCounts, { errors: 3, warnings: 2 }, "the issue totals sit beside counts");
+    }
+  }
+});
+
+test("no example of a tool that takes a version target names a placeholder artifact", () => {
+  const checked: string[] = [];
+  for (const spec of CATALOG_TOOL_SPECS) {
+    const listed = productionList.find((tool) => tool.name === spec.name);
+    const target = (listed?.inputSchema?.properties as Record<string, Record<string, any>> | undefined)?.target;
+    const kinds: unknown[] = target?.properties?.kind?.enum ?? [];
+    if (!kinds.includes("version")) continue;
+    checked.push(spec.name);
+    const example = /Example: (\{.*\})$/.exec(spec.description)?.[1];
+    if (example !== undefined) {
+      assert.equal(JSON.parse(example).target?.kind === "artifact", false, `${spec.name}: description example ${example}`);
+    }
+    for (const entry of spec.examples) {
+      assert.notEqual((entry.target as { kind?: string } | undefined)?.kind, "artifact", `${spec.name}: example ${JSON.stringify(entry)}`);
+    }
+  }
+  assert.ok(checked.includes("source-read") && checked.includes("file-list"), `positive control: ${checked.join(", ")}`);
 });

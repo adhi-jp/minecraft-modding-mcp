@@ -114,7 +114,7 @@ test("an unreachable version manifest leaves the symbols unavailable with a mapp
   manifestUp = false;
   const check = await catalog("symbol-check", { target: { kind: "version", version: VERSION }, mapping: "mojang", symbols: SYMBOLS });
   assert.deepEqual(check.result!.items.map((item: { status: string }) => item.status), ["unavailable", "unavailable"]);
-  assert.deepEqual(check.result!.counts, { total: 2, ok: 0, failed: 0 }, "the lookups answered; no item carries an error");
+  assert.deepEqual(check.result!.counts, { total: 2, ok: 0, not_found: 0, ambiguous: 0, unavailable: 2, invalid: 0, error: 0 }, "every item is counted by its status");
   const fetchFailed = check.meta.warnings?.filter((warning) => warning.code === "mapping-fetch-failed") ?? [];
   assert.equal(fetchFailed.length, 1, "one warning for the version, however many symbols");
   assert.equal(fetchFailed[0]!.severity, "warning");

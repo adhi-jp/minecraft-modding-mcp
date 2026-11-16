@@ -303,7 +303,7 @@ test("symbol-check matches check-symbol-exists for each symbol", async () => {
     assertSameResolution(items[index]!, legacy, `symbol ${index}`);
   }
   assert.deepEqual(items.map((item) => item.status), ["ok", "ok", "ok", "not_found"], "positive control: found and missing");
-  assert.deepEqual(envelope.result!.counts, { total: 4, ok: 3, failed: 0 });
+  assert.deepEqual(envelope.result!.counts, { total: 4, ok: 3, not_found: 1, ambiguous: 0, unavailable: 0, invalid: 0, error: 0 });
 
   const unmapped = await catalog("symbol-check", {
     target: { kind: "version", version: OLDER_VERSION },
@@ -507,7 +507,7 @@ test("symbol-map shares workspace preparation across mixed items and reads fresh
   assert.equal(first.error, undefined, "one graph failure stays inside its item");
   assert.deepEqual(first.result!.items!.map((item) => item.symbol), symbols, "concurrent lookups retain input order");
   assert.deepEqual(first.result!.items!.map((item) => item.status), ["ok", "ok", "not_found", "error", "ok"]);
-  assert.deepEqual(first.result!.counts, { total: 5, ok: 3, failed: 1 });
+  assert.deepEqual(first.result!.counts, { total: 5, ok: 3, not_found: 1, ambiguous: 0, unavailable: 0, invalid: 0, error: 1 });
   assert.deepEqual(first.result!.items![0]!.match, { kind: "class", className: "com.mojang.NamedClass" });
   assert.equal(first.result!.items![1]!.match.memberName, "namedField");
   assert.equal(first.result!.items![4]!.match.memberName, "namedMethod");
@@ -564,13 +564,13 @@ test("symbol-map reports one failed workspace detection on every item and retrie
   assert.equal(failed.error, undefined);
   assert.deepEqual(failed.result!.items!.map((item) => item.symbol), symbols);
   assert.deepEqual(failed.result!.items!.map((item) => [item.status, item.error.code]), symbols.map(() => ["error", "ERR_INTERNAL"]));
-  assert.deepEqual(failed.result!.counts, { total: 7, ok: 0, failed: 7 });
+  assert.deepEqual(failed.result!.counts, { total: 7, ok: 0, not_found: 0, ambiguous: 0, unavailable: 0, invalid: 0, error: 7 });
   assert.equal(detections, 1, "the rejected preparation is shared by queued items too");
   fail = false;
   const retried = await run();
   assert.equal(detections, 2, "the next request retries rejected preparation");
   assert.deepEqual(retried.result!.items!.map((item) => item.match.className), symbols.map((symbol) => symbol.className));
-  assert.deepEqual(retried.result!.counts, { total: 7, ok: 7, failed: 0 });
+  assert.deepEqual(retried.result!.counts, { total: 7, ok: 7, not_found: 0, ambiguous: 0, unavailable: 0, invalid: 0, error: 0 });
 });
 
 test("symbol-map shares lazy unobfuscated build readability and retries a failed probe on later requests", async (t) => {
@@ -601,7 +601,7 @@ test("symbol-map shares lazy unobfuscated build readability and retries a failed
   const run = async () => (await runCatalogTool(specOf("symbol-map"), request, injectedRuntime(service))).structuredContent as Envelope;
   const first = await run();
   assert.deepEqual(first.result!.items!.map((item) => [item.symbol.className, item.status]), [["sample.First", "ok"], ["sample.Missing", "not_found"], ["sample.Last", "ok"]]);
-  assert.deepEqual(first.result!.counts, { total: 3, ok: 2, failed: 0 });
+  assert.deepEqual(first.result!.counts, { total: 3, ok: 2, not_found: 1, ambiguous: 0, unavailable: 0, invalid: 0, error: 0 });
   assert.equal(first.result!.items![0]!.unobfuscatedRuntime, true);
   assert.equal(first.result!.items![0]!.runtimeValidated, true);
   assert.equal(detections, 1);
@@ -610,7 +610,7 @@ test("symbol-map shares lazy unobfuscated build readability and retries a failed
   const failed = await run();
   assert.equal(failed.error, undefined);
   assert.deepEqual(failed.result!.items!.map((item) => item.status), ["error", "error", "error"]);
-  assert.deepEqual(failed.result!.counts, { total: 3, ok: 0, failed: 3 });
+  assert.deepEqual(failed.result!.counts, { total: 3, ok: 0, not_found: 0, ambiguous: 0, unavailable: 0, invalid: 0, error: 3 });
   assert.equal(detections, 2);
   assert.equal(probes, 2, "a failed readability promise is shared within the request");
   fail = false;
@@ -990,7 +990,7 @@ test("a symbol whose lookup fails stays inside its item while the other symbols 
   for (const key of ["code", "retryClass", "issueOrigin"]) {
     assert.equal(failed!.error[key], legacy[key], key);
   }
-  assert.deepEqual(reply.envelope.result!.counts, { total: 2, ok: 1, failed: 1 });
+  assert.deepEqual(reply.envelope.result!.counts, { total: 2, ok: 1, not_found: 0, ambiguous: 0, unavailable: 0, invalid: 1, error: 0 });
 });
 
 test("the symbol family fails the whole call like the 8.x tools when the version or range cannot be determined", async () => {

@@ -1,5 +1,6 @@
+import { buildSuggestedCall } from "../build-suggested-call.js";
 import { recordCallWarnings } from "../call-scope.js";
-import { createError, isAppError } from "../errors.js";
+import { createError, ERROR_CODES, isAppError } from "../errors.js";
 import { reportedResolveNamespace } from "../source/artifact-resolver.js";
 import type { ResolveArtifactInput, ResolveArtifactOutput } from "../source-service.js";
 import type {
@@ -9,6 +10,7 @@ import type {
   ResolveArtifactTargetInput,
   SourceMapping
 } from "../types.js";
+import { isUnobfuscatedVersion } from "../version-service.js";
 import type { TargetKind } from "./schemas.js";
 import type { CatalogServices, CatalogWarning } from "./types.js";
 
@@ -44,6 +46,8 @@ export type ArtifactBlock = {
 
 export type ResolvedCatalogTarget = {
   artifactId: string;
+  /** The target as resolved, with the defaults of a plain version target filled in (see `withVersionTargetDefaults`). */
+  target: CatalogTarget;
   artifact: ArtifactBlock;
   /** The resolver output; absent for `kind: "artifact"`, which reads the stored artifact instead. */
   resolved?: ResolveArtifactOutput;
@@ -59,6 +63,68 @@ export type ResolveTuning = Omit<ResolveArtifactInput, "target" | "projectPath" 
  * warning, so this sentence is left out.
  */
 const APPROXIMATION_SENTENCE = /^Requested version ".*" but resolved source jar does not contain exact version string: /;
+
+/**
+ * A call naming a version and nothing else wants the game's own classes in
+ * the names everyone reads, which on a release before 26.1 means Mojang names
+ * from the vanilla jar: the resolver's own defaults serve obfuscated names,
+ * and Mojang names without a scope take the first Loom cache sources jar
+ * found under the Gradle home, which may belong to another loader and lack
+ * net.minecraft. So a version target with no `mapping`, `scope` or
+ * `projectPath` on such a release resolves with `mapping: "mojang"` and
+ * `scope: "vanilla"`. Anything the caller states keeps the resolver's
+ * behavior; the 8.x tools never pass through here.
+ */
+export function withVersionTargetDefaults(
+  target: CatalogTarget,
+  mapping: SourceMapping | undefined
+): { target: CatalogTarget; mapping: SourceMapping | undefined; defaulted: boolean } {
+  const plain =
+    target.kind === "version" &&
+    mapping === undefined &&
+    target.scope === undefined &&
+    target.projectPath === undefined &&
+    !isUnobfuscatedVersion(target.version!);
+  return plain
+    ? { target: { ...target, scope: "vanilla" }, mapping: "mojang", defaulted: true }
+    : { target, mapping, defaulted: false };
+}
+
+/**
+ * What a call that defaulted to Mojang names offers when the server cannot
+ * remap: `retry`, the call to make for obfuscated names, when the request
+ * names no class or member; nothing when it does, because those names are
+ * Mojang names that an obfuscated artifact does not hold.
+ */
+export type DefaultNamespaceRecovery = { retry?: { tool: string; params: Record<string, unknown> } };
+
+/**
+ * The resolver's `ERR_MAPPING_NOT_APPLIED` for a request whose Mojang names
+ * were the default rather than asked for. The resolver's own recovery is a
+ * resolve that names the vanilla scope the caller never sent, so it is
+ * replaced by `recovery`.
+ */
+export function defaultNamespaceFailure(caught: unknown, version: string, recovery: DefaultNamespaceRecovery): unknown {
+  if (!isAppError(caught) || caught.code !== ERROR_CODES.MAPPING_NOT_APPLIED) return caught;
+  const { suggestedCall: _suggested, exampleCalls: _examples, nextAction: _next, ...details } = caught.details ?? {};
+  const unavailable =
+    `Mojang names could not be produced for Minecraft ${version}; they are what a version target before 26.1 ` +
+    "serves when it names no mapping, scope or projectPath.";
+  const nextAction =
+    recovery.retry !== undefined
+      ? `${unavailable} mapping: "obfuscated" serves the game's obfuscated runtime names instead.`
+      : `${unavailable} With mapping: "obfuscated" (artifact-resolve takes it for any target) the names in this ` +
+        "request would have to be obfuscated names; symbol-map translates a Mojang name into its obfuscated name.";
+  return createError({
+    code: caught.code,
+    message: caught.message,
+    details: {
+      ...details,
+      nextAction,
+      ...(recovery.retry !== undefined ? buildSuggestedCall(recovery.retry) : {})
+    }
+  });
+}
 
 /** The resolver request for a target of any kind except `artifact`. */
 export function toResolveArtifactRequest(
@@ -251,21 +317,25 @@ export async function withCatalogFieldPaths<T>(target: CatalogTarget, run: () =>
  */
 export async function resolveCatalogTarget(
   services: CatalogServices,
-  target: CatalogTarget,
-  tuning: ResolveTuning = {}
+  requestedTarget: CatalogTarget,
+  tuning: ResolveTuning = {},
+  recovery: DefaultNamespaceRecovery = {}
 ): Promise<ResolvedCatalogTarget> {
-  if (target.kind === "artifact") {
-    const row = services.getArtifact(target.artifactId!);
+  if (requestedTarget.kind === "artifact") {
+    const row = services.getArtifact(requestedTarget.artifactId!);
     const artifact = describeStoredArtifact(row, services.reportedArtifactNamespace(row));
-    return { artifactId: row.artifactId, artifact, warnings: [] };
+    return { artifactId: row.artifactId, target: requestedTarget, artifact, warnings: [] };
   }
+  const { target, mapping, defaulted } = withVersionTargetDefaults(requestedTarget, tuning.mapping);
   const resolved = await withCatalogFieldPaths(target, () =>
-    services.resolveArtifact({ ...toResolveArtifactRequest(target), ...tuning })
-  );
+    services.resolveArtifact({ ...toResolveArtifactRequest(target), ...tuning, ...(mapping !== undefined ? { mapping } : {}) })
+  ).catch((caught: unknown) => {
+    throw defaulted ? defaultNamespaceFailure(caught, target.version!, recovery) : caught;
+  });
   const described = describeResolvedArtifact(resolved);
   // Registered now, so a failure later in the call still reports what was served.
   recordCallWarnings(described.warnings);
-  return { artifactId: resolved.artifactId, artifact: described.artifact, resolved, warnings: described.warnings };
+  return { artifactId: resolved.artifactId, target, artifact: described.artifact, resolved, warnings: described.warnings };
 }
 
 /** The block with `mappingApplied` taken from a later service output when resolution did not report one. */

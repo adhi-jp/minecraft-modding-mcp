@@ -38,6 +38,13 @@ const ITEM_CONCURRENCY = 4;
 /** The line window the source service reads in snippet mode when no range or `maxLines` is given. */
 const DEFAULT_SNIPPET_LINES = 200;
 
+/**
+ * The characters of one class's member outline when no `maxChars` is given.
+ * An outline has no other bound (one of a large registry class runs past
+ * 100,000 characters), and MCP clients cut or refuse a reply far smaller.
+ */
+const DEFAULT_OUTLINE_CHARS = 40_000;
+
 const classesSchema = z
   .array(nonEmptyString)
   .min(1)
@@ -293,7 +300,7 @@ const sourceReadInput = z
     startLine: numericInput(z.number().int().min(1)).optional().describe("One class only."),
     endLine: numericInput(z.number().int().min(1)).optional().describe("One class only."),
     maxLines: numericInput(z.number().int().min(1)).optional(),
-    maxChars: numericInput(z.number().int().min(1)).optional(),
+    maxChars: numericInput(z.number().int().min(1)).optional().describe("Per class; mode metadata default 40000."),
     withProvenance: z.boolean().default(false).describe("Add provenance, qualityFlags and artifactContents per class.")
   })
   .superRefine(singleClassFields(["startLine", "endLine"]))
@@ -349,11 +356,11 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
   description:
     "Read the Java source of 1-50 classes from one artifact (Minecraft, dependency or mod jar): a member outline " +
     "(mode metadata), a line window (snippet) or the whole file (full). Read-only; source-export writes files. " +
-    'Example: {"target":{"kind":"artifact","artifactId":"..."},"classes":["net.minecraft.world.item.Item"],"mode":"snippet"}',
+    'Example: {"target":{"kind":"version","version":"1.21.10"},"classes":["net.minecraft.world.item.Item"],"mode":"snippet"}',
   annotations: { readOnlyHint: true },
   inputSchema: sourceReadInput,
   examples: [
-    { target: { kind: "artifact", artifactId: "artifact-id" }, classes: ["net.minecraft.world.item.Item"], mode: "snippet" },
+    { target: { kind: "version", version: "1.21.10" }, classes: ["net.minecraft.world.item.Item"], mode: "snippet" },
     { target: { kind: "jar", jarPath: "/path/to/mod.jar" }, classes: ["com.example.mod.ExampleMod"], mode: "full" }
   ],
   statuses: ["ok", "not_found", "ambiguous", "unavailable", "error"],
@@ -361,7 +368,9 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
   handler: async (input, call) => {
     const target = input.target as CatalogTarget;
     const mode = sourceReadMode(input);
+    const maxChars = input.maxChars ?? (mode === "metadata" ? DEFAULT_OUTLINE_CHARS : undefined);
     const shared = await resolveSourceTarget(call, target, input);
+    const resolvedTarget = shared.target;
     const mapping = input.mapping ?? shared.artifact.mappingApplied;
     const warnings: Array<string | CatalogWarning> = [...shared.warnings];
     const followUps = new FollowUps(call.tool);
@@ -384,9 +393,9 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
                 startLine: input.startLine,
                 endLine: input.endLine,
                 maxLines: input.maxLines,
-                maxChars: input.maxChars
+                maxChars
               }),
-              ...targetContext(target)
+              ...targetContext(resolvedTarget)
             })
           };
         } catch (caught) {
@@ -409,7 +418,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
           // The vanilla scope decompiles the client jar, which a call that declined decompilation cannot do.
           if (input.allowDecompile !== false) {
             const { target: _target, ...sameRead } = retry;
-            offerVanillaScope(caught, target, followUps, call.tool, sameRead);
+            offerVanillaScope(caught, resolvedTarget, followUps, call.tool, sameRead);
           }
           return failed;
         }
@@ -423,6 +432,17 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
       warnings.push(...output.warnings);
       const limitedBy = sourceTruncation(output);
       if (limitedBy !== undefined) truncation.push({ field: `items[${index}].sourceText`, limitedBy });
+      if (limitedBy === "maxChars" && mode === "metadata") {
+        followUps.add({
+          tool: "member-list",
+          params: {
+            target: { kind: "artifact", artifactId: output.artifactId },
+            classes: [outcome.className],
+            ...defined({ mapping: input.mapping })
+          },
+          reason: `List the members of ${outcome.className} page by page.`
+        });
+      }
       if (output.nextStartLine !== undefined) {
         followUps.add({
           tool: "source-read",
@@ -461,7 +481,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
     });
 
     return {
-      result: { items, counts: itemCounts(items), artifact },
+      result: { items, counts: itemCounts(items, sourceReadSpec.statuses), artifact },
       warnings,
       nextActions: followUps.list(),
       truncation
@@ -511,12 +531,12 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
   description:
     "Write the Java source of 1-50 classes from one artifact to <outputDir>/<package path>/<Class>.java, creating " +
     "directories and overwriting existing files; a nested class writes its top-level class's file. " +
-    'Example: {"target":{"kind":"artifact","artifactId":"..."},"classes":["net.minecraft.world.item.Item"],"outputDir":"/tmp/src"}',
+    'Example: {"target":{"kind":"version","version":"1.21.10"},"classes":["net.minecraft.world.item.Item"],"outputDir":"/tmp/src"}',
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   inputSchema: sourceExportInput,
   examples: [
     {
-      target: { kind: "artifact", artifactId: "artifact-id" },
+      target: { kind: "version", version: "1.21.10" },
       classes: ["net.minecraft.world.item.Item"],
       outputDir: "/tmp/exported-sources"
     }
@@ -549,7 +569,7 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
               className,
               mode: input.mode,
               ...defined({ mapping, allowDecompile: input.allowDecompile }),
-              ...targetContext(target)
+              ...targetContext(shared.target)
             },
             { includeSourceFilePath: true }
           );
@@ -603,7 +623,7 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
     });
 
     return {
-      result: { items, counts: itemCounts(items), outputDir, artifact },
+      result: { items, counts: itemCounts(items, sourceExportSpec.statuses), outputDir, artifact },
       warnings,
       nextActions: followUps.list(),
       truncation
@@ -714,11 +734,11 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
   description:
     "List the constructors, fields and methods of 1-50 classes from an artifact's bytecode (Minecraft, dependency " +
     "or mod jar). status: ok, partial (names from decompiled source only) or unavailable. " +
-    'Example: {"target":{"kind":"artifact","artifactId":"..."},"classes":["net.minecraft.world.item.Item"]}',
+    'Example: {"target":{"kind":"version","version":"1.21.10"},"classes":["net.minecraft.world.item.Item"]}',
   annotations: { readOnlyHint: true },
   inputSchema: memberListInput,
   examples: [
-    { target: { kind: "artifact", artifactId: "artifact-id" }, classes: ["net.minecraft.world.item.Item"] },
+    { target: { kind: "version", version: "1.21.10" }, classes: ["net.minecraft.world.item.Item"] },
     {
       target: { kind: "jar", jarPath: "/path/to/mod.jar" },
       classes: ["com.example.mod.ExampleMod"],
@@ -765,7 +785,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
           maxMembers: input.limit,
           projection: "full",
           ...defined({ mapping, memberPattern: input.memberPattern, cursor: input.cursor }),
-          ...targetContext(target)
+          ...targetContext(shared.target)
         });
         try {
           return { className, output: await readMembers(className) };
@@ -782,7 +802,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
             }
           }
           const failed = failedItem(className, failure, call, followUps);
-          offerVanillaScope(failure, target, followUps, call.tool, { classes: [className], ...defined({ mapping: input.mapping }) });
+          offerVanillaScope(failure, shared.target, followUps, call.tool, { classes: [className], ...defined({ mapping: input.mapping }) });
           return failed;
         }
       }
@@ -855,7 +875,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
     });
 
     return {
-      result: { items, counts: itemCounts(items), artifact },
+      result: { items, counts: itemCounts(items, memberListSpec.statuses), artifact },
       warnings,
       nextActions: followUps.list(),
       truncation,

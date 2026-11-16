@@ -102,11 +102,16 @@ export function failedItem<TIdentity extends Record<string, unknown>>(
   };
 }
 
-/** `counts` of a work-item reply; `failed` counts the items that carry an `error`. */
-export function itemCounts(items: ReadonlyArray<{ status: CatalogStatus; error?: unknown }>) {
-  return {
-    total: items.length,
-    ok: items.filter((item) => item.status === "ok").length,
-    failed: items.filter((item) => item.error !== undefined).length
-  };
+/**
+ * `counts` of a work-item reply: `total`, and the number of items in each
+ * status the tool declares, zeros included, so the status counts add up to
+ * `total` whatever the items' outcome.
+ */
+export function itemCounts(
+  items: ReadonlyArray<{ status: CatalogStatus }>,
+  statuses: readonly CatalogStatus[]
+): { total: number } & Partial<Record<CatalogStatus, number>> {
+  const counts: { total: number } & Partial<Record<CatalogStatus, number>> = { total: items.length };
+  for (const status of statuses) counts[status] = items.filter((item) => item.status === status).length;
+  return counts;
 }

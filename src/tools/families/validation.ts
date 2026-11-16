@@ -37,7 +37,7 @@ import {
   withCatalogFieldPaths,
   type CatalogTarget
 } from "../artifact-target.js";
-import { defined, failedItem, FollowUps } from "../items.js";
+import { defined, failedItem, FollowUps, itemCounts } from "../items.js";
 import {
   ARTIFACT_SCOPES,
   detailSchema,
@@ -374,24 +374,41 @@ function mixinRequestParams(input: MixinValidateInput): Record<string, unknown> 
   });
 }
 
+/** The service's one warning about a mixin config rather than a class in it. */
+const CONFIG_WARNING = /^Mixin config ".*" contains no mixin class entries\.$/;
+
 /**
- * `counts` of a mixin-validate reply: the items by status, and the issue
- * totals the service counted across them.
+ * The warnings of a batch of validated mixins, each class's own warnings
+ * prefixed with its class name (its source label when the class is unknown),
+ * so a line two mixins share stays two warnings that say where they belong.
+ * The service lists every class's warnings once more in `output.warnings`;
+ * those copies are replaced, and the rest of that list (about the batch, not
+ * one class) is kept as it is. A summary report moves warnings that every
+ * class shares out of the classes into that list only; they are then
+ * attributed to every class again.
  */
-function mixinCounts(
-  statuses: readonly CatalogStatus[],
-  totals: { totalValidationErrors: number; totalValidationWarnings: number }
-) {
-  const count = (status: CatalogStatus) => statuses.filter((entry) => entry === status).length;
-  return {
-    total: statuses.length,
-    ok: count("ok"),
-    partial: count("partial"),
-    invalid: count("invalid"),
-    error: count("error"),
-    validationErrors: totals.totalValidationErrors,
-    validationWarnings: totals.totalValidationWarnings
-  };
+function attributedMixinWarnings(output: ValidateMixinOutput): { attributed: string[]; classWarnings: Set<string> } {
+  const validated = output.results.filter((entry) => entry.result !== undefined);
+  const hoisted =
+    validated.length > 0 &&
+    validated.every((entry) => entry.result!.warnings.length === 0) &&
+    output.warnings.some((warning) => !CONFIG_WARNING.test(warning));
+  const shared = hoisted ? output.warnings.filter((warning) => !CONFIG_WARNING.test(warning)) : [];
+  const attributed: string[] = [];
+  const classWarnings = new Set<string>();
+  for (const entry of validated) {
+    const owner = entry.result!.className ?? entry.source.label;
+    for (const warning of hoisted ? shared : entry.result!.warnings) {
+      classWarnings.add(warning);
+      attributed.push(`${owner}: ${catalogServiceText(warning)}`);
+    }
+  }
+  return { attributed, classWarnings };
+}
+
+/** The issue totals the service counted across a mixin-validate reply's items. */
+function mixinIssueCounts(totals: { totalValidationErrors: number; totalValidationWarnings: number }) {
+  return { errors: totals.totalValidationErrors, warnings: totals.totalValidationWarnings };
 }
 
 /** One validated source: the service's result for it, or the error it failed with. */
@@ -485,7 +502,8 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
         result: {
           validation: {
             status: "blocked",
-            counts: mixinCounts([], { totalValidationErrors: 0, totalValidationWarnings: 0 }),
+            counts: itemCounts([], mixinValidateSpec.statuses),
+            issueCounts: mixinIssueCounts({ totalValidationErrors: 0, totalValidationWarnings: 0 }),
             items: []
           }
         },
@@ -536,7 +554,8 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
       result: {
         validation: {
           status,
-          counts: mixinCounts(statuses, output.summary),
+          counts: itemCounts(statuses.map((itemStatus) => ({ status: itemStatus })), mixinValidateSpec.statuses),
+          issueCounts: mixinIssueCounts(output.summary),
           items,
           ...defined({ provenance: output.provenance }),
           ...(input.detail === "full"
@@ -549,11 +568,18 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
             : {})
         }
       },
-      warnings: [...warnings, ...output.warnings.map(catalogServiceText)],
+      warnings: [...warnings, ...mixinReplyWarnings(input, output)],
       nextActions
     };
   }
 };
+
+/** The service warnings of a mixin-validate reply: a batch form's class warnings say which class they belong to. */
+function mixinReplyWarnings(input: MixinValidateInput, output: ValidateMixinOutput): string[] {
+  if (input.source !== undefined) return output.warnings.map(catalogServiceText);
+  const { attributed, classWarnings } = attributedMixinWarnings(output);
+  return [...output.warnings.filter((warning) => !classWarnings.has(warning)).map(catalogServiceText), ...attributed];
+}
 
 // ---------------------------------------------------------------------------
 // project-validate
@@ -981,9 +1007,18 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
         (path) => (records.get(path)?.output as AccessFileOutput | undefined)?.approximationReasons ?? []
       )
     );
-    const serviceWarnings = (summaryResult.warnings ?? [])
-      .filter((warning) => !approximationReasons.has(warning))
-      .map(catalogServiceText);
+    // Each mixin config's class warnings, said with the class they belong to.
+    const mixinWarnings = discovered.mixins.map((path) => {
+      const output = records.get(path)?.output as unknown as ValidateMixinOutput | undefined;
+      return output !== undefined ? attributedMixinWarnings(output) : { attributed: [], classWarnings: new Set<string>() };
+    });
+    const serviceWarnings = [
+      ...(summaryResult.warnings ?? [])
+        .filter((warning) => !approximationReasons.has(warning))
+        .filter((warning) => !mixinWarnings.some(({ classWarnings }) => classWarnings.has(warning)))
+        .map(catalogServiceText),
+      ...mixinWarnings.flatMap(({ attributed }) => attributed)
+    ];
     const tasks = projectTasks(summaryResult.tasks as Record<string, unknown>, input.detail);
 
     if (summary.status === "blocked") {

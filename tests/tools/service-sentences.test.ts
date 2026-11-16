@@ -175,7 +175,7 @@ test("a member read of an artifact without a binary jar asks for a jar or versio
   assert.ok(item.error.hints[0].startsWith(`${catalog} `), "the sentence keeps its place before the cache-manage advice");
 });
 
-test("a class lookup that misses a deobfuscated name in obfuscated names advises artifact-resolve or symbol-map", async () => {
+test("a class lookup that misses a deobfuscated name in obfuscated names advises a version target in Mojang names or symbol-map", async () => {
   const sentence = SERVICE_SENTENCE_REWRITES.find((entry) => entry.id === "class-find-obfuscated-names");
   assert.ok(sentence !== undefined && "pattern" in sentence, "class-find-obfuscated-names is a pattern sentence");
   const legacy = await eightXText("find-class", { className: "Blocks", artifactId: "art-obfuscated-minecraft" });
@@ -193,7 +193,7 @@ test("a class lookup that misses a deobfuscated name in obfuscated names advises
   assert.equal(envelope.result!.status, "not_found");
   const warning = envelope.meta.warnings.find((entry: { message: string }) => entry.message.startsWith('No exact class symbol matched "Blocks"'));
   assert.equal(warning?.message, catalog, "the whole warning is the catalog sentence");
-  assert.doesNotMatch(warning.message, /mapping="/, "no mapping= input, which class-find does not take");
-  assert.match(warning.message, /artifact-resolve and mapping: "mojang"/);
+  assert.doesNotMatch(warning.message, /mapping="/, "no 8.x mapping= spelling");
+  assert.match(warning.message, /class-find on a version target in Mojang names/);
   assert.match(warning.message, /with symbol-map\.$/);
 });

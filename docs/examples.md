@@ -27,11 +27,12 @@ The catalog tools share one `target` object and reject unknown keys; see [tool-r
     "target": {
       "kind": "version",
       "version": "1.21.10"
-    },
-    "mapping": "mojang"
+    }
   }
 }
 ```
+
+A version target with nothing else is the vanilla game in Mojang names: before 26.1 it is resolved with `scope: "vanilla"` and `mapping: "mojang"`, and `result.artifact.mappingApplied` is `mojang`. Add `projectPath` to read the sources from the project's Loom cache instead.
 
 ### Rebuild an artifact's index
 

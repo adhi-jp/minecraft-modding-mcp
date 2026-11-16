@@ -306,11 +306,11 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
     "Search one artifact's indexed source: declarations by name (intent symbol, default), file text (text) or " +
     "file paths (path). status: ok, not_found, partial (search incomplete) or unavailable (no hit and query not " +
     "translated from mapping, or a Jar-in-Jar shell). Pages with cursor. " +
-    'Example: {"target":{"kind":"artifact","artifactId":"..."},"query":"BlockPos"}',
+    'Example: {"target":{"kind":"version","version":"1.21.10"},"query":"BlockPos"}',
   annotations: { readOnlyHint: true },
   inputSchema: sourceSearchInput,
   examples: [
-    { target: { kind: "artifact", artifactId: "artifact-id" }, query: "BlockPos" },
+    { target: { kind: "version", version: "1.21.10" }, query: "BlockPos" },
     {
       target: { kind: "version", version: "1.21.10" },
       query: "registerBlocks",

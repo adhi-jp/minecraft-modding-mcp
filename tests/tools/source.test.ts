@@ -705,7 +705,7 @@ test("source-read matches get-class-source for one class and batch-class-source 
   assert.equal(item.totalLines, legacy.totalLines);
   assert.deepEqual(item.returnedRange, legacy.returnedRange);
   assert.equal(one.envelope.result!.artifact.artifactId, legacy.artifactId);
-  assert.deepEqual(one.envelope.result!.counts, { total: 1, ok: 1, failed: 0 });
+  assert.deepEqual(one.envelope.result!.counts, { total: 1, ok: 1, not_found: 0, ambiguous: 0, unavailable: 0, error: 0 });
   assert.equal("truncated" in item, false, "no truncation flag inside an item");
 
   const outline = await catalog("source-read", { target: jarTarget(), classes: ["com.example.Gadget"] });
@@ -747,7 +747,7 @@ test("a class that fails stays inside its item while the other classes are read"
     assert.equal(missing!.error[key], legacy[key], key);
   }
   assert.equal(typeof missing!.error.detail, "string");
-  assert.deepEqual(reply.envelope.result!.counts, { total: 2, ok: 1, failed: 1 });
+  assert.deepEqual(reply.envelope.result!.counts, { total: 2, ok: 1, not_found: 1, ambiguous: 0, unavailable: 0, error: 0 });
   const lookup = reply.envelope.meta.nextActions?.find((action) => action.tool === "class-find");
   assert.equal(legacy.suggestedCall?.tool, "find-class", "positive control: the service suggests a class lookup");
   assert.deepEqual(lookup?.params, {
@@ -968,7 +968,7 @@ test("an internal or database failure while reading one class stays in that clas
   assert.equal(corrupt!.status, "error");
   assert.equal(corrupt!.error.code, "ERR_DB_FAILURE");
   assert.equal(fine!.status, "ok");
-  assert.deepEqual(envelope.result!.counts, { total: 3, ok: 1, failed: 2 });
+  assert.deepEqual(envelope.result!.counts, { total: 3, ok: 1, not_found: 0, ambiguous: 0, unavailable: 0, error: 2 });
 
   const exportDir = mkdtempSync(join(tmpdir(), "catalog-source-export-internal-"));
   const exported = await injected(
@@ -1079,7 +1079,7 @@ test("member-list matches get-class-members for one class and batch-class-member
     several.envelope.result!.items!.map((entry) => entry.members),
     batch.results.map((entry: { result: { members: unknown } }) => entry.result.members)
   );
-  assert.deepEqual(several.envelope.result!.counts, { total: 2, ok: 2, failed: 0 });
+  assert.deepEqual(several.envelope.result!.counts, { total: 2, ok: 2, partial: 0, unavailable: 0, not_found: 0, ambiguous: 0, error: 0 });
   assert.equal(several.envelope.meta.pagination, undefined, "a several-class listing has no single cursor");
 });
 
@@ -1227,7 +1227,7 @@ test("member-list reports partial and unavailable classes and a capped decompile
   const unavailableItem = unavailable.result!.items![0]!;
   assert.equal(unavailableItem.status, "unavailable");
   assert.match(unavailableItem.unavailableReason, /synthetic binary parse failure/);
-  assert.deepEqual(unavailable.result!.counts, { total: 1, ok: 0, failed: 0 });
+  assert.deepEqual(unavailable.result!.counts, { total: 1, ok: 0, partial: 0, unavailable: 1, not_found: 0, ambiguous: 0, error: 0 });
   const readSource = unavailable.meta.nextActions?.find((action) => action.tool === "source-read");
   assert.deepEqual(readSource?.params, {
     target: { kind: "artifact", artifactId: "artifact-partial" },
@@ -1370,7 +1370,7 @@ test("a source-export write failure is that class's item error naming outputDir"
   assert.equal(blocked!.error.code, "ERR_INVALID_INPUT");
   assert.match(blocked!.error.detail, /outputDir/);
   assert.equal(missing!.status, "not_found");
-  assert.deepEqual(reply.envelope.result!.counts, { total: 2, ok: 0, failed: 2 });
+  assert.deepEqual(reply.envelope.result!.counts, { total: 2, ok: 0, not_found: 1, ambiguous: 0, unavailable: 0, error: 1 });
 });
 
 test("export paths follow the source file read, or else the package and the top-level class", () => {
@@ -1776,4 +1776,41 @@ test("a mod jar read through a jar target matches the 8.x mod tools", async () =
     assert.deepEqual(catalogSet, legacySet, className);
   }
   assert.ok(existsSync(modJarPath));
+});
+
+test("a member outline is cut at 40,000 characters unless maxChars says otherwise, and the cut offers member-list", async () => {
+  const outline = "x".repeat(50_000);
+  const received: Array<number | undefined> = [];
+  // Cuts like the source service: maxChars applies in every mode.
+  const services = stubServices({
+    getClassSource: async (input: { className: string; mode: string; maxChars?: number }) => {
+      received.push(input.maxChars);
+      const cut = input.maxChars !== undefined && outline.length > input.maxChars;
+      return {
+        ...sourceOutput(input.className),
+        mode: input.mode,
+        sourceText: cut ? outline.slice(0, input.maxChars) : outline,
+        ...(cut ? { charsTruncated: true } : {})
+      };
+    }
+  });
+  const target = { kind: "jar", jarPath: "/big.jar" };
+
+  const outlined = await injected("source-read", { target, classes: ["a.Big"] }, services);
+  assert.deepEqual(received, [40_000]);
+  assert.equal(outlined.result!.items![0]!.sourceText.length, 40_000);
+  assert.deepEqual(outlined.meta.truncation, [{ field: "items[0].sourceText", limitedBy: "maxChars" }]);
+  assert.deepEqual(
+    outlined.meta.nextActions?.filter((action) => action.tool === "member-list").map((action) => action.params),
+    [{ target: { kind: "artifact", artifactId: "artifact-stub" }, classes: ["a.Big"] }]
+  );
+
+  const explicit = await injected("source-read", { target, classes: ["a.Big"], mode: "metadata", maxChars: 60_000 }, services);
+  assert.equal(received.at(-1), 60_000);
+  assert.equal(explicit.result!.items![0]!.sourceText.length, 50_000);
+  assert.equal(explicit.meta.truncation, undefined);
+  assert.equal(explicit.meta.nextActions, undefined);
+
+  await injected("source-read", { target, classes: ["a.Big"], mode: "full" }, services);
+  assert.equal(received.at(-1), undefined, "the whole source has no default cut");
 });

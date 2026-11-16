@@ -502,7 +502,7 @@ export const symbolCheckSpec: CatalogToolSpec<SymbolCheckInput> = {
       return resolutionItem(outcome.symbol, outcome.output, true, index, truncation);
     });
     return {
-      result: { items, counts: itemCounts(items), version, mapping: input.mapping },
+      result: { items, counts: itemCounts(items, symbolCheckSpec.statuses), version, mapping: input.mapping },
       warnings,
       nextActions: followUps.list(),
       truncation
@@ -691,7 +691,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
     return {
       result: {
         items,
-        counts: itemCounts(items),
+        counts: itemCounts(items, symbolMapSpec.statuses),
         version,
         mapping: input.mapping,
         ...defined({ toMapping }),

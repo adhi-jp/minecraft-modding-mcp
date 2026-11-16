@@ -437,17 +437,17 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
     // A class lookup that found nothing for a deobfuscated-looking name in an
     // artifact labelled obfuscated (src/source/class-source.ts); only
     // class-find receives it. The service asks for mapping="mojang", which
-    // class-find does not take. The artifact can be any jar labelled
-    // obfuscated, so the wording claims obfuscated names only for a
-    // Minecraft jar before 26.1.
+    // class-find takes only to resolve a target, not with the artifact target
+    // this lookup ran on. The artifact can be any jar labelled obfuscated, so
+    // the wording claims obfuscated names only for a Minecraft jar before 26.1.
     id: "class-find-obfuscated-names",
     pattern:
       /^No exact class symbol matched "([^"]*)"\. Artifact is indexed in obfuscated runtime names\. Deobfuscated names like "\1" usually require mapping="mojang" or a find-mapping lookup to obfuscated names\.$/,
     catalog: (className) =>
       `No exact class symbol matched "${className}". The artifact is indexed in the names its jar ships with ` +
       "(namespace obfuscated); a Minecraft jar before 26.1 ships obfuscated names. " +
-      `A deobfuscated name like "${className}" is usually found by resolving the target with artifact-resolve and ` +
-      'mapping: "mojang" and passing the returned artifactId as target: { kind: "artifact", artifactId }, ' +
+      `A deobfuscated name like "${className}" is usually found by class-find on a version target in Mojang names ` +
+      '(mapping: "mojang", which a version target naming no mapping, scope or projectPath uses by default), ' +
       "or by translating it to its obfuscated name with symbol-map."
   },
   {

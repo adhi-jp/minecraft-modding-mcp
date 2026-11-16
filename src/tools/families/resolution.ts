@@ -9,12 +9,15 @@ import {
 } from "../../entry-tools/inspect-minecraft/internal.js";
 import type { FindClassRequest } from "../../source/class-source.js";
 import {
+  defaultNamespaceFailure,
   describeResolvedArtifact,
   resolveCatalogTarget,
   toResolveArtifactRequest,
   withCatalogFieldPaths,
   withMappingApplied,
+  withVersionTargetDefaults,
   type CatalogTarget,
+  type DefaultNamespaceRecovery,
   type ResolvedCatalogTarget
 } from "../artifact-target.js";
 import type { SourceMapping } from "../../types.js";
@@ -129,21 +132,34 @@ function withStrictVersionRetry(caught: unknown, input: ArtifactResolveInput): u
       ...details,
       ...buildSuggestedCall({
         tool: "artifact-resolve",
-        params: {
-          target: input.target,
-          ...defined({
-            mapping: input.mapping,
-            sourcePriority: input.sourcePriority,
-            allowDecompile: input.allowDecompile === false ? false : undefined,
-            gradleUserHome: input.gradleUserHome,
-            preferProjectVersion: input.preferProjectVersion,
-            detail: input.detail === "summary" ? undefined : input.detail
-          }),
-          strictVersion: false
-        }
+        params: { ...requestParams(input), strictVersion: false }
       })
     }
   });
+}
+
+/** The request as the caller sent it: the input without the values its schema defaulted. */
+function requestParams(input: ArtifactResolveInput): Record<string, unknown> {
+  return {
+    target: input.target,
+    ...defined({
+      mapping: input.mapping,
+      sourcePriority: input.sourcePriority,
+      allowDecompile: input.allowDecompile === false ? false : undefined,
+      gradleUserHome: input.gradleUserHome,
+      preferProjectVersion: input.preferProjectVersion,
+      strictVersion: input.strictVersion,
+      detail: input.detail === "summary" ? undefined : input.detail
+    })
+  };
+}
+
+/**
+ * For a tool without a `mapping` input whose request names no class: the
+ * artifact-resolve call that serves the same target in obfuscated names.
+ */
+function obfuscatedArtifactRetry(target: unknown): DefaultNamespaceRecovery {
+  return { retry: { tool: "artifact-resolve", params: { target, mapping: "obfuscated" } } };
 }
 
 export const artifactResolveSpec: CatalogToolSpec<ArtifactResolveInput> = {
@@ -175,11 +191,11 @@ export const artifactResolveSpec: CatalogToolSpec<ArtifactResolveInput> = {
     }
   },
   handler: async (input, call) => {
-    const target = input.target as CatalogTarget;
+    const { target, mapping, defaulted } = withVersionTargetDefaults(input.target as CatalogTarget, input.mapping);
     const resolved = await withCatalogFieldPaths(target, () => call.services.resolveArtifact({
       ...toResolveArtifactRequest(target),
       ...defined({
-        mapping: input.mapping,
+        mapping,
         sourcePriority: input.sourcePriority,
         allowDecompile: input.allowDecompile,
         gradleUserHome: input.gradleUserHome,
@@ -188,7 +204,11 @@ export const artifactResolveSpec: CatalogToolSpec<ArtifactResolveInput> = {
       }),
       includeSampleEntries: input.detail === "full"
     })).catch((caught: unknown) => {
-      throw withStrictVersionRetry(caught, input);
+      throw defaulted
+        ? defaultNamespaceFailure(caught, target.version!, {
+            retry: { tool: "artifact-resolve", params: { ...requestParams(input), mapping: "obfuscated" } }
+          })
+        : withStrictVersionRetry(caught, input);
     });
     const described = describeResolvedArtifact(resolved);
     return {
@@ -233,11 +253,11 @@ export const artifactIndexSpec: CatalogToolSpec<z.output<typeof artifactIndexInp
     "indexed first; force: true rebuilds an index that is already current.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   inputSchema: artifactIndexInput,
-  examples: [{ target: { kind: "artifact", artifactId: "artifact-id" }, force: true }],
+  examples: [{ target: { kind: "version", version: "1.21.10" }, force: true }],
   statuses: ["ok"],
   primaryKey: "artifact",
   handler: async (input, call) => {
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget);
+    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, {}, obfuscatedArtifactRetry(input.target));
     const output = await call.services.indexArtifact({ artifactId: target.artifactId, force: input.force });
     return {
       result: {
@@ -272,11 +292,13 @@ export const fileListSpec: CatalogToolSpec<z.output<typeof fileListInput>> = {
     "meta.pagination.nextCursor as cursor for the next page.",
   annotations: { readOnlyHint: true },
   inputSchema: fileListInput,
-  examples: [{ target: { kind: "artifact", artifactId: "artifact-id" }, prefix: "net/minecraft/world/item/" }],
+  examples: [{ target: { kind: "version", version: "1.21.10" }, prefix: "net/minecraft/world/item/" }],
   statuses: ["ok"],
   primaryKey: "files",
   handler: async (input, call) => {
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget);
+    // A prefix names a package, which is spelled differently in obfuscated names.
+    const recovery = input.prefix === undefined ? obfuscatedArtifactRetry(input.target) : {};
+    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, {}, recovery);
     const output = await call.services.listArtifactFiles({
       artifactId: target.artifactId,
       ...defined({ prefix: input.prefix, cursor: input.cursor }),
@@ -322,17 +344,20 @@ const fileReadInput = z.strictObject({
   maxBytes: numericInput(z.number().int().min(1)).optional()
 });
 
+/** A path of a Java source or class file. */
+const CLASS_FILE_PATH = /\.(?:java|class)$/;
+
 export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
   name: "file-read",
   description:
     "Read one file inside an artifact by its path: a source file, or a resource or data file of the backing jar. " +
     "maxBytes caps the returned content; a cut is reported in meta.truncation. " +
-    'Example: {"target":{"kind":"artifact","artifactId":"..."},"filePath":"net/minecraft/world/item/Item.java"}',
+    'Example: {"target":{"kind":"version","version":"1.21.10"},"filePath":"net/minecraft/world/item/Item.java"}',
   annotations: { readOnlyHint: true },
   inputSchema: fileReadInput,
   examples: [
     {
-      target: { kind: "artifact", artifactId: "artifact-id" },
+      target: { kind: "version", version: "1.21.10" },
       filePath: "net/minecraft/world/item/Item.java",
       maxBytes: 65536
     }
@@ -340,7 +365,9 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
   statuses: ["ok"],
   primaryKey: "content",
   handler: async (input, call) => {
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget);
+    // A class file's path names its class; a resource path is the same in every namespace.
+    const recovery = CLASS_FILE_PATH.test(input.filePath) ? {} : obfuscatedArtifactRetry(input.target);
+    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, {}, recovery);
     const output = await call.services.getArtifactFile({
       artifactId: target.artifactId,
       filePath: input.filePath,
@@ -365,11 +392,27 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
 // class-find
 // ---------------------------------------------------------------------------
 
-const classFindInput = z.strictObject({
-  target: targetSchema(ALL_TARGET_KINDS),
-  className: nonEmptyString.describe('Simple ("Blocks") or fully qualified class name.'),
-  limit: numericInput(z.number().int().min(1).max(200)).default(20).describe("Default 20.")
-});
+const classFindInput = z
+  .strictObject({
+    target: targetSchema(ALL_TARGET_KINDS),
+    className: nonEmptyString.describe('Simple ("Blocks") or fully qualified class name.'),
+    mapping: mappingSchema
+      .optional()
+      .describe("Namespace the target is resolved in, of className and the classes returned; not with an artifact target."),
+    limit: numericInput(z.number().int().min(1).max(200)).default(20).describe("Default 20.")
+  })
+  .superRefine((value, ctx) => {
+    // A stored artifact keeps its namespace, and the class lookup translates no name.
+    if (value.mapping !== undefined && value.target.kind === "artifact") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["mapping"],
+        message:
+          '"mapping" is not accepted with target kind "artifact": the artifact keeps the namespace it was resolved in. ' +
+          "Resolve the target in another namespace, or translate the name with symbol-map."
+      });
+    }
+  });
 
 /** The binary-backed lookup a workspace with partial vanilla source coverage falls back to. */
 function binaryLookupDeps(services: CatalogServices): InspectMinecraftDeps {
@@ -424,7 +467,7 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   statuses: ["ok", "ambiguous", "not_found"],
   primaryKey: "classes",
   handler: async (input, call) => {
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget);
+    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, defined({ mapping: input.mapping }));
     // One match beyond `limit` tells a cut list and an ambiguous name apart.
     // At the service's cap a full page may already be cut.
     const lookahead = Math.min(input.limit + 1, FIND_CLASS_SERVICE_CAP);

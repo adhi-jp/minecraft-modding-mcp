@@ -150,7 +150,9 @@ const MIXIN_SOURCES: Record<string, string> = {
   GoodMixin: GOOD_MIXIN,
   BadMixin: BAD_MIXIN,
   MissingMixin: MISSING_TARGET_MIXIN,
-  NoMethodMixin: NO_METHOD_MIXIN
+  NoMethodMixin: NO_METHOD_MIXIN,
+  // The same injector on the same line, so the parser warns about it in the same words.
+  OtherNoMethodMixin: NO_METHOD_MIXIN.replace("class NoMethodMixin", "class OtherNoMethodMixin")
 };
 
 type ProjectSpec = {
@@ -228,6 +230,8 @@ const BARE = writeProject("bare", { mixins: ["GoodMixin"] });
 const WIDENER_ONLY = writeProject("widener-only", { version: OBF_VERSION, accessWidener: "valid" });
 /** 1.21.10, no mapping declared, one mixin whose injector names no method. */
 const NO_METHOD = writeProject("no-method", { version: OBF_VERSION, mixins: ["NoMethodMixin"] });
+/** As NO_METHOD, with a second mixin that draws the same warning. */
+const TWO_NO_METHOD = writeProject("two-no-method", { version: OBF_VERSION, mixins: ["NoMethodMixin", "OtherNoMethodMixin"] });
 /** Version and mapping declared, nothing to validate. */
 const EMPTY = writeProject("empty", { version: MOJ_VERSION, mojangMappings: true });
 
@@ -484,8 +488,8 @@ function expectedStatus(result: { valid: boolean; validationStatus: string }): s
  * results as the 8.x validate-mixin result: the same sources in the same
  * order, each result unchanged except for the verdict flags (reported as
  * `status`) and its warnings (reported in `meta.warnings`), a passing result
- * reduced to its class name, the same provenance, and counts that agree with
- * the item statuses and carry the service's issue totals.
+ * reduced to its class name, the same provenance, counts that agree with
+ * the item statuses, and the service's issue totals beside them.
  */
 function assertSameValidation(validation: Record<string, any>, legacy: Record<string, any>, label: string): void {
   const statuses: string[] = validation.items.map((item: Record<string, any>) => item.status);
@@ -497,11 +501,15 @@ function assertSameValidation(validation: Record<string, any>, legacy: Record<st
       ok: count("ok"),
       partial: count("partial"),
       invalid: count("invalid"),
-      error: legacy.summary.processingErrors,
-      validationErrors: legacy.summary.totalValidationErrors,
-      validationWarnings: legacy.summary.totalValidationWarnings
+      blocked: 0,
+      error: legacy.summary.processingErrors
     },
     `${label}: counts`
+  );
+  assert.deepEqual(
+    validation.issueCounts,
+    { errors: legacy.summary.totalValidationErrors, warnings: legacy.summary.totalValidationWarnings },
+    `${label}: issueCounts`
   );
   assert.deepEqual(withoutTimings(validation.provenance), withoutTimings(legacy.provenance), `${label}: provenance`);
   assert.equal(validation.items.length, legacy.results.length, `${label}: one item per source`);
@@ -592,6 +600,26 @@ test("mixin-validate matches validate-mixin for inline source, files, configs an
   );
 });
 
+test("each mixin's warning in a batch names its mixin, so the same line from two mixins stays two warnings", async () => {
+  const warning = "Line 10: @Inject missing method attribute.";
+  const forms: Array<[string, string, Record<string, unknown>]> = [
+    ["paths", "mixin-validate", { paths: ["NoMethodMixin", "OtherNoMethodMixin"].map((name) => mixinPath(TWO_NO_METHOD, name)) }],
+    ["configPaths", "mixin-validate", { configPaths: [configOf(TWO_NO_METHOD)], projectPath: TWO_NO_METHOD }],
+    ["project", "project-validate", { projectPath: TWO_NO_METHOD, scope: "vanilla" }]
+  ];
+  for (const detail of DETAIL_LEVELS) {
+    for (const [label, tool, form] of forms) {
+      const { envelope } = await catalog(tool, { ...form, version: OBF_VERSION, mapping: "obfuscated", detail });
+      assert.equal(envelope.error, undefined, `${label} ${detail}: ${JSON.stringify(envelope.error)}`);
+      const messages = envelope.meta.warnings?.map((entry) => entry.message) ?? [];
+      for (const mixin of ["NoMethodMixin", "OtherNoMethodMixin"]) {
+        assert.ok(messages.includes(`${mixin}: ${warning}`), `${label} ${detail}: ${mixin}'s warning; got ${JSON.stringify(messages)}`);
+      }
+      assert.equal(messages.includes(warning), false, `${label} ${detail}: no warning without its mixin`);
+    }
+  }
+});
+
 test("a mixin's own warnings reach meta.warnings in every input form and at every detail level", async () => {
   const warning = "Line 10: @Inject missing method attribute.";
   const forms: Array<[string, string, Record<string, unknown>]> = [
@@ -605,8 +633,10 @@ test("a mixin's own warnings reach meta.warnings in every input form and at ever
     for (const [label, tool, form] of forms) {
       const { envelope } = await catalog(tool, { ...form, version: OBF_VERSION, mapping: "obfuscated", detail });
       assert.equal(envelope.error, undefined, `${label} ${detail}: ${JSON.stringify(envelope.error)}`);
+      // A batch names the mixin a warning belongs to; the one inline source needs no name.
+      const expected = label === "source" ? warning : `NoMethodMixin: ${warning}`;
       assert.ok(
-        envelope.meta.warnings?.some((entry) => entry.message === warning),
+        envelope.meta.warnings?.some((entry) => entry.message === expected),
         `${label} ${detail}: the parser's warning is in meta.warnings; got ${JSON.stringify(envelope.meta.warnings?.map((entry) => entry.message))}`
       );
     }
@@ -642,7 +672,8 @@ test("mixin-validate is blocked with a template when the project declares no ver
   assert.equal(both.isError, false);
   assert.deepEqual(both.envelope.result!.validation, {
     status: "blocked",
-    counts: { total: 0, ok: 0, partial: 0, invalid: 0, error: 0, validationErrors: 0, validationWarnings: 0 },
+    counts: { total: 0, ok: 0, partial: 0, invalid: 0, blocked: 0, error: 0 },
+    issueCounts: { errors: 0, warnings: 0 },
     items: []
   });
   assert.deepEqual(
@@ -990,7 +1021,7 @@ test("an uncertain error is partial, a failed source is an error item, and servi
   });
   const rewritten = 'Retried the validation with Maven mapping sources first after a partial result from "loom-first" sources.';
   assert.deepEqual(validation.items[0].warnings, [rewritten], "full keeps each source's warnings, rewritten");
-  assert.deepEqual(envelope.meta.warnings?.map((warning) => warning.message), [rewritten, `${rewritten} Retry failed: offline`]);
+  assert.deepEqual(envelope.meta.warnings?.map((warning) => warning.message), [`${rewritten} Retry failed: offline`, `Uncertain: ${rewritten}`]);
   assert.doesNotMatch(text, /sourcePriority=|mixinConfigPath/);
 });
 
