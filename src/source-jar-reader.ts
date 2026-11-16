@@ -426,6 +426,12 @@ interface MinecraftRuntimeJarSignals {
    * than the bound, unreadable, or not UTF-8.
    */
   versionJsonText?: string;
+  /**
+   * Set when `version.json` was present and within the bound but reading it
+   * failed. The signal is then unknown rather than absent, so the observation
+   * is incomplete and must not be kept as the jar's answer.
+   */
+  versionJsonReadFailed?: true;
 }
 
 export interface JavaSourceScan {
@@ -468,19 +474,29 @@ export async function scanJarForJavaSources(jarPath: string): Promise<JavaSource
     }
 
     let versionJsonText: string | undefined;
+    let versionJsonReadFailed = false;
     if (versionJsonEntry && versionJsonEntry.uncompressedSize <= MAX_VERSION_JSON_BYTES) {
+      let buffer: Buffer | undefined;
       try {
-        const buffer = await readEntryStream(zipFile, versionJsonEntry, jarPath, MAX_VERSION_JSON_BYTES);
-        versionJsonText = UTF8_DECODER.decode(buffer);
+        buffer = await readEntryStream(zipFile, versionJsonEntry, jarPath, MAX_VERSION_JSON_BYTES);
       } catch {
-        versionJsonText = undefined;
+        versionJsonReadFailed = true;
+      }
+      if (buffer !== undefined) {
+        try {
+          versionJsonText = UTF8_DECODER.decode(buffer);
+        } catch {
+          // Bytes that are not UTF-8 are what the file holds, not a failed read.
+          versionJsonText = undefined;
+        }
       }
     }
     return {
       hasJavaSources: false,
       minecraftRuntimeSignals: {
         hasSharedConstantsClass,
-        ...(versionJsonText !== undefined ? { versionJsonText } : {})
+        ...(versionJsonText !== undefined ? { versionJsonText } : {}),
+        ...(versionJsonReadFailed ? { versionJsonReadFailed: true as const } : {})
       }
     };
   });

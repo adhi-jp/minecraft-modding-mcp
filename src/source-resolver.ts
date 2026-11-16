@@ -121,7 +121,12 @@ async function scanSubjectJarForJavaSources(jarPath: string): Promise<JavaSource
   if (!hasExistingJar(jarPath)) {
     return { hasJavaSources: false };
   }
-  return await rememberedJarInspection(javaSourceScans, jarPath, scanJarForJavaSources);
+  return await rememberedJarInspection(
+    javaSourceScans,
+    jarPath,
+    scanJarForJavaSources,
+    (scan) => scan.minecraftRuntimeSignals?.versionJsonReadFailed !== true
+  );
 }
 
 /**
@@ -163,12 +168,16 @@ function jarFileStamp(jarPath: string): string | undefined {
  * The result of `inspect` on `jarPath`, from memory while the file is
  * unchanged. Concurrent requests for an unchanged file share one walk; a walk
  * that fails is forgotten, so its error reaches every caller that shared it
- * and the next call walks again.
+ * and the next call walks again. A walk that succeeds but whose result
+ * `isComplete` rejects is forgotten the same way: the callers that shared it
+ * get that result, and a one-time read failure inside the walk does not become
+ * the file's answer for as long as it stays unchanged.
  */
 function rememberedJarInspection<T>(
   memo: JarInspectionMemo<T>,
   jarPath: string,
-  inspect: (jarPath: string) => Promise<T>
+  inspect: (jarPath: string) => Promise<T>,
+  isComplete: (observation: T) => boolean = () => true
 ): Promise<T> {
   const key = resolvePath(jarPath);
   const stamp = jarFileStamp(key);
@@ -189,9 +198,14 @@ function rememberedJarInspection<T>(
     const oldest = memo.keys().next().value as string;
     memo.delete(oldest);
   }
-  entry.observation.catch(() => {
-    if (memo.get(key) === entry) memo.delete(key);
-  });
+  entry.observation.then(
+    (observation) => {
+      if (!isComplete(observation) && memo.get(key) === entry) memo.delete(key);
+    },
+    () => {
+      if (memo.get(key) === entry) memo.delete(key);
+    }
+  );
   return entry.observation;
 }
 

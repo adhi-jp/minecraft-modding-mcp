@@ -32,7 +32,7 @@ The catalog tools share one `target` object and reject unknown keys; see [tool-r
 }
 ```
 
-A version target without `projectPath` is the vanilla game in Mojang names: before 26.1 an omitted `mapping` is `mojang` and an omitted `scope` is `vanilla`, each on its own, so this call, with or without `"mapping": "mojang"`, is resolved with `scope: "vanilla"` and `mapping: "mojang"`, and `result.artifact.mappingApplied` is `mojang`. Add `projectPath` to read the sources from the project's Loom cache instead.
+A version target without `projectPath` is the vanilla game in Mojang names: before 26.1 an omitted `mapping` is `mojang` and an omitted `scope` is `vanilla`, each on its own, so this call, with or without `"mapping": "mojang"`, is resolved with `scope: "vanilla"` and `mapping: "mojang"`, and `result.artifact.mappingApplied` is `mojang`. A version target with `projectPath` gets neither default, so an omitted `mapping` is `obfuscated` and resolves the obfuscated game jar; to read the sources from the project's Loom cache instead, add `projectPath` together with `"mapping": "mojang"`, as in `{ "target": { "kind": "version", "version": "1.21.10", "projectPath": "/path/to/mod" }, "mapping": "mojang" }`.
 
 ### Rebuild an artifact's index
 

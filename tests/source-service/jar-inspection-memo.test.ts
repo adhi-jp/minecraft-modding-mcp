@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import yauzl from "yauzl";
+
+import { ERROR_CODES } from "../../src/errors.ts";
 import { __getZipOpenCount } from "../../src/source-jar-reader.ts";
 import { resolveSourceTarget } from "../../src/source-resolver.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
@@ -160,6 +163,91 @@ test("concurrent resolves of the same jar share one walk per inspection", async 
     );
     assert.equal(opens.count(), 2);
     assert.equal(new Set(results.map((result) => result.artifactId)).size, 1);
+  } finally {
+    opens.restore();
+  }
+});
+
+/**
+ * Makes the next `times` reads of the entry named `entryName` fail the way a
+ * transient I/O error does, leaving the archive walk itself intact.
+ */
+function failEntryReads(entryName: string, times: number): { restore: () => void } {
+  const prototype = yauzl.ZipFile.prototype as unknown as { openReadStream: (...args: unknown[]) => unknown };
+  const original = prototype.openReadStream;
+  let failures = times;
+  prototype.openReadStream = function patchedOpenReadStream(this: unknown, entry: unknown, ...rest: unknown[]) {
+    if ((entry as { fileName?: string }).fileName === entryName && failures > 0) {
+      failures -= 1;
+      const callback = rest.at(-1) as (error: Error) => void;
+      process.nextTick(() => callback(Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" })));
+      return;
+    }
+    return original.call(this, entry, ...rest);
+  };
+  return {
+    restore: () => {
+      prototype.openReadStream = original;
+    }
+  };
+}
+
+async function resolveJarAsMojang(root: string, jarPath: string): Promise<{ mappingApplied: string }> {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const service = new SourceService(buildTestConfig(root));
+  // The mapping decision happens before ingest, so decompilation is skipped.
+  (service as unknown as { ingestIfNeeded: (resolved: unknown) => Promise<void> }).ingestIfNeeded =
+    async () => {};
+  return (await service.resolveArtifact({
+    target: { kind: "jar", value: jarPath },
+    mapping: "mojang"
+  })) as unknown as { mappingApplied: string };
+}
+
+test("a scan that could not read version.json is not remembered: the next resolve proves the runtime jar", async () => {
+  const root = await mkdtemp(join(tmpdir(), "jar-inspection-memo-version-json-read-"));
+  const jarPath = join(root, "runtime.jar");
+  await createJar(jarPath, {
+    "net/minecraft/SharedConstants.class": CLASS_FILE_MAGIC,
+    "version.json": JSON.stringify({ id: "26.1" })
+  });
+
+  const failing = failEntryReads("version.json", 1);
+  try {
+    await assert.rejects(
+      () => resolveJarAsMojang(root, jarPath),
+      (error: unknown) => (error as { code?: string }).code === ERROR_CODES.MAPPING_NOT_APPLIED
+    );
+  } finally {
+    failing.restore();
+  }
+
+  const resolved = await resolveJarAsMojang(root, jarPath);
+  assert.equal(resolved.mappingApplied, "mojang");
+});
+
+test("a scan of a jar without version.json is remembered", async () => {
+  const root = await mkdtemp(join(tmpdir(), "jar-inspection-memo-no-version-json-"));
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {
+    "net/minecraft/SharedConstants.class": CLASS_FILE_MAGIC
+  });
+  const realJarPath = fs.realpathSync(jarPath);
+  const config = buildTestConfig(root);
+  await resolveSourceTarget({ kind: "jar", value: realJarPath }, { allowDecompile: true }, config);
+
+  const opens = countJarOpens(realJarPath);
+  try {
+    const scans: unknown[] = [];
+    await resolveSourceTarget(
+      { kind: "jar", value: realJarPath },
+      { allowDecompile: true, onSubjectJarScanned: (scan) => scans.push(scan) },
+      config
+    );
+    assert.equal(opens.count(), 0);
+    assert.deepEqual(scans, [
+      { hasJavaSources: false, minecraftRuntimeSignals: { hasSharedConstantsClass: true } }
+    ]);
   } finally {
     opens.restore();
   }
