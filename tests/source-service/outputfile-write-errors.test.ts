@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -139,4 +139,17 @@ test("getModClassSource outputFile that is an existing directory maps to ERR_INV
     () => service.getModClassSource({ jarPath, className: "com.example.Demo", outputFile: outPath }),
     (error: unknown) => assertOutputFileInvalidInput(error, outPath)
   );
+});
+
+test("getClassSource outputFile that cannot be written leaves no temporary file beside it", async () => {
+  const { root, service, artifactId } = await resolveOutputArtifact("outputfile-src-no-leftover-");
+  const outputDir = join(root, "out");
+  const outputPath = join(outputDir, "already-a-directory");
+  await mkdir(outputPath, { recursive: true });
+
+  await assert.rejects(
+    () => service.getClassSource({ artifactId, className: "a.Out", mode: "full", outputFile: outputPath }),
+    (error: unknown) => assertOutputFileInvalidInput(error, outputPath)
+  );
+  assert.deepEqual(await readdir(outputDir), ["already-a-directory"]);
 });

@@ -346,6 +346,43 @@ writeFileSync(
   `[[accessTransformers]]\nfile = "${relative(confinedTransformerDir, OUTSIDE_FILE)}"\n`
 );
 
+/**
+ * A project whose mixin configs name sources that must not be read: a file
+ * outside the project reached by an absolute `package`, by a class entry that
+ * starts with `..`, and through an in-tree directory link; an in-tree file
+ * link to a file outside that is not Java; and a directory with a `.java`
+ * name. Beside them an ordinary mixin. The outside files hold markers that
+ * the validator would quote back if it read them.
+ */
+const MIXIN_SECRET = "MIXIN-SECRET-MARKER-41c9";
+const OUTSIDE_MIXINS = join(root, "outside-mixins");
+mkdirSync(OUTSIDE_MIXINS, { recursive: true });
+writeFileSync(
+  join(OUTSIDE_MIXINS, "Escaped.java"),
+  GOOD_MIXIN.replace("class GoodMixin", "class Escaped").replace("private int d;", `private int field_${MIXIN_SECRET.replaceAll("-", "_")};`)
+);
+writeFileSync(join(OUTSIDE_MIXINS, "notes"), `secret = ${MIXIN_SECRET}\n@Mixin(${MIXIN_SECRET.replaceAll("-", "_")}.class)\n`);
+const MIXIN_CONFINED = join(root, "projects", "mixin-confined");
+const confinedMixinDir = join(MIXIN_CONFINED, MIXIN_DIR);
+mkdirSync(confinedMixinDir, { recursive: true });
+mkdirSync(join(MIXIN_CONFINED, RESOURCES), { recursive: true });
+writeFileSync(join(MIXIN_CONFINED, "gradle.properties"), `minecraft_version=${MOJ_VERSION}\n`);
+writeFileSync(join(MIXIN_CONFINED, "build.gradle"), "dependencies {\n  mappings loom.officialMojangMappings()\n}\n");
+writeFileSync(join(confinedMixinDir, "GoodMixin.java"), GOOD_MIXIN);
+symlinkSync(join(OUTSIDE_MIXINS, "notes"), join(confinedMixinDir, "LinkedNotes.java"));
+mkdirSync(join(confinedMixinDir, "Folder.java"));
+symlinkSync(OUTSIDE_MIXINS, join(MIXIN_CONFINED, "src", "main", "java", "com", "example", "linked"));
+const CONFINED_MIXIN_CONFIGS: Record<string, { package?: string; mixins: string[] }> = {
+  local: { package: "com.example.mixin", mixins: ["GoodMixin", "LinkedNotes", "Folder"] },
+  absolute: { package: OUTSIDE_MIXINS, mixins: ["Escaped"] },
+  // Dots become separators, so a leading `..` turns the entry into an absolute path.
+  climb: { mixins: [`..${OUTSIDE_MIXINS.slice(1).replaceAll("/", ".")}.Escaped`] },
+  linkdir: { package: "com.example.linked", mixins: ["Escaped"] }
+};
+for (const [name, config] of Object.entries(CONFINED_MIXIN_CONFIGS)) {
+  writeFileSync(join(MIXIN_CONFINED, RESOURCES, `${name}.mixins.json`), JSON.stringify(config));
+}
+
 /** A config that lists a mixin whose source file does not exist. */
 const ABSENT = join(root, "projects", "absent");
 mkdirSync(join(ABSENT, RESOURCES), { recursive: true });
@@ -1394,6 +1431,49 @@ test("an invalid access widener says why, also when no entry fails", async () =>
       assert.equal(items["kind.accesswidener"].issues, undefined, "summary leaves the issues out");
     }
   }
+});
+
+test("mixin validation reads no mixin source outside the project, behind a link out of it, or not a file", async () => {
+  assert.equal(OUTSIDE_MIXINS.includes("."), false, "the fixture's absolute package needs a path without dots");
+  const leaked = (text: string) => text.includes(MIXIN_SECRET) || text.includes(MIXIN_SECRET.replaceAll("-", "_"));
+  const outsideEscaped = join(OUTSIDE_MIXINS, "Escaped.java");
+  const outside = "it is outside the project directory";
+  const refused: Array<[string, string]> = [
+    [outsideEscaped, outside],
+    [join(MIXIN_CONFINED, "src", "main", "java", "com", "example", "linked", "Escaped.java"), outside],
+    [join(confinedMixinDir, "LinkedNotes.java"), outside],
+    [join(confinedMixinDir, "Folder.java"), "it is not a regular file"]
+  ];
+  const sentence = (path: string, reason: string) => `The mixin source "${path}" was not read because ${reason}.`;
+
+  for (const detail of DETAIL_LEVELS) {
+    const { envelope, text } = await catalog("mixin-validate", { discover: true, projectPath: MIXIN_CONFINED, detail });
+    assert.equal(leaked(text), false, `${detail}: nothing of the refused files is in the reply`);
+    const items = envelope.result!.validation.items as Array<Record<string, any>>;
+    for (const [path, reason] of refused) {
+      const matching = items.filter((item) => item.source?.path === path);
+      assert.ok(matching.length > 0, `${detail}: ${path} is reported; items: ${items.map((item) => item.source?.path).join(", ")}`);
+      for (const item of matching) {
+        assert.equal(item.status, "error", `${detail}: ${path}`);
+        assert.equal(item.error.code, "ERR_INVALID_INPUT", `${detail}: ${path}`);
+        assert.equal(item.error.detail, sentence(path, reason), `${detail}: ${path}`);
+      }
+    }
+    assert.equal(items.filter((item) => item.source?.path === outsideEscaped).length, 2, `${detail}: the absolute package and the climbing entry`);
+    const control = items.find((item) => item.source?.path === join(confinedMixinDir, "GoodMixin.java"));
+    assert.equal(control?.status, "ok", `${detail}: positive control: an ordinary mixin validates`);
+  }
+
+  const project = await catalog("project-validate", { projectPath: MIXIN_CONFINED, discover: ["mixins"], detail: "full" });
+  assert.equal(leaked(project.text), false, "project-validate reads none of the refused files either");
+  const errors = (project.envelope.result!.project.items as Array<Record<string, any>>).flatMap((item) => item.errors ?? []);
+  for (const [path, reason] of refused) {
+    assert.ok(errors.some((error: string) => error.includes(sentence(path, reason))), `project-validate says why for ${path}: ${JSON.stringify(errors)}`);
+  }
+
+  const legacy = await eightX("validate-mixin", { input: { mode: "project", path: MIXIN_CONFINED }, reportMode: "full", explain: true });
+  assert.equal(legacy.isError, false, JSON.stringify(legacy.envelope.error));
+  assert.equal(leaked(legacy.text), false, "validate-mixin reads none of the refused files either");
 });
 
 test("project-validate reads no access file outside the project, behind a link out of it, oversized or not a file", async () => {

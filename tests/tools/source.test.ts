@@ -1312,6 +1312,30 @@ test("source-export writes the same text as get-class-source outputFile under <o
   assert.equal(readFileSync(items[1]!.path, "utf8"), GADGET_SOURCE.replace(/\n$/, ""));
 });
 
+test("get-class-source outputFile replaces a link at the destination instead of writing through it", async () => {
+  const fixtureRoot = mkdtempSync(join(root, "outputfile-link-"));
+  const victim = join(fixtureRoot, "important.txt");
+  writeFileSync(victim, "user data that must survive\n");
+  const outputDir = join(fixtureRoot, "cloned-project");
+  mkdirSync(outputDir, { recursive: true });
+  const outputFile = join(outputDir, "Widget.java");
+  symlinkSync(victim, outputFile);
+
+  const legacy = (await eightX("get-class-source", {
+    target: legacyJarTarget(),
+    className: "com.example.Widget",
+    mode: "full",
+    outputFile
+  })).envelope.result!;
+
+  assert.equal(legacy.outputFile, outputFile);
+  assert.equal(readFileSync(victim, "utf8"), "user data that must survive\n", "the linked file is not written through");
+  assert.equal(lstatSync(outputFile).isSymbolicLink(), false, "the link is replaced");
+  assert.equal(lstatSync(outputFile).isFile(), true);
+  assert.match(readFileSync(outputFile, "utf8"), /public class Widget/);
+  assert.deepEqual(readdirSync(outputDir), ["Widget.java"], "no temporary file is left");
+});
+
 test("source-export writes only inside outputDir: a link in the tree is replaced or refused, never followed", async () => {
   const fixtureRoot = mkdtempSync(join(root, "export-links-"));
   const victimDir = join(fixtureRoot, "home");

@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
-import { isAbsolute, dirname, resolve as resolvePath } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, dirname, relative, resolve as resolvePath } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 
@@ -70,6 +70,8 @@ type ValidateMixinConfigSource = {
   /** The class the config entry names, as a path inside its source file; unset when no file was found. */
   nestedClassPath?: string[];
   entry: string;
+  /** Why the source must not be read; set only for a source outside the project or not a regular file. */
+  refusal?: AppError;
 };
 
 type ResolvedValidateMixinConfigSources = {
@@ -323,7 +325,8 @@ async function runValidateMixinDispatcher(
         configPath: entry.configPath
       },
       sourcePath: entry.sourcePath,
-      nestedClassPath: entry.nestedClassPath
+      nestedClassPath: entry.nestedClassPath,
+      refusal: entry.refusal
     })),
     resolvedInput,
     configWarnings,
@@ -822,6 +825,11 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
     const projectBase = input.projectPath
       ? (isAbsolute(input.projectPath) ? input.projectPath : resolvePath(process.cwd(), input.projectPath))
       : dirname(resolvedConfigPath);
+    // A config's entries are project content, and a `package` or entry can name
+    // any path (dots become separators, so a leading `..` makes it absolute).
+    // With a project to hold them to, a path outside it is never probed.
+    const confineTo = input.projectPath ? resolvePath(projectBase) : undefined;
+    const mayProbe = (path: string): boolean => confineTo === undefined || isInsideDirectory(confineTo, path);
 
     let sourceRootCandidates: string[];
     if (input.sourceRoots && input.sourceRoots.length > 0) {
@@ -832,7 +840,8 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
         let foundInRoot = false;
         for (const className of classNames) {
           for (const candidate of configEntrySourceCandidates(pkg, className)) {
-            if (await pathExists(resolvePath(projectBase, candidateRoot, candidate.relativePath))) {
+            const candidatePath = resolvePath(projectBase, candidateRoot, candidate.relativePath);
+            if (mayProbe(candidatePath) && await pathExists(candidatePath)) {
               foundInRoot = true;
               break;
             }
@@ -856,7 +865,7 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
       for (const candidate of candidates) {
         for (const root of sourceRootCandidates) {
           const sourcePath = resolvePath(projectBase, root, candidate.relativePath);
-          if (await pathExists(sourcePath)) {
+          if (mayProbe(sourcePath) && await pathExists(sourcePath)) {
             resolved = { sourcePath, nestedClassPath: candidate.nestedClassPath };
             break;
           }
@@ -865,11 +874,14 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
           break;
         }
       }
+      const sourcePath = resolved?.sourcePath ?? resolvePath(projectBase, sourceRootCandidates[0], candidates[0].relativePath);
+      const refusal = confineTo === undefined ? undefined : await refuseMixinSourceOutside(confineTo, sourcePath);
       results.push({
-        sourcePath: resolved?.sourcePath ?? resolvePath(projectBase, sourceRootCandidates[0], candidates[0].relativePath),
+        sourcePath,
         configPath: resolvedConfigPath,
         nestedClassPath: resolved?.nestedClassPath,
-        entry: cls
+        entry: cls,
+        ...(refusal ? { refusal } : {})
       });
     }
   }
@@ -878,6 +890,49 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
     sources: results,
     warnings
   };
+}
+
+function isInsideDirectory(root: string, path: string): boolean {
+  const fromRoot = relative(root, path);
+  return fromRoot === "" || (!fromRoot.startsWith("..") && !isAbsolute(fromRoot));
+}
+
+function mixinSourceRefusal(sourcePath: string, reason: string): AppError {
+  return createError({
+    code: ERROR_CODES.INVALID_INPUT,
+    message: `The mixin source "${sourcePath}" was not read because ${reason}.`,
+    details: { failedStage: "input-validation" }
+  });
+}
+
+/**
+ * Why a mixin source a config entry leads to must not be read, or undefined
+ * when it may be. The validator quotes the names it finds, so a source is read
+ * only when, with symbolic links resolved, it is a regular file inside the
+ * project directory, as for the access files a project's descriptors name. A
+ * path that cannot be resolved is left to the read, which reports it as before.
+ */
+async function refuseMixinSourceOutside(projectRoot: string, sourcePath: string): Promise<AppError | undefined> {
+  // Checked before any file system call, so the answer for a path outside the
+  // project does not depend on whether something exists there.
+  if (!isInsideDirectory(projectRoot, sourcePath)) {
+    return mixinSourceRefusal(sourcePath, "it is outside the project directory");
+  }
+  let realSource: string;
+  try {
+    realSource = await realpath(sourcePath);
+  } catch {
+    return undefined;
+  }
+  const realRoot = await realpath(projectRoot).catch(() => projectRoot);
+  if (!isInsideDirectory(realRoot, realSource)) {
+    return mixinSourceRefusal(sourcePath, "it is outside the project directory");
+  }
+  const stats = await stat(realSource).catch(() => undefined);
+  if (stats !== undefined && !stats.isFile()) {
+    return mixinSourceRefusal(sourcePath, "it is not a regular file");
+  }
+  return undefined;
 }
 
 /**
@@ -908,7 +963,7 @@ function configEntrySourceCandidates(
 async function validateMixinMany(
   svc: SourceService,
   mode: "paths" | "config" | "project",
-  entries: Array<{ source: ValidateMixinResultSource; sourcePath: string; nestedClassPath?: string[] }>,
+  entries: Array<{ source: ValidateMixinResultSource; sourcePath: string; nestedClassPath?: string[]; refusal?: AppError }>,
   input: VersionedValidateMixinInput,
   additionalWarnings: string[],
   extras: {
@@ -926,6 +981,15 @@ async function validateMixinMany(
   const stageEmitter = extras.stageEmitter ?? NOOP_STAGE_EMITTER;
 
   for (const entry of entries) {
+    if (entry.refusal) {
+      results.push({
+        source: entry.source,
+        error: entry.refusal.message,
+        errorCode: entry.refusal.code,
+        ...(entry.refusal.details ? { errorDetails: { ...entry.refusal.details } } : {})
+      });
+      continue;
+    }
     try {
       const singleResult = await svc.validateMixinSingle({
         ...sharedInput,
