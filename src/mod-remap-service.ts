@@ -1,6 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  constants as fsConstants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
@@ -106,12 +115,27 @@ export function resolveOutputJarPath(
     : join(dirname(normalizedInput), defaultOutputName);
 }
 
+/**
+ * Copies `sourceJar` to a fresh temporary file beside `destinationJar` and
+ * renames it over the destination. The rename replaces whatever entry is at
+ * the destination, so a symbolic link planted there is replaced rather than
+ * followed to its target, and a copy that fails part way leaves the
+ * destination as it was. The temporary file is removed on failure.
+ */
 function copyJarToDestination(sourceJar: string, destinationJar: string): void {
   if (sourceJar === destinationJar) {
     return;
   }
-  mkdirSync(dirname(destinationJar), { recursive: true });
-  copyFileSync(sourceJar, destinationJar);
+  const destinationDir = dirname(destinationJar);
+  mkdirSync(destinationDir, { recursive: true });
+  const temporaryJar = join(destinationDir, `.${basename(destinationJar)}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    copyFileSync(sourceJar, temporaryJar, fsConstants.COPYFILE_EXCL);
+    renameSync(temporaryJar, destinationJar);
+  } catch (error) {
+    rmSync(temporaryJar, { force: true });
+    throw error;
+  }
 }
 
 function buildCacheKey(
@@ -348,12 +372,9 @@ export async function remapModJar(
     }
 
     // Copy to final destination and cache
-    copyFileSync(tempOutput, outputJar);
-
+    copyJarToDestination(tempOutput, outputJar);
     if (outputJar !== cachedOutput) {
-      const tempCachedOutput = `${cachedOutput}.${randomBytes(4).toString("hex")}.tmp`;
-      copyFileSync(tempOutput, tempCachedOutput);
-      renameSync(tempCachedOutput, cachedOutput);
+      copyJarToDestination(tempOutput, cachedOutput);
     }
 
     const durationMs = Date.now() - startedAt;

@@ -1,4 +1,5 @@
 import { existsSync, statSync } from "node:fs";
+import { isAbsolute, sep } from "node:path";
 
 import { z } from "zod";
 
@@ -37,6 +38,15 @@ export function classNameOfEntry(entry: string): string {
   return entry.replace(/\.class$/, "").replaceAll("/", ".");
 }
 
+/**
+ * The analyzer's warnings, each about a metadata entry it refused to read
+ * because it exceeds the size limit; the reply's other fields lack what that
+ * entry declares.
+ */
+function metadataWarnings(warnings: readonly string[] | undefined): CatalogWarning[] {
+  return (warnings ?? []).map((message) => ({ code: "metadata-too-large", severity: "warning", message }));
+}
+
 export const modInspectSpec: CatalogToolSpec<ModInspectInput> = {
   name: "mod-inspect",
   description:
@@ -50,14 +60,17 @@ export const modInspectSpec: CatalogToolSpec<ModInspectInput> = {
   statuses: ["ok"],
   primaryKey: "mod",
   handler: async (input) => {
-    const { classes, ...analysis } = await analyzeModJar(input.jarPath, { includeClasses: input.withClasses });
+    const { classes, warnings, ...analysis } = await analyzeModJar(input.jarPath, {
+      includeClasses: input.withClasses
+    });
     return {
       result: {
         mod: {
           ...analysis,
           ...(classes !== undefined ? { classes: classes.map(classNameOfEntry) } : {})
         }
-      }
+      },
+      warnings: metadataWarnings(warnings)
     };
   }
 };
@@ -162,6 +175,16 @@ function isSameFile(outputJar: string, jarPath: string): boolean {
   return output.dev === input.dev && output.ino === input.ino;
 }
 
+/**
+ * A relative path made absolute against the server's working directory, once,
+ * so the preview names the very file apply writes. Not `path.resolve`: it
+ * folds `..` lexically, which names another file when the component before
+ * it is a linked directory.
+ */
+function absoluteFromServerDirectory(path: string): string {
+  return isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+}
+
 /** The remap service's hint for a Mojang-named jar remapped to yarn, which names the 8.x input. */
 const MOJANG_TO_YARN_HINT =
   'Use targetMapping="mojang" for Mojang-mapped inputs, or rebuild the mod against intermediary mappings before requesting yarn output.';
@@ -233,11 +256,13 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
     const analysis = await analyzeModJar(jarPath);
     assertRemappableLoader(analysis.loader, jarPath);
     const version = input.version ?? extractMinecraftVersion(analysis.dependencies);
-    const outputJar = resolveOutputJarPath(
-      { inputJar: jarPath, outputJar: input.outputJar, targetMapping: input.toMapping },
-      jarPath,
-      analysis.modId,
-      analysis.modVersion
+    const outputJar = absoluteFromServerDirectory(
+      resolveOutputJarPath(
+        { inputJar: jarPath, outputJar: input.outputJar, targetMapping: input.toMapping },
+        jarPath,
+        analysis.modId,
+        analysis.modVersion
+      )
     );
     if (existsSync(outputJar) && statSync(outputJar).isDirectory()) {
       throw invalidField("outputJar", `outputJar ${outputJar} is a directory; pass the path of the jar to write.`);
@@ -251,11 +276,15 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
 
     if (!input.apply) {
       const outputExists = existsSync(outputJar);
-      const warnings: CatalogWarning[] = [];
+      const warnings: CatalogWarning[] = metadataWarnings(analysis.warnings);
       const params = {
         jarPath: input.jarPath,
         toMapping: input.toMapping,
-        ...defined({ outputJar: input.outputJar, version: input.version, force: input.force ? true : undefined })
+        ...defined({
+          outputJar: input.outputJar !== undefined ? outputJar : undefined,
+          version: input.version,
+          force: input.force ? true : undefined
+        })
       };
       const nextActions: CatalogNextAction[] = [];
       if (version === undefined) {
@@ -325,7 +354,7 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
           ...(output.warnings.includes(CACHE_HIT_NOTICE) ? { fromCache: true } : {})
         }
       },
-      warnings: output.warnings
+      warnings: [...metadataWarnings(analysis.warnings), ...output.warnings]
     };
   }
 };

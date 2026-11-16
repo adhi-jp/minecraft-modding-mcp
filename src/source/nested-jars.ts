@@ -4,13 +4,13 @@ import { dirname, join } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { ERROR_CODES, createError } from "../errors.js";
-import { collectNestedJars } from "../mod-analyzer.js";
+import { log } from "../logger.js";
+import { collectNestedJars, readModMetadataEntry } from "../mod-analyzer.js";
 import { isSecureJarEntryPath } from "../path-resolver.js";
 import {
   EntryTooLargeError,
   listJarEntries,
-  readJarEntryAsBuffer,
-  readJarEntryAsUtf8
+  readJarEntryAsBuffer
 } from "../source-jar-reader.js";
 
 /**
@@ -234,15 +234,22 @@ export async function detectShellJarInventory(jarPath: string): Promise<string[]
   let declared: string[] | undefined;
   if (entries.includes("fabric.mod.json")) {
     try {
-      const parsed: unknown = JSON.parse(await readJarEntryAsUtf8(jarPath, "fabric.mod.json"));
+      const parsed: unknown = JSON.parse(await readModMetadataEntry(jarPath, "fabric.mod.json"));
       const jars = (parsed as { jars?: Array<{ file?: unknown }> } | null)?.jars;
       if (Array.isArray(jars)) {
         declared = jars
           .map((entry) => entry?.file)
           .filter((file): file is string => typeof file === "string");
       }
-    } catch {
-      // Unreadable metadata leaves only the META-INF/jars scan signal.
+    } catch (error) {
+      // Unreadable or oversized metadata leaves only the META-INF/jars scan signal.
+      if (error instanceof EntryTooLargeError) {
+        log("warn", "nested_jars.metadata_too_large", {
+          jarPath,
+          entryPath: error.entryPath,
+          maxBytes: error.maxBytes
+        });
+      }
     }
   }
 

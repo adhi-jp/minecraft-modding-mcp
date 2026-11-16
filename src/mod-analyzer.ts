@@ -3,7 +3,12 @@ import { z } from "zod";
 
 import { AppError, ERROR_CODES } from "./errors.js";
 import { isSecureJarEntryPath, normalizeJarPath } from "./path-resolver.js";
-import { listJarEntries, readJarEntryAsUtf8 } from "./source-jar-reader.js";
+import {
+  decodeUtf8OrThrow,
+  EntryTooLargeError,
+  listJarEntries,
+  readJarEntryAsBuffer
+} from "./source-jar-reader.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -38,6 +43,8 @@ export interface ModAnalysisResult {
    * the mod bundles none.
    */
   nestedJars?: string[];
+  /** Metadata entries the analysis refused to read, one sentence each. Absent when every entry was read. */
+  warnings?: string[];
 }
 
 export interface AnalyzeModOptions {
@@ -49,6 +56,36 @@ function toErrorMessage(value: unknown): string {
     return value.message;
   }
   return String(value);
+}
+
+/**
+ * Ceiling on one mod metadata entry (fabric.mod.json, quilt.mod.json,
+ * mods.toml, neoforge.mods.toml, mcmod.info). The entry is inflated whole
+ * before it is parsed, so a hostile jar could otherwise make one analysis
+ * allocate whatever its compressed metadata expands to. Real metadata files
+ * are a few kilobytes; 1 MiB leaves ample room.
+ */
+export const MOD_METADATA_MAX_BYTES = 1024 * 1024;
+
+/**
+ * Reads one metadata entry as UTF-8, refusing it without inflating past
+ * {@link MOD_METADATA_MAX_BYTES}. Other read failures propagate unchanged.
+ */
+export async function readModMetadataEntry(jarPath: string, entryPath: string): Promise<string> {
+  const buffer = await readJarEntryAsBuffer(jarPath, entryPath, MOD_METADATA_MAX_BYTES);
+  return decodeUtf8OrThrow(buffer, jarPath, entryPath);
+}
+
+function oversizedMetadataWarning(error: EntryTooLargeError): string {
+  const size = error.size
+    ? error.size.source === "declared"
+      ? ` (it declares ${error.size.bytes} bytes)`
+      : ` (it produced more than ${error.maxBytes} bytes)`
+    : "";
+  return (
+    `Mod metadata entry "${error.entryPath}" exceeds the ${error.maxBytes}-byte limit${size} and was not read; ` +
+    "the id, version, dependencies and other fields it declares are missing from this result."
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -414,47 +451,65 @@ export async function analyzeModJar(
     /(^|\/)accesstransformer[^/]*\.cfg$/i.test(entry)
   ))].sort((left, right) => left.localeCompare(right));
 
+  const warnings: string[] = [];
+  // Parse failures fall back to the loader alone; an oversized entry also says so.
+  const readMetadata = async (entryPath: string): Promise<string | undefined> => {
+    try {
+      return await readModMetadataEntry(resolvedPath, entryPath);
+    } catch (error) {
+      if (error instanceof EntryTooLargeError) {
+        warnings.push(oversizedMetadataWarning(error));
+      }
+      return undefined;
+    }
+  };
+
   if (entries.includes("fabric.mod.json")) {
     loader = "fabric";
+    const content = await readMetadata("fabric.mod.json");
     try {
-      const content = await readJarEntryAsUtf8(resolvedPath, "fabric.mod.json");
-      metadata = parseFabricMod(content);
+      if (content !== undefined) metadata = parseFabricMod(content);
     } catch {
       // graceful fallback
     }
   } else if (entries.includes("quilt.mod.json")) {
     loader = "quilt";
+    const content = await readMetadata("quilt.mod.json");
     try {
-      const content = await readJarEntryAsUtf8(resolvedPath, "quilt.mod.json");
-      metadata = parseQuiltMod(content);
+      if (content !== undefined) metadata = parseQuiltMod(content);
     } catch {
       // graceful fallback
     }
   } else if (entries.includes("META-INF/neoforge.mods.toml")) {
     loader = "neoforge";
+    const content = await readMetadata("META-INF/neoforge.mods.toml");
     try {
-      const content = await readJarEntryAsUtf8(resolvedPath, "META-INF/neoforge.mods.toml");
-      const result = parseForgeMod(content, entries);
-      const { detectedLoader: _, ...rest } = result;
-      metadata = rest;
+      if (content !== undefined) {
+        const result = parseForgeMod(content, entries);
+        const { detectedLoader: _, ...rest } = result;
+        metadata = rest;
+      }
     } catch {
       // graceful fallback
     }
   } else if (entries.includes("META-INF/mods.toml")) {
+    loader = "forge";
+    const content = await readMetadata("META-INF/mods.toml");
     try {
-      const content = await readJarEntryAsUtf8(resolvedPath, "META-INF/mods.toml");
-      const result = parseForgeMod(content, entries);
-      loader = result.detectedLoader ?? "forge";
-      const { detectedLoader: _, ...rest } = result;
-      metadata = rest;
+      if (content !== undefined) {
+        const result = parseForgeMod(content, entries);
+        loader = result.detectedLoader ?? "forge";
+        const { detectedLoader: _, ...rest } = result;
+        metadata = rest;
+      }
     } catch {
       loader = "forge";
     }
   } else if (entries.includes("mcmod.info")) {
     loader = "forge";
+    const content = await readMetadata("mcmod.info");
     try {
-      const content = await readJarEntryAsUtf8(resolvedPath, "mcmod.info");
-      metadata = parseLegacyForgeMod(content);
+      if (content !== undefined) metadata = parseLegacyForgeMod(content);
     } catch {
       // graceful fallback
     }
@@ -477,6 +532,7 @@ export async function analyzeModJar(
       : {}),
     classCount,
     ...(classes !== undefined ? { classes } : {}),
-    ...(nestedJars.length > 0 ? { nestedJars } : {})
+    ...(nestedJars.length > 0 ? { nestedJars } : {}),
+    ...(warnings.length > 0 ? { warnings } : {})
   };
 }

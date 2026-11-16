@@ -18,8 +18,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -31,6 +33,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
+import { crc32, createDeflateRaw } from "node:zlib";
 
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
@@ -323,6 +326,110 @@ test("mod tools read a jar given as a \\\\wsl.localhost path on a WSL host", { s
   });
 });
 
+/**
+ * A jar whose only entry, fabric.mod.json, honestly declares `inflatedBytes`
+ * of spaces but is stored deflated, so the file on disk stays small.
+ */
+async function writeMetadataBombJar(jarPath: string, inflatedBytes: number): Promise<void> {
+  const name = Buffer.from("fabric.mod.json");
+  const chunk = Buffer.alloc(1024 * 1024, 0x20);
+  const deflater = createDeflateRaw({ level: 9 });
+  const parts: Buffer[] = [];
+  deflater.on("data", (data: Buffer) => parts.push(data));
+  let crc = 0;
+  for (let written = 0; written < inflatedBytes; written += chunk.length) {
+    crc = crc32(chunk, crc);
+    if (!deflater.write(chunk)) await new Promise((resolve) => deflater.once("drain", resolve));
+  }
+  await new Promise((resolve) => deflater.end(resolve));
+  const data = Buffer.concat(parts);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(crc >>> 0, 14);
+  local.writeUInt32LE(data.length, 18);
+  local.writeUInt32LE(inflatedBytes, 22);
+  local.writeUInt16LE(name.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(crc >>> 0, 16);
+  central.writeUInt32LE(data.length, 20);
+  central.writeUInt32LE(inflatedBytes, 24);
+  central.writeUInt16LE(name.length, 28);
+  const localRecord = Buffer.concat([local, name, data]);
+  const centralRecord = Buffer.concat([central, name]);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(centralRecord.length, 12);
+  end.writeUInt32LE(localRecord.length, 16);
+  writeFileSync(jarPath, Buffer.concat([localRecord, centralRecord, end]));
+}
+
+/** The largest growth of `process.memoryUsage().arrayBuffers` seen while `run` was pending. */
+async function peakArrayBufferGrowth(run: () => Promise<unknown>): Promise<number> {
+  const base = process.memoryUsage().arrayBuffers;
+  let peak = base;
+  const timer = setInterval(() => {
+    peak = Math.max(peak, process.memoryUsage().arrayBuffers);
+  }, 2);
+  try {
+    await run();
+  } finally {
+    clearInterval(timer);
+  }
+  return Math.max(peak, process.memoryUsage().arrayBuffers) - base;
+}
+
+test("mod-inspect refuses a fabric.mod.json that inflates far past the metadata limit and says so", async () => {
+  const bombJar = join(root, "bombs", "metadata-bomb.jar");
+  mkdirSync(join(root, "bombs"), { recursive: true });
+  const inflatedBytes = 64 * 1024 * 1024;
+  await writeMetadataBombJar(bombJar, inflatedBytes);
+  assert.ok(statSync(bombJar).size < 1024 * 1024, "positive control: the jar on disk is small");
+
+  let reply: Awaited<ReturnType<typeof catalog>> | undefined;
+  const growth = await peakArrayBufferGrowth(async () => {
+    reply = await catalog("mod-inspect", { jarPath: bombJar });
+  });
+  assert.ok(growth < 16 * 1024 * 1024, `the call buffered ${growth} bytes, not the declared ${inflatedBytes}`);
+  const { envelope, isError } = reply!;
+  assert.equal(isError, false, JSON.stringify(envelope.error));
+  assert.equal(envelope.result!.mod.loader, "fabric", "the loader still comes from the entry's presence");
+  assert.equal(envelope.result!.mod.modId, undefined);
+  assert.equal("warnings" in envelope.result!.mod, false, "the warning is in meta, not in the metadata");
+  assert.deepEqual(
+    envelope.meta.warnings?.map((warning) => [warning.code, warning.severity]),
+    [["metadata-too-large", "warning"]]
+  );
+  assert.match(envelope.meta.warnings![0]!.message, /"fabric\.mod\.json" exceeds the 1048576-byte limit/);
+
+  const legacy = await eightX("analyze-mod-jar", { jarPath: bombJar });
+  assert.equal(legacy.isError, false);
+  assert.equal(legacy.envelope.result!.loader, "fabric");
+  assert.ok(
+    (legacy.envelope.meta.warnings as unknown[] | undefined)?.some(
+      (warning) => JSON.stringify(warning).includes('\\"fabric.mod.json\\" exceeds the 1048576-byte limit')
+    ),
+    `analyze-mod-jar warns too: ${JSON.stringify(legacy.envelope.meta.warnings)}`
+  );
+
+  const normal = await catalog("mod-inspect", { jarPath: fabricJar });
+  assert.equal(normal.envelope.meta.warnings, undefined, "a jar with ordinary metadata carries no warning");
+
+  const preview = await catalog("mod-remap", { jarPath: bombJar, toMapping: "mojang" });
+  assert.deepEqual(
+    preview.envelope.meta.warnings?.map((warning) => warning.code),
+    ["metadata-too-large", "version-unresolved"],
+    "the remap preview says why the version is unknown"
+  );
+});
+
 // ---------------------------------------------------------------------------
 // mod-search
 // ---------------------------------------------------------------------------
@@ -488,6 +595,49 @@ test("mod-remap apply replaces an existing outputJar", async () => {
   const applied = await catalog("mod-remap", { jarPath: fabricJar, toMapping: "mojang", outputJar: output, apply: true });
   assert.equal(applied.isError, false, JSON.stringify(applied.envelope.error));
   assert.deepEqual(readFileSync(output), readFileSync(fabricJar));
+});
+
+test("mod-remap apply replaces a symbolic link at outputJar and leaves the link's target alone", async () => {
+  const dir = join(root, "planted-link");
+  mkdirSync(dir, { recursive: true });
+  const jarPath = join(dir, "examplemod-1.0.0.jar");
+  copyFileSync(fabricJar, jarPath);
+  const victim = join(root, "victim.txt");
+  writeFileSync(victim, "user data");
+  const outputJar = join(dir, "examplemod-1.0.0-mojang.jar");
+  symlinkSync(victim, outputJar);
+
+  const preview = await catalog("mod-remap", { jarPath, toMapping: "mojang" });
+  assert.equal(preview.envelope.result!.remap.outputJar, outputJar, "the default output is where the link is");
+  const applied = await catalog("mod-remap", { jarPath, toMapping: "mojang", apply: true });
+  assert.equal(applied.isError, false, JSON.stringify(applied.envelope.error));
+
+  assert.equal(readFileSync(victim, "utf8"), "user data", "the link's target is untouched");
+  assert.equal(lstatSync(outputJar).isFile(), true, "the output path is now a regular file");
+  assert.deepEqual(readFileSync(outputJar), readFileSync(fabricJar), "holding the jar");
+  assert.deepEqual(listing(dir), ["examplemod-1.0.0-mojang.jar", "examplemod-1.0.0.jar"], "no temporary file is left");
+});
+
+test("mod-remap reports a relative outputJar as the absolute path it writes, in preview and apply", async () => {
+  const workingDir = join(root, "server-cwd");
+  mkdirSync(workingDir, { recursive: true });
+  const previousCwd = process.cwd();
+  process.chdir(workingDir);
+  try {
+    const expected = join(process.cwd(), "relative-out", "remapped.jar");
+    const outputJar = join("relative-out", "remapped.jar");
+    const preview = await catalog("mod-remap", { jarPath: fabricJar, toMapping: "mojang", outputJar });
+    assert.equal(preview.envelope.result!.remap.outputJar, expected, "the preview names the absolute path");
+    assert.equal(preview.envelope.meta.nextActions![0]!.params.outputJar, expected, "and so does its apply call");
+    assert.equal(preview.envelope.meta.nextActions![0]!.reason, `Write ${expected}.`);
+
+    const applied = await catalog("mod-remap", { jarPath: fabricJar, toMapping: "mojang", outputJar, apply: true });
+    assert.equal(applied.isError, false, JSON.stringify(applied.envelope.error));
+    assert.equal(applied.envelope.result!.remap.outputJar, expected, "apply reports the path the preview named");
+    assert.deepEqual(readFileSync(expected), readFileSync(fabricJar), "and writes there");
+  } finally {
+    process.chdir(previousCwd);
+  }
 });
 
 test("mod-remap rejects an outputJar that is the input jar, in preview and apply, and writes nothing", async () => {

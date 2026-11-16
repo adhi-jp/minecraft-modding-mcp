@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -738,6 +738,108 @@ test("remapModJar forceRemap bypasses the cache and re-resolves", async () => {
 
     assert.equal(remapCalls.length, 2, "forceRemap must bypass the cache-hit short-circuit and re-remap");
     assert.ok(sawForceRefresh, "forceRemap must request a yarn coordinate re-resolution (forceRefresh)");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+/** Remap dependencies whose remapJar runs `writePass` in place of tiny-remapper. */
+function fakeRemapDeps(
+  tempDir: string,
+  writePass: (outputJar: string) => void
+): Parameters<typeof remapModJar>[2] {
+  const tiny = join(tempDir, "fake.tiny");
+  writeFileSync(tiny, "tiny\t2\t0\tofficial\tintermediary\n");
+  return {
+    resolveTinyRemapperJar: async () => join(tempDir, "tiny-remapper.jar"),
+    resolveTinyMappingFile: async () => ({ path: tiny }),
+    resolveMojangTinyFile: async () => ({ path: tiny, warnings: [] }),
+    remapJar: async (_jar, opts) => {
+      writePass(opts.outputJar);
+      return { outputJar: opts.outputJar, durationMs: 0 };
+    }
+  };
+}
+
+test("remapModJar replaces a symbolic link at outputJar instead of writing through it", async () => {
+  const tempDir = makeTempDir();
+  try {
+    const jarPath = join(tempDir, "mod.jar");
+    await createMinimalFabricJar(jarPath);
+    const outDir = join(tempDir, "out");
+    mkdirSync(outDir);
+    const victim = join(tempDir, "victim.txt");
+    writeFileSync(victim, "user data");
+    const outputJar = join(outDir, "mod-mojang.jar");
+    symlinkSync(victim, outputJar);
+
+    await remapModJar(
+      { inputJar: jarPath, outputJar, mcVersion: "1.21.1", targetMapping: "mojang" },
+      makeTestConfig(join(tempDir, "cache")),
+      fakeRemapDeps(tempDir, (passOutput) => writeFileSync(passOutput, "remapped"))
+    );
+
+    assert.equal(readFileSync(victim, "utf8"), "user data", "the link's target is untouched");
+    assert.equal(lstatSync(outputJar).isSymbolicLink(), false, "the link was replaced");
+    assert.equal(readFileSync(outputJar, "utf8"), "remapped");
+    assert.deepEqual(readdirSync(outDir), ["mod-mojang.jar"], "no temporary file is left");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("remapModJar leaves outputJar as it was and no temporary file when writing the result fails", async () => {
+  const tempDir = makeTempDir();
+  try {
+    const jarPath = join(tempDir, "mod.jar");
+    await createMinimalFabricJar(jarPath);
+    const outDir = join(tempDir, "out");
+    mkdirSync(outDir);
+    const existing = join(outDir, "existing.jar");
+    writeFileSync(existing, "keep me");
+    const absent = join(outDir, "absent.jar");
+    // A pass result that cannot be copied as a file makes the final write fail.
+    const deps = fakeRemapDeps(tempDir, (passOutput) => mkdirSync(passOutput));
+
+    for (const outputJar of [existing, absent]) {
+      await assert.rejects(
+        () =>
+          remapModJar(
+            { inputJar: jarPath, outputJar, mcVersion: "1.21.1", targetMapping: "mojang", forceRemap: true },
+            makeTestConfig(join(tempDir, "cache")),
+            deps
+          ),
+        /EISDIR/
+      );
+    }
+
+    assert.equal(readFileSync(existing, "utf8"), "keep me", "the existing output is untouched");
+    assert.deepEqual(readdirSync(outDir), ["existing.jar"], "nothing is written for the absent output, no temporary file");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("remapModJar removes its temporary file when the result cannot be moved onto outputJar", async () => {
+  const tempDir = makeTempDir();
+  try {
+    const jarPath = join(tempDir, "mod.jar");
+    await createMinimalFabricJar(jarPath);
+    const outDir = join(tempDir, "out");
+    // A non-empty directory at outputJar refuses the final rename.
+    const outputJar = join(outDir, "occupied.jar");
+    mkdirSync(join(outputJar, "inside"), { recursive: true });
+
+    await assert.rejects(() =>
+      remapModJar(
+        { inputJar: jarPath, outputJar, mcVersion: "1.21.1", targetMapping: "mojang" },
+        makeTestConfig(join(tempDir, "cache")),
+        fakeRemapDeps(tempDir, (passOutput) => writeFileSync(passOutput, "remapped"))
+      )
+    );
+
+    assert.deepEqual(readdirSync(outDir), ["occupied.jar"], "no temporary file is left");
+    assert.deepEqual(readdirSync(outputJar), ["inside"]);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

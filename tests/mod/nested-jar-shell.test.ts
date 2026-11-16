@@ -427,3 +427,25 @@ test("shell detection costs exactly two zip opens on the decompile-path probe", 
   assert.equal(inventory, undefined);
   assert.equal(__getZipOpenCount(), 2);
 });
+
+test("shell detection does not read a fabric.mod.json above the metadata limit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shell-detect-oversized-"));
+  const { detectShellJarInventory } = await import("../../src/source/nested-jars.ts");
+  // The declared nested jar lies outside META-INF/jars, so only the
+  // fabric.mod.json body could name it; that body is one byte past 1 MiB.
+  const declaration = JSON.stringify({ schemaVersion: 1, id: "big", jars: [{ file: "custom/lib.jar" }] });
+  const jarPath = join(root, "oversized-shell.jar");
+  await createJar(jarPath, {
+    "fabric.mod.json": declaration + " ".repeat(1024 * 1024 + 1 - declaration.length),
+    "custom/lib.jar": await buildInnerJarBytes({ "com/example/Lib.class": buildClassFile({ internalName: "com/example/Lib" }) })
+  });
+
+  assert.equal(await detectShellJarInventory(jarPath), undefined);
+
+  const withinLimit = join(root, "shell.jar");
+  await createJar(withinLimit, {
+    "fabric.mod.json": declaration,
+    "custom/lib.jar": await buildInnerJarBytes({ "com/example/Lib.class": buildClassFile({ internalName: "com/example/Lib" }) })
+  });
+  assert.deepEqual(await detectShellJarInventory(withinLimit), ["custom/lib.jar"], "positive control");
+});

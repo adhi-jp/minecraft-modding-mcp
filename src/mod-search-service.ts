@@ -260,7 +260,9 @@ export class ModSearchService {
     const hits: SearchModSourceHit[] = [];
     let reachedLimit = false;
 
-    for await (const entry of iterateJavaEntriesAsUtf8(input.jarPath)) {
+    // An entry over the server's content limit is skipped, not inflated whole.
+    const maxEntryBytes = this.modDecompileService.config.maxContentBytes;
+    for await (const entry of iterateJavaEntriesAsUtf8(input.jarPath, maxEntryBytes)) {
       if (hits.length >= input.limit) {
         reachedLimit = true;
         break;

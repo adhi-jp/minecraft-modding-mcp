@@ -537,3 +537,61 @@ test("analyzeModJar includes declared nested jars outside META-INF/jars when pre
 
   assert.deepEqual(result.nestedJars, ["custom/dir/lib.jar"]);
 });
+
+// ---------------------------------------------------------------------------
+// Oversized metadata entries
+// ---------------------------------------------------------------------------
+
+/** One byte past the 1 MiB metadata limit, as trailing whitespace the parsers accept. */
+const PAST_METADATA_LIMIT = 1024 * 1024 + 1;
+
+function padded(content: string): string {
+  return content + " ".repeat(PAST_METADATA_LIMIT - Buffer.byteLength(content));
+}
+
+for (const { entry, loader, content } of [
+  { entry: "fabric.mod.json", loader: "fabric", content: JSON.stringify({ id: "big-fabric", version: "1.0.0" }) },
+  {
+    entry: "quilt.mod.json",
+    loader: "quilt",
+    content: JSON.stringify({ quilt_loader: { id: "big-quilt", version: "1.0.0" } })
+  },
+  {
+    entry: "META-INF/neoforge.mods.toml",
+    loader: "neoforge",
+    content: '[[mods]]\nmodId="big-neoforge"\nversion="1.0.0"\n'
+  },
+  {
+    entry: "META-INF/mods.toml",
+    loader: "forge",
+    content: 'modLoader="javafml"\n[[mods]]\nmodId="big-forge"\nversion="1.0.0"\n'
+  },
+  { entry: "mcmod.info", loader: "forge", content: JSON.stringify([{ modid: "big-legacy", version: "1.0.0" }]) }
+]) {
+  test(`analyzeModJar does not read a ${entry} above the metadata limit and warns naming it`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "mod-oversized-metadata-"));
+    const jarPath = join(root, "oversized.jar");
+    await createJar(jarPath, { [entry]: padded(content), "com/example/Mod.class": Buffer.alloc(4) });
+
+    const result = await analyzeModJar(jarPath);
+
+    assert.equal(result.loader, loader, "the loader still comes from the entry's presence");
+    assert.equal(result.modId, undefined, "nothing past the limit is parsed");
+    assert.equal(result.classCount, 1);
+    assert.equal(result.warnings?.length, 1);
+    assert.match(result.warnings![0]!, new RegExp(`"${entry.replaceAll(".", "\\.")}"`));
+    assert.match(result.warnings![0]!, /1048576-byte limit/);
+  });
+}
+
+test("analyzeModJar reads metadata exactly at the limit and adds no warning", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-metadata-at-limit-"));
+  const jarPath = join(root, "at-limit.jar");
+  const content = JSON.stringify({ id: "at-limit" });
+  await createJar(jarPath, { "fabric.mod.json": content + " ".repeat(1024 * 1024 - content.length) });
+
+  const result = await analyzeModJar(jarPath);
+
+  assert.equal(result.modId, "at-limit");
+  assert.equal("warnings" in result, false);
+});

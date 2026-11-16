@@ -77,7 +77,8 @@ function clampPositiveInt(value: number | undefined): number | undefined {
 }
 
 export class ModDecompileService {
-  private readonly config: Config;
+  /** Read by the mod search, which shares this service's content limit. */
+  readonly config: Config;
   // Cache: jarPath hash → decompiled output dir + file list
   private readonly decompileCache = new Map<
     string,

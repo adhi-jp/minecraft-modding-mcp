@@ -240,6 +240,7 @@ test("searchModSource searches source jars directly without decompile", async ()
 
   let decompileCalls = 0;
   const decompileStub = {
+    config: { maxContentBytes: 1_000_000 },
     async decompileModJar(): Promise<DecompileModJarOutput> {
       decompileCalls += 1;
       return {
@@ -281,7 +282,7 @@ test("searchModSource reports truncated with totalHits equal to returned hits wh
     ].join("\n")
   });
 
-  const service = new ModSearchService({} as any);
+  const service = new ModSearchService({ config: { maxContentBytes: 1_000_000 } } as any);
   const result = await service.searchModSource({
     jarPath,
     query: "needle",
@@ -302,7 +303,7 @@ test("searchModSource leaves truncated false when the only source jar hit is on 
     "com/example/Bar.java": ["package com.example;", "public class Bar {}", "// needle"].join("\n")
   });
 
-  const service = new ModSearchService({} as any);
+  const service = new ModSearchService({ config: { maxContentBytes: 1_000_000 } } as any);
   const result = await service.searchModSource({
     jarPath,
     query: "needle",
@@ -314,6 +315,25 @@ test("searchModSource leaves truncated false when the only source jar hit is on 
   assert.equal(result.hits[0]?.line, 3);
   assert.equal(result.totalHits, 1);
   assert.equal(result.truncated, false);
+});
+
+test("searchModSource skips a source jar entry larger than the configured content limit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-source-oversized-"));
+  const jarPath = join(root, "demo-sources.jar");
+  const small = ["package a;", "class S {} // needle"].join("\n");
+  await createJar(jarPath, {
+    "a/Big.java": ["package a;", "class B {} // needle", "// " + "x".repeat(200)].join("\n"),
+    "a/S.java": small
+  });
+
+  const service = new ModSearchService({ config: { maxContentBytes: small.length } } as any);
+  const result = await service.searchModSource({ jarPath, query: "needle", searchType: "content", limit: 10 });
+
+  assert.deepEqual(
+    result.hits.map((hit) => hit.file),
+    ["a/S.java"],
+    "the entry over the limit is not read; the one at the limit is"
+  );
 });
 
 // ---------------------------------------------------------------------------
