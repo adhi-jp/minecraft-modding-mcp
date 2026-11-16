@@ -550,9 +550,9 @@ test("a class missing from a version target offers the vanilla scope, which hold
     'Client-only classes can be missing from merged split-source indexes; scope "vanilla" decompiles the client jar, which contains them.';
   for (const name of ["source-read", "member-list"]) {
     const options = name === "source-read" ? { mode: "metadata" } : {};
-    for (const scope of ["merged", undefined]) {
+    for (const projectPath of ["/ws", undefined]) {
       const reply = await injected(name, {
-        target: { kind: "version", version: "1.21.10", ...(scope !== undefined ? { scope, projectPath: "/ws" } : {}) },
+        target: { kind: "version", version: "1.21.10", scope: "merged", ...(projectPath !== undefined ? { projectPath } : {}) },
         classes: [missing],
         mapping: "mojang",
         ...options
@@ -565,18 +565,20 @@ test("a class missing from a version target offers the vanilla scope, which hold
           target: { kind: "version", version: "1.21.10", scope: "vanilla" }, classes: [missing], mapping: "mojang", ...options
         },
         reason
-      }, `${name} with scope ${scope}: ${JSON.stringify(reply.meta.nextActions)}`);
+      }, `${name} with projectPath ${projectPath}: ${JSON.stringify(reply.meta.nextActions)}`);
       assert.deepEqual(finalizeNextActions([retry!]), [retry]);
       assert.ok(reply.meta.nextActions!.some((action) => action.tool === "class-find"), "the existing recovery stays");
     }
-    const vanilla = await injected(name, {
-      target: { kind: "version", version: "1.21.10", scope: "vanilla" }, classes: [missing], mapping: "mojang"
-    }, service);
-    assert.equal(vanilla.result!.items![0]!.status, "not_found");
-    assert.equal(
-      vanilla.meta.nextActions?.some((action) => action.params.target?.scope === "vanilla"), false,
-      "a vanilla target is not offered itself again"
-    );
+    // Without scope or projectPath a version target before 26.1 already reads the vanilla client jar.
+    for (const target of [{ kind: "version", version: "1.21.10", scope: "vanilla" }, { kind: "version", version: "1.21.10" }]) {
+      const vanilla = await injected(name, { target, classes: [missing], mapping: "mojang" }, service);
+      assert.equal(vanilla.result!.items![0]!.status, "not_found");
+      assert.ok(vanilla.meta.nextActions!.some((action) => action.tool === "class-find"), "positive control: recovery is offered");
+      assert.equal(
+        vanilla.meta.nextActions?.some((action) => action.params.target?.scope === "vanilla"), false,
+        `a call that reads the vanilla jar is not offered it again: ${JSON.stringify(target)}`
+      );
+    }
   }
 });
 

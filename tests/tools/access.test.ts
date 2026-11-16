@@ -30,6 +30,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 
+import { createError, ERROR_CODES } from "../../src/errors.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
@@ -751,6 +752,9 @@ function verifyServices(options: {
   translate?: Record<string, { name: string; descriptor?: string }>;
   methods?: Array<{ name: string; descriptor: string; accessFlags: number }>;
   resolveInputs?: unknown[];
+  /** Thrown by the resolver after it records its input, or by the bytecode read. */
+  resolveError?: unknown;
+  signatureError?: unknown;
 }): CatalogServices {
   const member = (entry: { name: string; descriptor: string; accessFlags: number }) => ({
     ownerFqn: "a.b.C",
@@ -763,6 +767,7 @@ function verifyServices(options: {
   return {
     resolveArtifact: async (input: unknown) => {
       options.resolveInputs?.push(input);
+      if (options.resolveError !== undefined) throw options.resolveError;
       return {
         artifactId: "stub-artifact",
         artifactAlias: "stub",
@@ -786,13 +791,16 @@ function verifyServices(options: {
       return symbol !== undefined ? { resolved: true, resolvedSymbol: symbol } : { resolved: false, candidates: [] };
     },
     explorerService: {
-      getSignature: async () => ({
-        classAccessFlags: 0x0001,
-        constructors: [],
-        methods: (options.methods ?? [{ name: "m", descriptor: "()V", accessFlags: 0x0001 }]).map(member),
-        fields: [member({ name: "d", descriptor: "I", accessFlags: 0x0002 })],
-        warnings: []
-      })
+      getSignature: async () => {
+        if (options.signatureError !== undefined) throw options.signatureError;
+        return {
+          classAccessFlags: 0x0001,
+          constructors: [],
+          methods: (options.methods ?? [{ name: "m", descriptor: "()V", accessFlags: 0x0001 }]).map(member),
+          fields: [member({ name: "d", descriptor: "I", accessFlags: 0x0002 })],
+          warnings: []
+        };
+      }
     }
   } as unknown as CatalogServices;
 }
@@ -897,7 +905,21 @@ test("mixin-verify-target places each target kind's fields where resolution read
       target: { kind: "dependency", group: "g", name: "n", dependencyVersion: "1.0" },
       expected: { target: { kind: "dependency", group: "g", name: "n", version: "1.0" }, mapping: "obfuscated" }
     },
-    { target: { kind: "coordinate", coordinate: "g:n:1.0" }, expected: { target: { kind: "coordinate", value: "g:n:1.0" }, mapping: "obfuscated" } }
+    { target: { kind: "coordinate", coordinate: "g:n:1.0" }, expected: { target: { kind: "coordinate", value: "g:n:1.0" }, mapping: "obfuscated" } },
+    // A version before 26.1 without projectPath reads the vanilla jar unless its scope says otherwise.
+    {
+      target: { kind: "version", version: OBF_VERSION },
+      expected: { target: { kind: "version", value: OBF_VERSION }, mapping: "obfuscated", scope: "vanilla" }
+    },
+    {
+      target: { kind: "version", version: OBF_VERSION, scope: "merged" },
+      expected: { target: { kind: "version", value: OBF_VERSION }, mapping: "obfuscated", scope: "merged" }
+    },
+    {
+      target: { kind: "version", version: OBF_VERSION, projectPath: NO_RUNTIME },
+      expected: { target: { kind: "version", value: OBF_VERSION }, mapping: "obfuscated", projectPath: NO_RUNTIME }
+    },
+    { target: { kind: "version", version: MOJ_VERSION }, expected: { target: { kind: "version", value: MOJ_VERSION }, mapping: "obfuscated" } }
   ];
   for (const { target, expected } of cases) {
     const resolveInputs: unknown[] = [];
@@ -926,6 +948,56 @@ test("mixin-verify-target places each target kind's fields where resolution read
     approximated.envelope.meta.warnings?.filter((warning) => warning.code === "version-mismatch").map((warning) => warning.severity),
     ["warning"]
   );
+});
+
+test("a mixin-verify-target call that fails after another version was served still reports the version-mismatch warning", async () => {
+  const reply = await direct(
+    mixinVerifyTargetSpec,
+    { ...VERIFY_REQUEST, target: { kind: "version", version: "1.21.11" } },
+    verifyServices({
+      mappingApplied: "obfuscated",
+      version: OBF_VERSION,
+      approximatedFrom: "1.21.11",
+      signatureError: createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "Class not found: a.b.C" })
+    })
+  );
+  assert.equal(reply.envelope.error?.code, "ERR_CLASS_NOT_FOUND", "positive control: the call fails after resolution");
+  const mismatch = reply.envelope.meta.warnings?.filter((warning) => warning.code === "version-mismatch") ?? [];
+  assert.equal(mismatch.length, 1, JSON.stringify(reply.envelope.meta));
+  assert.equal(mismatch[0]!.severity, "warning");
+  assert.match(mismatch[0]!.message, new RegExp(`Minecraft 1\\.21\\.11 .*Minecraft ${OBF_VERSION.replaceAll(".", "\\.")}`));
+});
+
+test("a mixin-verify-target version target that cannot be remapped on the vanilla scope offers the merged scope", async () => {
+  const request = { ...MOJANG_REQUEST, target: { kind: "version", version: OBF_VERSION } };
+  const resolveInputs: unknown[] = [];
+  const reply = await direct(
+    mixinVerifyTargetSpec,
+    request,
+    verifyServices({
+      mappingApplied: "mojang",
+      resolveInputs,
+      resolveError: createError({
+        code: ERROR_CODES.MAPPING_NOT_APPLIED,
+        message: "Requested mojang mapping could not be applied.",
+        details: {
+          nextAction: "scope=vanilla blocks Loom cache discovery needed for mojang mapping.",
+          suggestedCall: {
+            tool: "resolve-artifact",
+            params: { target: { kind: "version", value: OBF_VERSION }, mapping: "obfuscated", scope: "vanilla" }
+          }
+        }
+      })
+    })
+  );
+  assert.equal(reply.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", JSON.stringify(reply.envelope));
+  assert.equal((resolveInputs[0] as { scope?: string }).scope, "vanilla", "positive control: the vanilla scope was the default");
+  const actions = reply.envelope.meta.nextActions ?? [];
+  assert.equal(actions.length, 1, JSON.stringify(actions));
+  assert.equal(actions[0]!.tool, "mixin-verify-target");
+  assert.deepEqual(actions[0]!.params, { ...request, target: { ...request.target, scope: "merged" }, autoRemap: true });
+  assert.match(String(actions[0]!.reason), /Gradle Loom caches.*incomplete/);
+  assert.deepEqual(finalizeNextActions([actions[0]!]), [actions[0]]);
 });
 
 /**

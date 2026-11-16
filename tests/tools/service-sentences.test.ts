@@ -195,5 +195,10 @@ test("a class lookup that misses a deobfuscated name in obfuscated names advises
   assert.equal(warning?.message, catalog, "the whole warning is the catalog sentence");
   assert.doesNotMatch(warning.message, /mapping="/, "no 8.x mapping= spelling");
   assert.match(warning.message, /class-find on a version target in Mojang names/);
+  assert.match(
+    warning.message,
+    /mapping: "mojang", which a version target without projectPath uses by default/,
+    "a version target defaults to Mojang names whether or not it names a scope"
+  );
   assert.match(warning.message, /with symbol-map\.$/);
 });

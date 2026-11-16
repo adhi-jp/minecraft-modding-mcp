@@ -330,7 +330,9 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
   },
   handler: async (input, call) => {
     const target = input.target as CatalogTarget;
-    const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }));
+    const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }), {
+      sameCall: { tool: call.tool, params: input }
+    });
     // A symbol hit names its declaring class by the binary name every class tool accepts.
     const request: SearchClassSourceRequest = {
       artifactId: shared.artifactId,

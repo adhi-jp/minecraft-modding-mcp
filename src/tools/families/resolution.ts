@@ -204,11 +204,12 @@ export const artifactResolveSpec: CatalogToolSpec<ArtifactResolveInput> = {
       }),
       includeSampleEntries: input.detail === "full"
     })).catch((caught: unknown) => {
-      throw defaulted
-        ? defaultNamespaceFailure(caught, target.version!, {
-            retry: { tool: "artifact-resolve", params: { ...requestParams(input), mapping: "obfuscated" } }
-          })
-        : withStrictVersionRetry(caught, input);
+      const params = requestParams(input);
+      const recovered = defaultNamespaceFailure(caught, target.version!, defaulted, mapping, {
+        retry: { tool: "artifact-resolve", params: { ...params, mapping: "obfuscated" } },
+        sameCall: { tool: "artifact-resolve", params }
+      });
+      throw recovered !== caught ? recovered : withStrictVersionRetry(caught, input);
     });
     const described = describeResolvedArtifact(resolved);
     return {
@@ -467,7 +468,12 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   statuses: ["ok", "ambiguous", "not_found"],
   primaryKey: "classes",
   handler: async (input, call) => {
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, defined({ mapping: input.mapping }));
+    const target = await resolveCatalogTarget(
+      call.services,
+      input.target as CatalogTarget,
+      defined({ mapping: input.mapping }),
+      { sameCall: { tool: call.tool, params: input } }
+    );
     // One match beyond `limit` tells a cut list and an ambiguous name apart.
     // At the service's cap a full page may already be cut.
     const lookahead = Math.min(input.limit + 1, FIND_CLASS_SERVICE_CAP);

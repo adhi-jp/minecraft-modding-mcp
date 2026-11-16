@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 import { parseAccessWidener } from "../../access-widener-parser.js";
+import { recordCallWarnings } from "../../call-scope.js";
 import {
   discoverWorkspaceAccessTransformers,
   discoverWorkspaceAccessWideners,
@@ -32,9 +33,11 @@ import type {
 import type { StageEmitter } from "../../stage-emitter.js";
 import type { AccessTransformerNamespace, SourceMapping } from "../../types.js";
 import {
+  defaultNamespaceFailure,
   describeResolvedArtifact,
   toResolveArtifactRequest,
   withCatalogFieldPaths,
+  withVersionTargetDefaults,
   type CatalogTarget
 } from "../artifact-target.js";
 import { defined, failedItem, FollowUps, itemCounts } from "../items.js";
@@ -1411,7 +1414,8 @@ export const mixinVerifyTargetSpec: CatalogToolSpec<MixinVerifyTargetInput> = {
   primaryKey: "verdict",
   handler: async (input, call) => {
     const services = call.services;
-    const target = input.target as CatalogTarget;
+    // `mapping` is required here, so of a version target's defaults only the scope can apply.
+    const { target, defaulted } = withVersionTargetDefaults(input.target as CatalogTarget, input.mapping);
     const request = toResolveArtifactRequest(target);
     // The full resolution, for the artifact block and its warnings, and the
     // member name autoRemap translated, for the verdict.
@@ -1424,7 +1428,13 @@ export const mixinVerifyTargetSpec: CatalogToolSpec<MixinVerifyTargetInput> = {
             target: resolveInput.target,
             ...defined({ mapping: resolveInput.mapping, projectPath: resolveInput.projectPath, scope: resolveInput.scope })
           })
-        );
+        ).catch((caught: unknown) => {
+          throw defaultNamespaceFailure(caught, target.version!, defaulted, input.mapping, {
+            sameCall: { tool: call.tool, params: input }
+          });
+        });
+        // Registered now, so a failure later in the call still reports what was served.
+        recordCallWarnings(describeResolvedArtifact(resolved).warnings);
         return {
           artifactId: resolved.artifactId,
           mappingApplied: resolved.mappingApplied,

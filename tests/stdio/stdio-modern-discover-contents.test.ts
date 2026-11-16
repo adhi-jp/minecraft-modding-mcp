@@ -94,6 +94,11 @@ test("server/discover advertises the complete approved contents (versions, capab
   assert.equal(result.instructions, serverInstructions(true), "discover carries the primer for a server that serves the 8.x aliases");
   assert.match(String(result.instructions), ALIAS_SENTENCE, "the primer ends with the deprecated-alias sentence");
   assert.ok(String(result.instructions).length <= 700, "the primer stays short");
+  assert.match(
+    String(result.instructions),
+    /`version` before 26\.1 without `projectPath` [^.]*vanilla Minecraft in Mojang names\./,
+    "the primer says what a version target means"
+  );
 
   assert.equal(result.resultType, "complete");
   assert.equal(result.ttlMs, 0, "adopted cache row: server/discover ttlMs 0");

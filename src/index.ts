@@ -670,11 +670,11 @@ async function runTool<TInput, TResult extends Record<string, unknown>>(
  */
 const CATALOG_PRIMER = [
   "The catalog tools are listed first.",
-  "Each answers one kind of question and rejects an unknown argument key with `ERR_INVALID_INPUT` naming the key.",
-  "`target` says where to look.",
-  "`mapping` names the namespace of the names in a call; tools that would otherwise have to assume one require it.",
-  "Catalog replies are `{ result, meta }`, or `{ error, meta }` on failure.",
-  "`meta.nextActions` holds follow-up calls ready to send; one with `template: true` has `<placeholder>` values to fill in first.",
+  "Each rejects an unknown argument key with `ERR_INVALID_INPUT` naming it.",
+  "`target` says where to look; a `version` before 26.1 without `projectPath` defaults to vanilla Minecraft in Mojang names.",
+  "`mapping` names the namespace of a call's names; tools that would otherwise assume one require it.",
+  "Replies are `{ result, meta }` or `{ error, meta }`.",
+  "`meta.nextActions` holds ready follow-up calls; one with `template: true` has `<placeholder>` values to fill in first.",
   "`meta.warnings` says what you should know."
 ].join(" ");
 

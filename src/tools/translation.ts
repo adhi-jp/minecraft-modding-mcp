@@ -447,7 +447,7 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
       `No exact class symbol matched "${className}". The artifact is indexed in the names its jar ships with ` +
       "(namespace obfuscated); a Minecraft jar before 26.1 ships obfuscated names. " +
       `A deobfuscated name like "${className}" is usually found by class-find on a version target in Mojang names ` +
-      '(mapping: "mojang", which a version target naming no mapping, scope or projectPath uses by default), ' +
+      '(mapping: "mojang", which a version target without projectPath uses by default),' +
       "or by translating it to its obfuscated name with symbol-map."
   },
   {

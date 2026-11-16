@@ -46,7 +46,7 @@ export type ArtifactBlock = {
 
 export type ResolvedCatalogTarget = {
   artifactId: string;
-  /** The target as resolved, with the defaults of a plain version target filled in (see `withVersionTargetDefaults`). */
+  /** The target as resolved, with the defaults of a version target filled in (see `withVersionTargetDefaults`). */
   target: CatalogTarget;
   artifact: ArtifactBlock;
   /** The resolver output; absent for `kind: "artifact"`, which reads the stored artifact instead. */
@@ -64,52 +64,103 @@ export type ResolveTuning = Omit<ResolveArtifactInput, "target" | "projectPath" 
  */
 const APPROXIMATION_SENTENCE = /^Requested version ".*" but resolved source jar does not contain exact version string: /;
 
+/** Which of a version target's defaults a request left to the server. */
+export type VersionTargetDefaults = { mapping: boolean; scope: boolean };
+
 /**
- * A call naming a version and nothing else wants the game's own classes in
- * the names everyone reads, which on a release before 26.1 means Mojang names
- * from the vanilla jar: the resolver's own defaults serve obfuscated names,
- * and Mojang names without a scope take the first Loom cache sources jar
- * found under the Gradle home, which may belong to another loader and lack
- * net.minecraft. So a version target with no `mapping`, `scope` or
- * `projectPath` on such a release resolves with `mapping: "mojang"` and
- * `scope: "vanilla"`. Anything the caller states keeps the resolver's
- * behavior; the 8.x tools never pass through here.
+ * A version target wants the game's own classes in the names everyone reads,
+ * which on a release before 26.1 means Mojang names from the vanilla jar: the
+ * resolver's own defaults serve obfuscated names, and Mojang names without a
+ * scope take the first Loom cache sources jar found under the Gradle home,
+ * which may belong to another loader and lack net.minecraft. So on such a
+ * release a version target without `projectPath` resolves an omitted
+ * `mapping` as `mojang` and an omitted `scope` as `vanilla`, each whether or
+ * not the other was given. A `projectPath` names the project whose Loom cache
+ * the caller means, so it keeps the resolver's behavior, as every value the
+ * caller states does; the 8.x tools never pass through here.
  */
 export function withVersionTargetDefaults(
   target: CatalogTarget,
   mapping: SourceMapping | undefined
-): { target: CatalogTarget; mapping: SourceMapping | undefined; defaulted: boolean } {
-  const plain =
-    target.kind === "version" &&
-    mapping === undefined &&
-    target.scope === undefined &&
-    target.projectPath === undefined &&
-    !isUnobfuscatedVersion(target.version!);
-  return plain
-    ? { target: { ...target, scope: "vanilla" }, mapping: "mojang", defaulted: true }
-    : { target, mapping, defaulted: false };
+): { target: CatalogTarget; mapping: SourceMapping | undefined; defaulted: VersionTargetDefaults } {
+  const applies =
+    target.kind === "version" && target.projectPath === undefined && !isUnobfuscatedVersion(target.version!);
+  const defaulted = { mapping: applies && mapping === undefined, scope: applies && target.scope === undefined };
+  return {
+    target: defaulted.scope ? { ...target, scope: "vanilla" } : target,
+    mapping: defaulted.mapping ? "mojang" : mapping,
+    defaulted
+  };
 }
 
 /**
- * What a call that defaulted to Mojang names offers when the server cannot
- * remap: `retry`, the call to make for obfuscated names, when the request
- * names no class or member; nothing when it does, because those names are
- * Mojang names that an obfuscated artifact does not hold.
+ * What a call that defaulted part of its version target offers when the
+ * server cannot remap. With Mojang names defaulted: `retry`, the call to make
+ * for obfuscated names, when the request names no class or member; nothing
+ * when it does, because those names are Mojang names that an obfuscated
+ * artifact does not hold. With only the vanilla scope defaulted: `sameCall`,
+ * the call as made, offered again on the merged scope.
  */
-export type DefaultNamespaceRecovery = { retry?: { tool: string; params: Record<string, unknown> } };
+export type DefaultNamespaceRecovery = {
+  retry?: { tool: string; params: Record<string, unknown> };
+  sameCall?: { tool: string; params: Record<string, unknown> };
+};
+
+/** Why the merged scope is offered when the vanilla jar cannot be remapped. */
+const MERGED_SCOPE_REASON =
+  'target.scope: "merged" searches the Gradle Loom caches for sources instead of remapping the game jar; ' +
+  "such sources can be incomplete.";
 
 /**
  * The resolver's `ERR_MAPPING_NOT_APPLIED` for a request whose Mojang names
- * were the default rather than asked for. The resolver's own recovery is a
- * resolve that names the vanilla scope the caller never sent, so it is
- * replaced by `recovery`.
+ * or vanilla scope were the default rather than asked for. The resolver's own
+ * recovery is about a vanilla scope the caller never sent, so it is replaced
+ * by `recovery`. Any other failure, and a request that stated both, is
+ * returned unchanged.
  */
-export function defaultNamespaceFailure(caught: unknown, version: string, recovery: DefaultNamespaceRecovery): unknown {
+export function defaultNamespaceFailure(
+  caught: unknown,
+  version: string,
+  defaulted: VersionTargetDefaults,
+  mapping: SourceMapping | undefined,
+  recovery: DefaultNamespaceRecovery
+): unknown {
   if (!isAppError(caught) || caught.code !== ERROR_CODES.MAPPING_NOT_APPLIED) return caught;
+  // Only Mojang names make the resolver search the Loom caches, so the
+  // merged scope is no way out for another explicit mapping.
+  if (!defaulted.mapping && !(defaulted.scope && mapping === "mojang")) return caught;
   const { suggestedCall: _suggested, exampleCalls: _examples, nextAction: _next, ...details } = caught.details ?? {};
+  if (!defaulted.mapping) {
+    const sameCall = recovery.sameCall;
+    return createError({
+      code: caught.code,
+      message: caught.message,
+      details: {
+        ...details,
+        nextAction:
+          `Mojang names could not be produced for Minecraft ${version} by remapping the game jar, which a version ` +
+          `target before 26.1 without projectPath reads unless target.scope says otherwise. ${MERGED_SCOPE_REASON}`,
+        ...(sameCall !== undefined
+          ? buildSuggestedCall({
+              tool: sameCall.tool,
+              params: undefined,
+              examples: [
+                {
+                  params: {
+                    ...sameCall.params,
+                    target: { ...(sameCall.params.target as Record<string, unknown>), scope: "merged" }
+                  },
+                  reason: MERGED_SCOPE_REASON
+                }
+              ]
+            })
+          : {})
+      }
+    });
+  }
   const unavailable =
     `Mojang names could not be produced for Minecraft ${version}; they are what a version target before 26.1 ` +
-    "serves when it names no mapping, scope or projectPath.";
+    "without projectPath serves when it names no mapping.";
   const nextAction =
     recovery.retry !== undefined
       ? `${unavailable} mapping: "obfuscated" serves the game's obfuscated runtime names instead.`
@@ -330,7 +381,7 @@ export async function resolveCatalogTarget(
   const resolved = await withCatalogFieldPaths(target, () =>
     services.resolveArtifact({ ...toResolveArtifactRequest(target), ...tuning, ...(mapping !== undefined ? { mapping } : {}) })
   ).catch((caught: unknown) => {
-    throw defaulted ? defaultNamespaceFailure(caught, target.version!, recovery) : caught;
+    throw defaultNamespaceFailure(caught, target.version!, defaulted, mapping, recovery);
   });
   const described = describeResolvedArtifact(resolved);
   // Registered now, so a failure later in the call still reports what was served.

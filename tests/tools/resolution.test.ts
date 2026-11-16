@@ -21,6 +21,7 @@ import test, { after, before } from "node:test";
 
 import { buildClassFile } from "../helpers/classfile.ts";
 import { createJar } from "../helpers/zip.ts";
+import { createError, ERROR_CODES } from "../../src/errors.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
@@ -108,7 +109,7 @@ type Envelope = {
   error?: Record<string, any> & { fieldErrors?: Array<Record<string, any>> };
   meta: Record<string, any> & {
     warnings?: Array<{ code: string; severity: string; message: string }>;
-    nextActions?: Array<{ tool: string; params: Record<string, unknown>; template?: true }>;
+    nextActions?: Array<{ tool: string; params: Record<string, unknown>; reason?: string; template?: true }>;
     pagination?: { hasMore: boolean; nextCursor?: string };
     truncation?: Array<{ field: string; limitedBy: string }>;
   };
@@ -1018,13 +1019,26 @@ test("a plain version target on a release before 26.1 resolves as vanilla Minecr
   }
 });
 
-test("an explicit mapping, scope or projectPath, and a release from 26.1, keep the resolver's own defaults", async () => {
+test("each default of a version target applies on its own, and projectPath or a release from 26.1 keeps the resolver's own", async () => {
   const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, Record<string, unknown>]> = [
-    ["explicit obfuscated mapping", { kind: "version", version: "1.21.10" }, { mapping: "obfuscated" }, { mapping: "obfuscated" }],
-    ["explicit mojang mapping", { kind: "version", version: "1.21.10" }, { mapping: "mojang" }, { mapping: "mojang" }],
-    ["explicit scope", { kind: "version", version: "1.21.10", scope: "merged" }, {}, { scope: "merged" }],
+    ["explicit mojang mapping", { kind: "version", version: "1.21.10" }, { mapping: "mojang" }, { mapping: "mojang", scope: "vanilla" }],
+    ["explicit obfuscated mapping", { kind: "version", version: "1.21.10" }, { mapping: "obfuscated" }, { mapping: "obfuscated", scope: "vanilla" }],
+    ["explicit scope", { kind: "version", version: "1.21.10", scope: "merged" }, {}, { mapping: "mojang", scope: "merged" }],
+    [
+      "explicit mapping and scope",
+      { kind: "version", version: "1.21.10", scope: "merged" },
+      { mapping: "obfuscated" },
+      { mapping: "obfuscated", scope: "merged" }
+    ],
     ["projectPath", { kind: "version", version: "1.21.10", projectPath: "/w" }, {}, { projectPath: "/w" }],
-    ["unobfuscated release", { kind: "version", version: "26.1" }, {}, {}]
+    [
+      "projectPath with a mapping",
+      { kind: "version", version: "1.21.10", projectPath: "/w" },
+      { mapping: "mojang" },
+      { mapping: "mojang", projectPath: "/w" }
+    ],
+    ["unobfuscated release", { kind: "version", version: "26.1" }, {}, {}],
+    ["unobfuscated release with a mapping", { kind: "version", version: "26.1" }, { mapping: "mojang" }, { mapping: "mojang" }]
   ];
   for (const [label, target, extra, expected] of cases) {
     const requests = await resolverRequests(target, extra);
@@ -1089,4 +1103,67 @@ test("a plain version target that cannot be remapped fails instead of serving ob
   // The 8.x tool keeps the obfuscated default: it never asks for Mojang names.
   const legacy = await eightX("resolve-artifact", { target: { kind: "version", value: APPROX_VERSION } });
   assert.notEqual(legacy.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", JSON.stringify(legacy.envelope));
+});
+
+/** Services whose resolver refuses Mojang names the way the shared resolver does for a vanilla version it cannot remap. */
+function remapRefusingServices(requests: Array<Record<string, unknown>>): CatalogServices {
+  return {
+    ...recordingServices(requests),
+    resolveArtifact: async (input: any) => {
+      requests.push(input);
+      throw createError({
+        code: ERROR_CODES.MAPPING_NOT_APPLIED,
+        message: "Requested mojang mapping could not be applied.",
+        details: {
+          nextAction:
+            "scope=vanilla blocks Loom cache discovery needed for mojang mapping. " +
+            "Without a projectPath, use mapping=obfuscated to read vanilla runtime names directly.",
+          suggestedCall: {
+            tool: "resolve-artifact",
+            params: { target: { kind: "version", value: input.target.value }, mapping: "obfuscated", scope: "vanilla" }
+          }
+        }
+      });
+    }
+  } as unknown as CatalogServices;
+}
+
+test("a version target with mapping mojang that cannot be remapped offers the same call on the merged scope", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const runtime = injectedRuntime(remapRefusingServices(requests));
+  const target = { kind: "version", version: "1.21.10" };
+  let checked = 0;
+  for (const [name, args] of VERSION_TARGET_TOOLS) {
+    if (!("mapping" in shapeOf(name))) continue;
+    const request: Record<string, unknown> = { target, ...args, mapping: "mojang" };
+    const envelope = (await runCatalogTool(catalogSpecOf(name), request, runtime)).structuredContent as Envelope;
+    assert.equal(envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", `${name}: ${JSON.stringify(envelope)}`);
+    assert.equal(requests.at(-1)?.scope, "vanilla", `${name}: positive control: the vanilla scope was the default`);
+    const actions = envelope.meta.nextActions ?? [];
+    assert.equal(actions.length, 1, `${name}: ${JSON.stringify(actions)}`);
+    const action = actions[0]!;
+    assert.equal(action.tool, name);
+    assert.deepEqual(action.params.target, { ...target, scope: "merged" }, name);
+    for (const [key, value] of Object.entries(request)) {
+      if (key !== "target") assert.deepEqual(action.params[key], value, `${name}: ${key} is kept`);
+    }
+    assert.match(action.reason ?? "", /Gradle Loom caches/, name);
+    assert.match(action.reason ?? "", /incomplete/, name);
+    assert.equal(action.template, undefined, `${name}: the call is ready to send`);
+    assert.deepEqual(finalizeNextActions([action]), [action], `${name}: the call validates`);
+    const hints = envelope.error!.hints!.join(" ");
+    assert.match(hints, /target\.scope: "merged"/, name);
+    assert.doesNotMatch(hints, /scope=vanilla|mapping=obfuscated/, `${name}: the resolver's advice about a scope the caller never sent is replaced`);
+    checked += 1;
+  }
+  assert.equal(checked, 6, "every tool that takes mapping was checked");
+
+  // The real resolver, on a version whose Mojang names it cannot produce.
+  const approx = { kind: "version", version: APPROX_VERSION };
+  const resolved = await catalog("artifact-resolve", { target: approx, mapping: "mojang" });
+  assert.equal(resolved.envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", JSON.stringify(resolved.envelope));
+  assert.deepEqual(
+    resolved.envelope.meta.nextActions?.map(({ tool, params }) => ({ tool, params })),
+    [{ tool: "artifact-resolve", params: { target: { ...approx, scope: "merged" }, mapping: "mojang" } }]
+  );
 });

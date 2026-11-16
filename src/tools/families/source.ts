@@ -264,11 +264,14 @@ function offerVanillaScope(
 async function resolveSourceTarget(
   call: CatalogCall,
   target: CatalogTarget,
-  input: { mapping?: SourceMapping; allowDecompile?: boolean }
+  input: { mapping?: SourceMapping; allowDecompile?: boolean } & Record<string, unknown>
 ): Promise<ResolvedCatalogTarget> {
   try {
     return await resolveCatalogTarget(
-      call.services, target, defined({ mapping: input.mapping, allowDecompile: input.allowDecompile })
+      call.services,
+      target,
+      defined({ mapping: input.mapping, allowDecompile: input.allowDecompile }),
+      { sameCall: { tool: call.tool, params: input } }
     );
   } catch (caught) {
     throw sourceRecoveryError(caught, input.allowDecompile);
@@ -759,7 +762,9 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
   },
   handler: async (input, call) => {
     const target = input.target as CatalogTarget;
-    const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }));
+    const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }), {
+      sameCall: { tool: call.tool, params: input }
+    });
     const mapping = input.mapping ?? shared.artifact.mappingApplied;
     const warnings: Array<string | CatalogWarning> = [...shared.warnings];
     const followUps = new FollowUps(call.tool);
