@@ -167,8 +167,11 @@ test("symbol-trace warns with mapping-fetch-failed for a scanned version whose m
     symbol: { kind: "method", className: "net.minecraft.world.item.Item", memberName: "use" },
     mapping: "mojang",
     fromVersion: CACHED_JAR_VERSION,
-    toVersion: CACHED_JAR_VERSION
+    toVersion: CACHED_JAR_VERSION,
+    withTimeline: true
   });
+  assert.equal(trace.result!.status, "unavailable", "a version whose mapping data could not be fetched was not checked");
+  assert.deepEqual(trace.result!.lifecycle.timeline, [{ version: CACHED_JAR_VERSION, exists: false, reason: "unresolved" }]);
   const fetchFailed = trace.meta.warnings?.find((warning) => warning.code === "mapping-fetch-failed");
   assert.match(
     fetchFailed?.message ?? "",

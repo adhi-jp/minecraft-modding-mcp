@@ -251,6 +251,7 @@ test("SourceService resolveWorkspaceSymbol routes by kind once a workspace mappi
     // The owner is handed through unnormalized; the delegate owns normalization.
     assert.equal(recorded.owner, "a/b/C");
     assert.equal(recorded.version, "1.21.10");
+    assert.equal(recorded.projectPath, root, "the project's own Loom cache is searched");
     assert.equal(recorded.descriptor, "(I)V");
     assert.equal(recorded.targetMapping, "mojang");
     assert.equal(recorded.sourcePriority, undefined);
@@ -267,24 +268,45 @@ test("SourceService resolveWorkspaceSymbol routes by kind once a workspace mappi
     assert.equal(result.workspaceDetection.mappingApplied, "mojang");
   });
 
-  await t.test("returns not_found when the class identity lacks the workspace mapping", async () => {
-    const { service, base } = await createFixture("workspace-symbol-class-not-found-");
+  /** A findMapping fake for a class lookup that answers with `status` and `candidates`. */
+  function classFindMapping(
+    record: (input: Record<string, unknown>) => void,
+    status: string,
+    candidates: Array<Record<string, unknown>>,
+    warnings: string[]
+  ) {
+    return {
+      async findMapping(input: Record<string, unknown>) {
+        record(input);
+        return {
+          querySymbol: { kind: "class", name: "a.b.c", symbol: "a.b.c" },
+          mappingContext: { version: "1.21.10", sourceMapping: "obfuscated", targetMapping: "mojang", sourcePriorityApplied: "loom-first" },
+          resolved: status === "resolved",
+          status,
+          ...(status === "resolved" ? { resolvedSymbol: candidates[0] } : {}),
+          candidates,
+          candidateCount: candidates.length,
+          warnings
+        };
+      }
+    };
+  }
+
+  await t.test("returns not_found when the mapping data has no such class", async () => {
+    const { root, service, base } = await createFixture("workspace-symbol-class-not-found-");
     injectDetection(service, { resolved: true, mappingApplied: "mojang", evidence: [], warnings: ["workspace warning"] });
 
     let recorded: Record<string, unknown> | undefined;
-    injectMappingService(service, {
-      async getClassApiMatrix(input: Record<string, unknown>) {
-        recorded = input;
-        return { classIdentity: { obfuscated: "a.b.c" }, rows: [], warnings: ["matrix warning"] };
-      }
-    });
+    injectMappingService(service, classFindMapping((input) => { recorded = input; }, "not_found", [], ["mapping warning"]));
 
     const result = await service.resolveWorkspaceSymbol({ ...base, kind: "class", name: "a/b/c" });
 
-    assert.ok(recorded, "expected getClassApiMatrix to be invoked");
-    assert.equal(recorded.className, "a.b.c");
-    assert.equal(recorded.classNameMapping, "obfuscated");
-    assert.deepEqual(recorded.includeKinds, ["class"]);
+    assert.ok(recorded, "expected findMapping to be invoked");
+    assert.equal(recorded.kind, "class");
+    assert.equal(recorded.name, "a.b.c");
+    assert.equal(recorded.sourceMapping, "obfuscated");
+    assert.equal(recorded.targetMapping, "mojang");
+    assert.equal(recorded.projectPath, root, "the project's own Loom cache is searched");
 
     assert.equal(result.resolved, false);
     assert.equal(result.status, "not_found");
@@ -292,20 +314,43 @@ test("SourceService resolveWorkspaceSymbol routes by kind once a workspace mappi
     assert.deepEqual(result.candidates, []);
     assert.equal(result.candidateCount, 0);
     assert.equal(result.mappingContext.targetMapping, "mojang");
-    assert.deepEqual(result.warnings, ["workspace warning", "matrix warning"]);
+    assert.deepEqual(result.warnings, ["workspace warning", "mapping warning"]);
   });
 
-  await t.test("normalizes slashed class identities to dotted names in the resolved candidate", async () => {
+  await t.test("returns mapping_unavailable when the mapping data offers no path to the workspace mapping", async () => {
+    const { service, base } = await createFixture("workspace-symbol-class-unavailable-");
+    injectDetection(service, { resolved: true, mappingApplied: "mojang", evidence: [], warnings: [] });
+    injectMappingService(service, classFindMapping(() => {}, "mapping_unavailable", [], ["No mapping path is available."]));
+
+    const result = await service.resolveWorkspaceSymbol({ ...base, kind: "class", name: "a.b.c" });
+
+    assert.equal(result.resolved, false);
+    assert.equal(result.status, "mapping_unavailable");
+  });
+
+  await t.test("resolves a class to its name in the workspace mapping", async () => {
     const { service, base } = await createFixture("workspace-symbol-class-resolved-");
     injectDetection(service, { resolved: true, mappingApplied: "mojang", evidence: [], warnings: ["workspace warning"] });
-    injectMappingService(service, {
-      async getClassApiMatrix(input: Record<string, unknown>) {
-        assert.equal(input.className, "a.b.c");
-        assert.equal(input.classNameMapping, "obfuscated");
-        assert.equal(input.sourcePriority, "maven-first");
-        return { classIdentity: { mojang: "com/example/ValueOutput" }, rows: [], warnings: ["matrix warning"] };
-      }
-    });
+    const candidate = {
+      kind: "class",
+      name: "com.example.ValueOutput",
+      symbol: "com.example.ValueOutput",
+      matchKind: "exact",
+      confidence: 1
+    };
+    injectMappingService(
+      service,
+      classFindMapping(
+        (input) => {
+          assert.equal(input.name, "a.b.c");
+          assert.equal(input.sourceMapping, "obfuscated");
+          assert.equal(input.sourcePriority, "maven-first");
+        },
+        "resolved",
+        [candidate],
+        ["mapping warning"]
+      )
+    );
 
     const result = await service.resolveWorkspaceSymbol({
       ...base,
@@ -317,21 +362,9 @@ test("SourceService resolveWorkspaceSymbol routes by kind once a workspace mappi
     assert.equal(result.resolved, true);
     assert.equal(result.status, "resolved");
     assert.equal(result.mappingContext.targetMapping, "mojang");
-    assert.deepEqual(result.warnings, ["workspace warning", "matrix warning"]);
-    assert.deepEqual(result.resolvedSymbol, {
-      kind: "class",
-      name: "com.example.ValueOutput",
-      symbol: "com.example.ValueOutput"
-    });
-    assert.deepEqual(result.candidates, [
-      {
-        kind: "class",
-        name: "com.example.ValueOutput",
-        symbol: "com.example.ValueOutput",
-        matchKind: "exact",
-        confidence: 1
-      }
-    ]);
+    assert.deepEqual(result.warnings, ["workspace warning", "mapping warning"]);
+    assert.deepEqual(result.resolvedSymbol, candidate);
+    assert.deepEqual(result.candidates, [candidate]);
     assert.equal(result.candidateCount, 1);
   });
 });

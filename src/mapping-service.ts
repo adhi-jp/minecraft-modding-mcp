@@ -958,6 +958,10 @@ export class MappingService {
     };
   }
 
+  /**
+   * `projectPath`, when given, is a Loom project whose own `.gradle/loom-cache` is
+   * searched for tiny mappings, as `findMapping` searches it.
+   */
   async checkSymbolExists(input: SymbolExistenceInput): Promise<SymbolExistenceOutput> {
     const version = input.version.trim();
     if (!version) {
@@ -1050,7 +1054,7 @@ export class MappingService {
       version,
       priority,
       sourceMapping === "mojang" ? "obfuscated-mojang-only" : "full",
-      undefined,
+      input.projectPath,
       input.gradleUserHome
     );
     if (graph.unobfuscatedRuntime) {

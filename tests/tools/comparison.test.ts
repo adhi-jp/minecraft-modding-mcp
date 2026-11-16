@@ -481,6 +481,48 @@ test("version-compare reports partial when the registry or library comparison fa
   );
 });
 
+test("version-compare reports partial when the class lists could only be compared in obfuscated names", async () => {
+  const fallbackSentence =
+    `Official Mojang mappings could not be loaded for ${OLD}, so class names (and packageFilter) are compared in the OBFUSCATED namespace. ` +
+    'Deobfuscated prefixes such as "net.minecraft.world.item" cannot match here.';
+  const run = (namespace: "mojang" | "obfuscated") => {
+    const services = {
+      compareVersions: async () => ({
+        fromVersion: OLD,
+        toVersion: NEW,
+        classes: { added: ["abc"], removed: ["xyz"], addedCount: 1, removedCount: 1, unchanged: 0, namespace },
+        warnings: namespace === "obfuscated" ? [fallbackSentence] : []
+      })
+    } as unknown as CatalogServices;
+    const runtime = {
+      heavyGate: heavyToolExecutionGate,
+      isHeavy: () => false,
+      recordToolCall: () => {},
+      sqlitePath: process.env.MCP_SQLITE_PATH!,
+      services
+    };
+    return runCatalogTool(specOf("version-compare"), { fromVersion: OLD, toVersion: NEW, category: "classes" }, runtime);
+  };
+
+  const fallback = (await run("obfuscated")).structuredContent as Envelope;
+  assert.equal(fallback.result!.comparison.status, "partial");
+  assert.equal(fallback.result!.comparison.classes.mappingApplied, "obfuscated");
+  const notComparable = fallback.meta.warnings?.filter((warning) => warning.code === "class-lists-not-comparable") ?? [];
+  assert.equal(notComparable.length, 1, JSON.stringify(fallback.meta.warnings));
+  assert.equal(notComparable[0]!.severity, "warning");
+  assert.match(notComparable[0]!.message, new RegExp(`mappings could not be loaded for ${OLD.replaceAll(".", "\\.")}`));
+  assert.match(notComparable[0]!.message, /do not line up/);
+  assert.equal(
+    fallback.meta.warnings?.some((warning) => warning.message === fallbackSentence),
+    false,
+    "the service sentence is replaced, not repeated"
+  );
+
+  const mapped = (await run("mojang")).structuredContent as Envelope;
+  assert.equal(mapped.result!.comparison.status, "ok", "positive control: a comparison in Mojang names stays ok");
+  assert.equal(mapped.meta.warnings?.some((warning) => warning.code === "class-lists-not-comparable") ?? false, false);
+});
+
 test("version-compare goes on without the libraries when their fetch passes the 5-second deadline", async () => {
   const services = {
     compareVersions: async () => ({

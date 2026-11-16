@@ -7,9 +7,11 @@ import type {
   TraceSymbolLifecycleOutput,
   TraceSymbolLifecycleTimelineEntry
 } from "../../source-service.js";
+import type { MappingSourcePriority, SourceMapping } from "../../types.js";
 import { isUnobfuscatedVersion } from "../../version-service.js";
 import { clampLimit, normalizeMapping, normalizeOptionalString } from "../shared-utils.js";
 import {
+  isUnobfuscatedIdentityPair,
   rejectLifecycleClassLikeInput,
   releaseLifecycleMappingGraph,
   resolveToObfuscatedClassName,
@@ -74,6 +76,40 @@ function parseQualifiedMethodSymbol(symbol: string): {
     methodName,
     ...(inlineDescriptor ? { inlineDescriptor } : {})
   };
+}
+
+/**
+ * Whether the class name could not be looked up in `version`'s jar because the
+ * version's mapping data offers no translation of it. The jar lookup then ran
+ * on the untranslated name, so its miss says nothing about the class. A class
+ * the mapping data answers for (absent there, or a version whose jar already
+ * uses `mapping`'s names) keeps its miss.
+ */
+async function classNameUntranslatable(
+  svc: SourceService,
+  className: string,
+  version: string,
+  mapping: SourceMapping,
+  sourcePriority: MappingSourcePriority | undefined,
+  gradleUserHome: string | undefined
+): Promise<boolean> {
+  if (mapping === "obfuscated" || isUnobfuscatedIdentityPair(version, mapping, "obfuscated")) {
+    return false;
+  }
+  try {
+    const lookup = await svc.mappingService.findMapping({
+      version,
+      kind: "class",
+      name: className,
+      sourceMapping: mapping,
+      targetMapping: "obfuscated",
+      sourcePriority,
+      gradleUserHome
+    });
+    return lookup.status === "mapping_unavailable";
+  } catch {
+    return true;
+  }
 }
 
 export async function traceSymbolLifecycle(svc: SourceService, input: TraceSymbolLifecycleInput): Promise<TraceSymbolLifecycleOutput> {
@@ -172,6 +208,12 @@ export async function traceSymbolLifecycle(svc: SourceService, input: TraceSymbo
         };
       } catch (caughtError) {
         if (isAppError(caughtError) && caughtError.code === ERROR_CODES.CLASS_NOT_FOUND) {
+          if (await classNameUntranslatable(svc, userClassName, version, mapping, input.sourcePriority, input.gradleUserHome)) {
+            return {
+              entry: { version, exists: false, reason: "unresolved", determinate: false } satisfies LifecycleScanEntry,
+              warnings: versionWarnings
+            };
+          }
           return {
             entry: {
               version,

@@ -4,7 +4,8 @@ import { mapWithConcurrencyLimit } from "../../concurrency.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
 import type { SymbolReference, SymbolResolutionOutput } from "../../mapping/types.js";
-import type { ResolveWorkspaceSymbolOutput } from "../../source-service.js";
+import type { CheckSymbolExistsInput, ResolveWorkspaceSymbolOutput } from "../../source-service.js";
+import { isUnobfuscatedIdentityPair } from "../../source/lifecycle/mapping-helpers.js";
 import { createWorkspaceSymbolContext } from "../../source/symbol-resolver.js";
 import type { SourceMapping } from "../../types.js";
 import { defined, failedItem, FollowUps, itemCounts, type FailedItem } from "../items.js";
@@ -12,6 +13,7 @@ import {
   detailSchema,
   mappingSchema,
   nonEmptyString,
+  methodSymbolSchema,
   numericInput,
   SYMBOL_KINDS,
   symbolSchema,
@@ -19,6 +21,7 @@ import {
 } from "../schemas.js";
 import type {
   CatalogCall,
+  CatalogNextAction,
   CatalogServices,
   CatalogStatus,
   CatalogToolSpec,
@@ -366,6 +369,56 @@ async function targetVersion(services: CatalogServices, target: SymbolTarget): P
   return detected;
 }
 
+/**
+ * Whether `symbol` exists in `mapping`, as symbol-check answers it (with its
+ * runtime-jar check on a version that ships Mojang names). A workspace
+ * target's `projectPath` makes the lookup search that project's own Loom cache.
+ */
+function checkExistence(
+  services: CatalogServices,
+  symbol: CatalogSymbol,
+  query: {
+    version: string;
+    mapping: SourceMapping;
+    nameMode: "fqcn" | "auto";
+    signatureMode: "exact" | "name-only";
+    maxCandidates: number;
+    projectPath: string | undefined;
+  }
+): Promise<SymbolResolutionOutput> {
+  const existence: CheckSymbolExistsInput = {
+    version: query.version,
+    ...serviceQuery(symbol),
+    sourceMapping: query.mapping,
+    nameMode: query.nameMode,
+    signatureMode: query.signatureMode,
+    maxCandidates: query.maxCandidates,
+    ...defined({ projectPath: query.projectPath })
+  };
+  return services.checkSymbolExists(existence);
+}
+
+/** The version service's sentence for a version the manifest it read does not list. */
+const UNLISTED_VERSION_SENTENCE = /^Minecraft version ".*" was not found in version manifest\.$/;
+
+/**
+ * Fails the call, as class-diff fails it, when the version manifest was read
+ * and does not list `version`; its error carries the version-list next
+ * action. The lookups would otherwise answer `unavailable` for every symbol,
+ * which reads as mapping data that failed to load. A manifest or version
+ * document that could not be fetched leaves that per-symbol answer standing.
+ */
+async function requireListedVersion(services: CatalogServices, version: string): Promise<void> {
+  try {
+    // Resolves the version's manifest entry (and its document, which the lookups read anyway).
+    await services.getVersionLibraries(version);
+  } catch (caught) {
+    if (isAppError(caught) && caught.code === ERROR_CODES.VERSION_NOT_FOUND && UNLISTED_VERSION_SENTENCE.test(caught.message)) {
+      throw caught;
+    }
+  }
+}
+
 type LookupOutcome<T> = { symbol: CatalogSymbol; output: T };
 
 /** Runs `lookup` for every symbol; a symbol whose lookup throws becomes a failed item. */
@@ -427,18 +480,20 @@ export const symbolCheckSpec: CatalogToolSpec<SymbolCheckInput> = {
   statuses: ["ok", "not_found", "ambiguous", "unavailable", "invalid", "error"],
   primaryKey: "items",
   handler: async (input, call) => {
-    const version = await targetVersion(call.services, normalizedTarget(input.target as SymbolTarget));
+    const target = normalizedTarget(input.target as SymbolTarget);
+    const version = await targetVersion(call.services, target);
+    await requireListedVersion(call.services, version);
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
     const warnings: Array<string | CatalogWarning> = [];
     const outcomes = await lookUpEach(input.symbols, call, followUps, (symbol) =>
-      call.services.checkSymbolExists({
+      checkExistence(call.services, symbol, {
         version,
-        ...serviceQuery(symbol),
-        sourceMapping: input.mapping,
+        mapping: input.mapping,
         nameMode: input.nameMode,
         signatureMode: effectiveSignatureMode(symbol, input.signatureMode),
-        maxCandidates: input.maxCandidates
+        maxCandidates: input.maxCandidates,
+        projectPath: target.projectPath
       })
     );
     const items = outcomes.map((outcome, index) => {
@@ -548,6 +603,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
   handler: async (input, call) => {
     const target = normalizedTarget(input.target as SymbolTarget);
     const version = await targetVersion(call.services, target);
+    await requireListedVersion(call.services, version);
     const projectPath = target.projectPath;
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
@@ -558,6 +614,12 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
     const workspaceContext = toWorkspaceNames
       ? createWorkspaceSymbolContext(projectPath!, call.services.workspaceMappingService)
       : undefined;
+    // Source and destination name the same names (equal namespaces, or obfuscated
+    // and mojang on a version that ships Mojang names): the mapping is the
+    // identity, so a symbol maps only when it exists there.
+    const sameNames =
+      input.toMapping !== undefined &&
+      (input.mapping === input.toMapping || isUnobfuscatedIdentityPair(version, input.mapping, input.toMapping));
 
     const outcomes = await lookUpEach(
       input.symbols,
@@ -565,6 +627,19 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
       followUps,
       (symbol): Promise<SymbolResolutionOutput | ResolveWorkspaceSymbolOutput> => {
         const query = serviceQuery(symbol);
+        if (sameNames) {
+          return checkExistence(call.services, symbol, {
+            version,
+            mapping: input.mapping,
+            nameMode: input.nameMode,
+            signatureMode: input.exact ? "exact" : effectiveSignatureMode(symbol, input.signatureMode),
+            maxCandidates: input.maxCandidates,
+            projectPath
+          }).then((output) => ({
+            ...output,
+            mappingContext: { ...output.mappingContext, targetMapping: input.toMapping! }
+          }));
+        }
         if (toWorkspaceNames) {
           return call.services.resolveWorkspaceSymbol({
             projectPath: projectPath!,
@@ -641,16 +716,39 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
 // class-mappings
 // ---------------------------------------------------------------------------
 
+/** class-mappings rows per page when the caller names no limit. */
+const CLASS_MAPPINGS_PAGE = 20;
+
 const classMappingsInput = z.strictObject({
   version: nonEmptyString.describe('Minecraft version, e.g. "1.21.10".'),
   className: nonEmptyString.describe("Class name in mapping's namespace."),
   mapping: requiredMapping,
   kinds: z.array(z.enum(SYMBOL_KINDS)).min(1).optional().describe("Row kinds to list; default all."),
-  limit: numericInput(z.number().int().min(1).max(5000)).optional().describe("Rows per page; default all."),
+  limit: numericInput(z.number().int().min(1).max(5000)).default(CLASS_MAPPINGS_PAGE).describe("Rows per page; default 20."),
   cursor: nonEmptyString.optional().describe("meta.pagination.nextCursor of the previous page.")
 });
 
 type ClassMappingsInput = z.output<typeof classMappingsInput>;
+
+/**
+ * Whether the mapping data was read and holds no such class. An empty listing
+ * alone does not tell an absent class from mapping data that could not be
+ * loaded, nor from a class without rows of the requested kinds.
+ */
+async function classAbsent(services: CatalogServices, input: ClassMappingsInput): Promise<boolean> {
+  try {
+    const existence = await services.checkSymbolExists({
+      version: input.version,
+      kind: "class",
+      name: input.className,
+      sourceMapping: input.mapping,
+      nameMode: "auto"
+    });
+    return existence.status === "not_found";
+  } catch {
+    return false;
+  }
+}
 
 export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
   name: "class-mappings",
@@ -672,6 +770,7 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
     // passed in one form: a cursor then fits every spelling of the listing.
     const kinds = input.kinds === undefined ? undefined : SYMBOL_KINDS.filter((kind) => input.kinds!.includes(kind));
     const includeKinds = kinds !== undefined && kinds.length < SYMBOL_KINDS.length ? kinds : undefined;
+    await requireListedVersion(call.services, input.version);
     const output = await call.services.getClassApiMatrix({
       version: input.version,
       className: input.className,
@@ -679,6 +778,30 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
       ...defined({ includeKinds, maxRows: input.limit, cursor: input.cursor })
     });
     const warnings: Array<string | CatalogWarning> = catalogServiceWarnings(output.warnings, "class-mappings");
+    const nextActions: CatalogNextAction[] = [];
+    if (output.unobfuscatedRuntime === true && output.rowCount === 0) {
+      // No mapping data exists for such a version, so no listing can have rows.
+      warnings.push({
+        code: "unobfuscated-version",
+        severity: "info",
+        message:
+          `Minecraft ${output.version} ships Mojang names and has no mapping data, so there are no mapping rows for ` +
+          `${output.className}; member-list lists its members by their runtime names.`
+      });
+      if (input.mapping === "mojang" || input.mapping === "obfuscated") {
+        nextActions.push({
+          tool: "member-list",
+          params: { target: { kind: "version", version: output.version }, classes: [output.className], mapping: "mojang" },
+          reason: "List the class's members by their runtime names."
+        });
+      }
+    } else if (output.rowCount === 0 && (await classAbsent(call.services, input))) {
+      warnings.push({
+        code: "class-not-found",
+        severity: "warning",
+        message: `Class "${input.className}" is not in the ${input.mapping} mapping data of Minecraft ${output.version}.`
+      });
+    }
     if (output.cursorIgnored === true) {
       warnings.push({
         code: "cursor-ignored",
@@ -686,22 +809,19 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
         message: "The cursor does not belong to this listing; the rows start from the first row."
       });
     }
-    const nextActions =
-      output.nextCursor !== undefined
-        ? [
-            {
-              tool: "class-mappings",
-              params: {
-                version: input.version,
-                className: input.className,
-                mapping: input.mapping,
-                ...defined({ kinds: input.kinds, limit: input.limit }),
-                cursor: output.nextCursor
-              },
-              reason: "Read the next page."
-            }
-          ]
-        : [];
+    if (output.nextCursor !== undefined) {
+      nextActions.push({
+        tool: "class-mappings",
+        params: {
+          version: input.version,
+          className: input.className,
+          mapping: input.mapping,
+          ...defined({ kinds: input.kinds, limit: input.limit === CLASS_MAPPINGS_PAGE ? undefined : input.limit }),
+          cursor: output.nextCursor
+        },
+        reason: "Read the next page."
+      });
+    }
     return {
       result: {
         rows: output.rows,
@@ -730,21 +850,15 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
 // symbol-trace
 // ---------------------------------------------------------------------------
 
-const symbolTraceInput = z
-  .strictObject({
-    symbol: symbolSchema.describe('A method: {"kind":"method","className","memberName","descriptor"?}.'),
-    mapping: requiredMapping,
-    fromVersion: nonEmptyString.optional().describe("Oldest version scanned; default the oldest listed."),
-    toVersion: nonEmptyString.optional().describe("Newest version scanned; default the newest listed."),
-    maxVersions: numericInput(z.number().int().min(1).max(400)).default(120).describe("Most versions scanned, newest kept; default 120."),
-    includeSnapshots: z.boolean().default(false),
-    withTimeline: z.boolean().default(false).describe("Add one entry per scanned version.")
-  })
-  .superRefine((value, ctx) => {
-    if (value.symbol.kind !== "method") {
-      ctx.addIssue({ code: "custom", path: ["symbol", "kind"], message: 'symbol-trace traces methods; use kind "method".' });
-    }
-  });
+const symbolTraceInput = z.strictObject({
+  symbol: methodSymbolSchema.describe('A method: {"kind":"method","className","memberName","descriptor"?}.'),
+  mapping: requiredMapping,
+  fromVersion: nonEmptyString.optional().describe("Oldest version scanned; default the oldest listed."),
+  toVersion: nonEmptyString.optional().describe("Newest version scanned; default the newest listed."),
+  maxVersions: numericInput(z.number().int().min(1).max(400)).default(120).describe("Most versions scanned, newest kept; default 120."),
+  includeSnapshots: z.boolean().default(false),
+  withTimeline: z.boolean().default(false).describe("Add one entry per scanned version.")
+});
 
 type SymbolTraceInput = z.output<typeof symbolTraceInput>;
 

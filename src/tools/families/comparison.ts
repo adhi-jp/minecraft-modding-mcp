@@ -90,6 +90,8 @@ const LIBRARY_DEADLINE_MS = 5_000;
 const CLASS_LIST_CUT_SENTENCE = /^Class (?:additions|removals) truncated: showing \d+ of \d+\. Use packageFilter to narrow results\.$/;
 /** The version-diff service's sentence for a registry comparison that failed under category "all". */
 const REGISTRY_FAILED_SENTENCE = /^Registry comparison failed: /;
+/** The version-diff service's sentence for class lists compared in the jars' obfuscated names. */
+const OBFUSCATED_FALLBACK_SENTENCE = /^Official Mojang mappings could not be loaded for .+?, so class names \(and packageFilter\) are compared in the OBFUSCATED namespace\./;
 
 /** The registry delta restricted to one registry. */
 function narrowRegistryDelta(delta: RegistryDelta, name: string): RegistryDelta {
@@ -192,12 +194,28 @@ export const versionCompareSpec: CatalogToolSpec<VersionCompareInput> = {
       if (CLASS_LIST_CUT_SENTENCE.test(warning)) {
         // The cut matters only where the lists are returned.
         if (detail !== "summary") warnings.push(warning);
+      } else if (OBFUSCATED_FALLBACK_SENTENCE.test(warning) && output.classes?.namespace === "obfuscated") {
+        // Reported once below, with the status it implies.
       } else if (REGISTRY_FAILED_SENTENCE.test(warning)) {
         status = "partial";
         warnings.push({ code: "registry-unavailable", severity: "warning", message: warning });
       } else {
         warnings.push(warning);
       }
+    }
+    if (output.classes?.namespace === "obfuscated") {
+      // The jars' obfuscated names are assigned anew in each version, so the two
+      // class lists cannot be lined up: the counts are not a comparison result.
+      status = "partial";
+      const sentence = output.warnings.find((warning) => OBFUSCATED_FALLBACK_SENTENCE.test(warning));
+      warnings.push({
+        code: "class-lists-not-comparable",
+        severity: "warning",
+        message:
+          (sentence ?? `Official Mojang mappings could not be loaded, so class names are compared in the OBFUSCATED namespace.`) +
+          " Each version assigns its obfuscated names anew, so the added, removed and unchanged counts do not line up the same classes; " +
+          "retry once the mappings load."
+      });
     }
     if (libraryOutcome !== undefined && "failure" in libraryOutcome) {
       status = "partial";

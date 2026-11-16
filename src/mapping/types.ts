@@ -186,6 +186,8 @@ export type SymbolExistenceInput = {
   sourceMapping: SourceMapping;
   sourcePriority?: MappingSourcePriority;
   gradleUserHome?: string;
+  /** A Loom project whose own `.gradle/loom-cache` is also searched for tiny mappings. */
+  projectPath?: string;
   nameMode?: "fqcn" | "auto";
   signatureMode?: "exact" | "name-only";
   maxCandidates?: number;

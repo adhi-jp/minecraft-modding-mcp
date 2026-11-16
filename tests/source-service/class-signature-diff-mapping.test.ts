@@ -276,3 +276,113 @@ test("SourceService diffClassSignatures reports remap failures on modified membe
     assert.match(warning, /^Could not remap 3 fields from obfuscated to intermediary \(f_a, f_b, f_c\)\.$/);
   }
 });
+
+test("SourceService diffClassSignatures matches members by their mapped names when obfuscated names differ between versions", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-diff-mapped-match-"));
+  const service = new SourceService(buildTestConfig(root));
+
+  const versions = ["1.0.1", "1.0.0"];
+  stubVersionService(service, root, versions);
+
+  // The same named API ships under different obfuscated names in each version,
+  // and the type of `count` changes from int to long.
+  const obfuscated: Record<string, { className: string; fields: Array<[string, string]>; methods: Array<[string, string]> }> = {
+    "1.0.0": { className: "a.b.D", fields: [["h", "I"], ["i", "I"]], methods: [["g", "(I)V"]] },
+    "1.0.1": { className: "a.b.C", fields: [["d", "I"], ["j", "J"]], methods: [["e", "(I)V"]] }
+  };
+  const named: Record<string, Record<string, string>> = {
+    "1.0.0": { h: "namedField", i: "count", g: "namedMethod" },
+    "1.0.1": { d: "namedField", j: "count", e: "namedMethod" }
+  };
+
+  (service as unknown as { explorerService: unknown }).explorerService = {
+    async getSignature(input: { fqn: string; jarPath: string }) {
+      const version = input.jarPath.includes("1.0.0") ? "1.0.0" : "1.0.1";
+      const shape = obfuscated[version]!;
+      assert.equal(input.fqn, shape.className);
+      return {
+        constructors: [],
+        fields: shape.fields.map(([name, descriptor]) => ({
+          ownerFqn: shape.className,
+          name,
+          javaSignature: `public ${descriptor === "J" ? "long" : "int"} ${name}`,
+          jvmDescriptor: descriptor,
+          accessFlags: 0x0001,
+          isSynthetic: false
+        })),
+        methods: shape.methods.map(([name, descriptor]) => ({
+          ownerFqn: shape.className,
+          name,
+          javaSignature: `public void ${name}(int)`,
+          jvmDescriptor: descriptor,
+          accessFlags: 0x0001,
+          isSynthetic: false
+        })),
+        warnings: []
+      };
+    }
+  };
+
+  (service as unknown as { mappingService: unknown }).mappingService = {
+    async findMapping(input: {
+      version: string;
+      kind: string;
+      name: string;
+      descriptor?: string;
+      sourceMapping: string;
+      targetMapping: string;
+    }) {
+      const shape = obfuscated[input.version]!;
+      if (input.kind === "class") {
+        if (input.name === "com.example.Named" && input.targetMapping === "obfuscated") {
+          return { resolved: true, resolvedSymbol: { name: shape.className }, warnings: [] };
+        }
+        if (input.name === shape.className && input.targetMapping === "mojang") {
+          return { resolved: true, resolvedSymbol: { name: "com.example.Named" }, warnings: [] };
+        }
+      } else if (input.sourceMapping === "obfuscated" && input.targetMapping === "mojang") {
+        const mappedName = named[input.version]![input.name];
+        if (mappedName) {
+          return {
+            resolved: true,
+            resolvedSymbol: { name: mappedName, ...(input.descriptor ? { descriptor: input.descriptor } : {}) },
+            warnings: []
+          };
+        }
+      }
+      return { resolved: false, candidates: [], warnings: [] };
+    }
+  };
+
+  type Delta = {
+    added: Array<{ name: string }>;
+    removed: Array<{ name: string }>;
+    modified: Array<{ key: string; changed: string[]; from?: { name: string }; to?: { name: string } }>;
+  };
+  const result = await (service as unknown as {
+    diffClassSignatures: (input: {
+      className: string;
+      fromVersion: string;
+      toVersion: string;
+      mapping: "mojang";
+    }) => Promise<{ classChange: string; fields: Delta; methods: Delta }>;
+  }).diffClassSignatures({
+    className: "com.example.Named",
+    fromVersion: "1.0.0",
+    toVersion: "1.0.1",
+    mapping: "mojang"
+  });
+
+  assert.equal(result.classChange, "present_in_both");
+  assert.deepEqual(result.methods.added, []);
+  assert.deepEqual(result.methods.removed, []);
+  assert.deepEqual(result.methods.modified, []);
+  assert.deepEqual(result.fields.added, []);
+  assert.deepEqual(result.fields.removed, []);
+  assert.equal(result.fields.modified.length, 1);
+  assert.equal(result.fields.modified[0]!.key, "count");
+  assert.ok(result.fields.modified[0]!.changed.includes("jvmDescriptor"));
+  assert.equal(result.fields.modified[0]!.from?.name, "count");
+  assert.equal(result.fields.modified[0]!.to?.name, "count");
+});

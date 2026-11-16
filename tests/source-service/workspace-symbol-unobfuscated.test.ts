@@ -292,36 +292,39 @@ test("resolveWorkspaceSymbol does not translate intermediary or yarn names on an
 test("resolveWorkspaceSymbol keeps the declared-mappings path on an unobfuscated workspace that has a mappings line", async (t) => {
   const root = await createLoomProject(t, "ws-unobf-declared-", "26.2", "mappings loom.officialMojangMappings()");
   const { service, probe } = await createService(root);
-  const matrixCalls: Array<Record<string, unknown>> = [];
+  const existenceCalls: Array<Record<string, unknown>> = [];
   (service as unknown as { mappingService: unknown }).mappingService = {
-    async getClassApiMatrix(input: Record<string, unknown>) {
-      matrixCalls.push(input);
+    // The mapping graph of a 26.x version is empty, as the real mapping service builds it.
+    async checkSymbolExists(input: Record<string, unknown>) {
+      existenceCalls.push(input);
       return {
-        version: "26.2",
-        className: ITEM,
-        classNameMapping: "obfuscated",
-        classIdentity: { mojang: ITEM },
-        rows: [],
-        rowCount: 0,
+        querySymbol: { kind: input.kind, name: input.name, symbol: input.name },
+        mappingContext: { version: "26.2", sourceMapping: input.sourceMapping, sourcePriorityApplied: "loom-first", unobfuscatedRuntime: true },
+        resolved: false,
+        status: "mapping_unavailable",
+        candidates: [],
+        candidateCount: 0,
         warnings: []
       };
     }
   };
 
-  const result = await service.resolveWorkspaceSymbol({
-    projectPath: root,
-    version: "26.2",
-    kind: "class",
-    name: ITEM,
-    sourceMapping: "obfuscated"
-  });
+  const resolve = (name: string) =>
+    service.resolveWorkspaceSymbol({ projectPath: root, version: "26.2", kind: "class", name, sourceMapping: "obfuscated" });
+  const result = await resolve(ITEM);
+  const missing = await resolve("net.minecraft.world.item.Missing");
 
-  assert.equal(matrixCalls.length, 1);
-  assert.deepEqual(probe.signatureRequests, [], "declared mappings must not take the runtime identity path");
+  // On 26.x the obfuscated names are the Mojang compile names, so the answer is
+  // whether the class exists, checked against the runtime jar.
+  assert.equal(existenceCalls.length, 2);
+  assert.equal(existenceCalls[0]?.projectPath, root, "the project's own Loom cache is searched");
+  assert.deepEqual(probe.signatureRequests, [ITEM, "net.minecraft.world.item.Missing"]);
   assert.equal(result.status, "resolved");
+  assert.equal(result.mappingContext.targetMapping, "mojang");
+  assert.equal(missing.status, "not_found");
   assert.equal(result.workspaceDetection.evidence.length, 1);
   assert.equal(result.workspaceDetection.evidence[0]?.reason, "officialMojangMappings()");
-  assert.equal(result.mappingContext.unobfuscatedRuntime, undefined);
+  assert.equal(result.warnings.includes(expectedUnobfuscatedWarning("26.2")), false, "the declaration is not read as a missing one");
 });
 
 test("resolveWorkspaceSymbol keeps mapping_unavailable on a legacy workspace without a mappings line", async (t) => {

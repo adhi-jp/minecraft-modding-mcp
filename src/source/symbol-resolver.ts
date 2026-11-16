@@ -1,11 +1,13 @@
 import { ERROR_CODES, createError } from "../errors.js";
 import type { SourceService } from "../source-service.js";
 import type {
+  CheckSymbolExistsInput,
   ResolveWorkspaceSymbolInput,
   ResolveWorkspaceSymbolOutput
 } from "../source-service.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
 import type { WorkspaceCompileMappingOutput, WorkspaceMappingService } from "../workspace-mapping-service.js";
+import { isUnobfuscatedIdentityPair } from "./lifecycle/mapping-helpers.js";
 import { runUnobfuscatedRuntimeCheck } from "./lifecycle/runtime-check.js";
 
 /** Lazy workspace preparation shared only by the symbols in one catalog request. */
@@ -226,6 +228,34 @@ export async function resolveWorkspaceSymbol(
   }
 
   const mappingApplied = workspaceDetection.mappingApplied;
+  // Every lookup below passes projectPath, so the project's own Loom cache is
+  // searched for mapping data as well as the shared one.
+  if (input.sourceMapping === mappingApplied || isUnobfuscatedIdentityPair(version, input.sourceMapping, mappingApplied)) {
+    // The names are already the compile names, so the answer is whether the
+    // symbol exists in them, checked as check-symbol-exists checks it.
+    const existenceInput: CheckSymbolExistsInput = {
+      version,
+      kind,
+      name: querySymbol.name,
+      ...(querySymbol.owner !== undefined ? { owner: querySymbol.owner } : {}),
+      ...(querySymbol.descriptor !== undefined ? { descriptor: querySymbol.descriptor } : {}),
+      sourceMapping: input.sourceMapping,
+      // A class name without a package is looked up as given, as on the mapping path.
+      ...(kind === "class" ? { nameMode: "auto" as const } : {}),
+      signatureMode: "exact",
+      sourcePriority: input.sourcePriority,
+      gradleUserHome: input.gradleUserHome,
+      maxCandidates: input.maxCandidates,
+      projectPath
+    };
+    const existence = await svc.checkSymbolExists(existenceInput);
+    return {
+      ...existence,
+      mappingContext: { ...existence.mappingContext, targetMapping: mappingApplied },
+      workspaceDetection,
+      warnings: [...warnings, ...existence.warnings]
+    };
+  }
   if (kind === "method") {
     const methodOwner = owner as string;
     const methodDescriptor = descriptor as string;
@@ -237,6 +267,7 @@ export async function resolveWorkspaceSymbol(
       sourceMapping: input.sourceMapping,
       targetMapping: mappingApplied,
       sourcePriority: input.sourcePriority,
+      projectPath,
       gradleUserHome: input.gradleUserHome,
       maxCandidates: input.maxCandidates
     });
@@ -248,77 +279,20 @@ export async function resolveWorkspaceSymbol(
     };
   }
 
-  if (kind === "class") {
-    const className = name.replace(/\//g, ".");
-    const matrix = await svc.mappingService.getClassApiMatrix({
-      version,
-      className,
-      classNameMapping: input.sourceMapping,
-      includeKinds: ["class"],
-      sourcePriority: input.sourcePriority,
-      gradleUserHome: input.gradleUserHome
-    });
-
-    const resolvedClass = matrix.classIdentity[mappingApplied];
-    if (!resolvedClass) {
-      return {
-        querySymbol,
-        mappingContext: {
-          version,
-          sourceMapping: input.sourceMapping,
-          targetMapping: mappingApplied,
-          sourcePriorityApplied
-        },
-        resolved: false,
-        status: "not_found",
-        candidates: [],
-        candidateCount: 0,
-        workspaceDetection,
-        warnings: [...warnings, ...matrix.warnings]
-      };
-    }
-
-    const normalizedClass = resolvedClass.replace(/\//g, ".");
-    const resolvedSymbol = {
-      kind: "class" as const,
-      name: normalizedClass,
-      symbol: normalizedClass
-    };
-    const resolvedCandidate = {
-      ...resolvedSymbol,
-      matchKind: "exact" as const,
-      confidence: 1
-    };
-
-    return {
-      querySymbol,
-      mappingContext: {
-        version,
-        sourceMapping: input.sourceMapping,
-        targetMapping: mappingApplied,
-        sourcePriorityApplied
-      },
-      resolved: true,
-      status: "resolved",
-      resolvedSymbol,
-      candidates: [resolvedCandidate],
-      candidateCount: 1,
-      workspaceDetection,
-      warnings: [...warnings, ...matrix.warnings]
-    };
-  }
-
-  // By this point the method and class branches have already returned; only the field
-  // branch reaches the generic findMapping fallthrough.
+  // Classes and fields. A class that the mapping data cannot reach is
+  // `mapping_unavailable`, exactly as a field on the same path is.
   const mapped = await svc.mappingService.findMapping({
     version,
     kind,
-    name,
+    name: kind === "class" ? querySymbol.name : name,
     owner,
     descriptor,
+    // A class name without a package is looked up as given, as before.
+    ...(kind === "class" ? { nameMode: "auto" as const } : {}),
     sourceMapping: input.sourceMapping,
     targetMapping: mappingApplied,
     sourcePriority: input.sourcePriority,
+    projectPath,
     gradleUserHome: input.gradleUserHome,
     maxCandidates: input.maxCandidates
   });

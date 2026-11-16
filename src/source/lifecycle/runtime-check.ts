@@ -11,16 +11,19 @@ import type {
  * What a runtime-bytecode existence check established.
  *
  * `verified` is true when the runtime jar answered: the class loaded and the member
- * lookup ran to completion, or the class was confirmed missing (CLASS_NOT_FOUND). It
- * is false when the check could not be performed - a short class name, a member query
- * without an owner, or a class that failed to load for any other reason (unreadable
- * jar, malformed class file) - and `result` is then the fallback base with the
+ * lookup ran to completion, or the class was confirmed missing (CLASS_NOT_FOUND), which
+ * makes the result `not_found`. It is false when the check could not be performed - a
+ * short class name, a member query without an owner, or a class that failed to load
+ * for any other reason (unreadable jar, malformed class file) - and `result` is then the fallback base with the
  * explanatory warning appended, so it still carries the caller's own status.
  */
 interface UnobfuscatedRuntimeCheck {
   verified: boolean;
   result: CheckSymbolExistsOutput;
 }
+
+/** The bytecode reader's sentence for a class entry that exists but could not be parsed. */
+const CORRUPTED_CLASS_SENTENCE = /Class file may be corrupted\.$/;
 
 /**
  * check-symbol-exists's runtime fallback: the result of `runUnobfuscatedRuntimeCheck`
@@ -114,11 +117,20 @@ export async function runUnobfuscatedRuntimeCheck(
     });
   } catch (error) {
     // Only CLASS_NOT_FOUND is an answer; any other failure means the lookup never completed.
-    const classMissing = isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND;
+    // The bytecode reader reports a class entry it could not parse with the same code,
+    // so its corrupted-class sentence marks a class whose data could not be read.
+    const classMissing =
+      isAppError(error) &&
+      error.code === ERROR_CODES.CLASS_NOT_FOUND &&
+      !CORRUPTED_CLASS_SENTENCE.test(error.message);
     return {
       verified: classMissing,
       result: {
         ...fallbackBase,
+        // The jar answered: a missing class (or a member's missing owner) does not exist.
+        ...(classMissing
+          ? { resolved: false, status: "not_found" as const, resolvedSymbol: undefined, candidates: [], candidateCount: 0 }
+          : {}),
         querySymbol,
         warnings: [
           ...fallbackBase.warnings,

@@ -227,6 +227,46 @@ export const NOT_IN_SIMPLE_MEMBER_NAME = /[./();]/;
 export const SIMPLE_MEMBER_NAME_MESSAGE =
   '"memberName" is the member\'s simple name; the owner goes in "className" and the descriptor in "descriptor".';
 
+/** The member checks shared by the symbol schemas: which keys each kind takes, and a simple member name. */
+function checkSymbolKeys(
+  value: { kind: (typeof SYMBOL_KINDS)[number]; memberName?: string; descriptor?: string },
+  ctx: z.RefinementCtx
+): void {
+  if (value.kind === "class") {
+    for (const key of ["memberName", "descriptor"] as const) {
+      if (value[key] !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message: `"${key}" is not accepted with symbol kind "class".`
+        });
+      }
+    }
+    return;
+  }
+  if (value.kind === "field" && value.descriptor !== undefined) {
+    // Every symbol lookup refuses a field descriptor; it names a method's signature only.
+    ctx.addIssue({
+      code: "custom",
+      path: ["descriptor"],
+      message: '"descriptor" is not accepted with symbol kind "field"; only a method takes one.'
+    });
+  }
+  if (value.memberName === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["memberName"],
+      message: `Symbol kind "${value.kind}" requires "memberName".`
+    });
+  } else if (NOT_IN_SIMPLE_MEMBER_NAME.test(value.memberName)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["memberName"],
+      message: SIMPLE_MEMBER_NAME_MESSAGE
+    });
+  }
+}
+
 /** One class, field or method: a fully qualified class name plus the member for fields and methods. */
 export const symbolSchema = z
   .strictObject({
@@ -235,39 +275,15 @@ export const symbolSchema = z
     memberName: nonEmptyString.optional(),
     descriptor: nonEmptyString.optional()
   })
-  .superRefine((value, ctx) => {
-    if (value.kind === "class") {
-      for (const key of ["memberName", "descriptor"] as const) {
-        if (value[key] !== undefined) {
-          ctx.addIssue({
-            code: "custom",
-            path: [key],
-            message: `"${key}" is not accepted with symbol kind "class".`
-          });
-        }
-      }
-      return;
-    }
-    if (value.kind === "field" && value.descriptor !== undefined) {
-      // Every symbol lookup refuses a field descriptor; it names a method's signature only.
-      ctx.addIssue({
-        code: "custom",
-        path: ["descriptor"],
-        message: '"descriptor" is not accepted with symbol kind "field"; only a method takes one.'
-      });
-    }
-    if (value.memberName === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["memberName"],
-        message: `Symbol kind "${value.kind}" requires "memberName".`
-      });
-    } else if (NOT_IN_SIMPLE_MEMBER_NAME.test(value.memberName)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["memberName"],
-        message: SIMPLE_MEMBER_NAME_MESSAGE
-      });
-    }
-  })
+  .superRefine(checkSymbolKeys)
   .describe("kind class: className; field: className+memberName; method: className+memberName (optional descriptor).");
+
+/** One method, for a tool that takes nothing else: the schema lists only that kind. */
+export const methodSymbolSchema = z
+  .strictObject({
+    kind: z.literal("method"),
+    className: nonEmptyString,
+    memberName: nonEmptyString.optional(),
+    descriptor: nonEmptyString.optional()
+  })
+  .superRefine(checkSymbolKeys);

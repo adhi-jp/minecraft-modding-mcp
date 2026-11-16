@@ -137,85 +137,53 @@ export async function diffClassSignatures(svc: SourceService, input: DiffClassSi
     warnings: []
   };
 
-  const constructors = buildMemberDelta(
+  // Obfuscated member names are reassigned between versions, so the two sides
+  // are brought into the requested namespace before members are matched; a
+  // member that cannot be remapped keeps its own name and the remap warning.
+  // One remap call per version side and member kind keeps those warnings
+  // aggregated. `obfuscated` returns the members unchanged.
+  const remapSide = async (
+    members: SignatureMember[],
+    kind: "field" | "method",
+    version: string
+  ): Promise<SignatureMember[]> =>
+    (
+      await svc.remapSignatureMembers(
+        members, kind, version, "obfuscated", mapping, input.sourcePriority, warnings, undefined, input.gradleUserHome
+      )
+    ).members;
+
+  const [
+    fromConstructors,
+    toConstructors,
+    fromMethods,
+    toMethods,
+    fromFields,
+    toFields
+  ] = await Promise.all([
+    remapSide(fromMembers.constructors, "method", fromVersion),
+    remapSide(toMembers.constructors, "method", toVersion),
+    remapSide(fromMembers.methods, "method", fromVersion),
+    remapSide(toMembers.methods, "method", toVersion),
+    remapSide(fromMembers.fields, "field", fromVersion),
+    remapSide(toMembers.fields, "field", toVersion)
+  ]);
+
+  const remappedConstructors = buildMemberDelta(
     classChange,
-    fromMembers.constructors,
-    toMembers.constructors,
+    fromConstructors,
+    toConstructors,
     (member) => member.jvmDescriptor,
     false
   );
-  const methods = buildMemberDelta(
+  const remappedMethods = buildMemberDelta(
     classChange,
-    fromMembers.methods,
-    toMembers.methods,
+    fromMethods,
+    toMethods,
     (member) => `${member.name}#${member.jvmDescriptor}`,
     false
   );
-  const fields = buildMemberDelta(classChange, fromMembers.fields, toMembers.fields, (member) => member.name, true);
-
-  // Remap diff delta members for non-obfuscated mappings
-  // One remap call per version side, so remap-failure warnings aggregate across
-  // added/removed and modified members instead of one line per modified member.
-  const remapDelta = async (
-    delta: DiffClassMemberDelta,
-    kind: "field" | "method"
-  ): Promise<DiffClassMemberDelta> => {
-    const modifiedPairs = delta.modified.map((change) => {
-      if (!change.from || !change.to) {
-        throw createError({
-          code: ERROR_CODES.INTERNAL,
-          message: "Modified diff members are missing before remap.",
-          details: {
-            key: change.key,
-            kind,
-            fromVersion,
-            toVersion,
-            mapping
-          }
-        });
-      }
-      return { from: change.from, to: change.to };
-    });
-    const [fromSide, toSide] = await Promise.all([
-      svc.remapSignatureMembers(
-        [...delta.removed, ...modifiedPairs.map((pair) => pair.from)],
-        kind, fromVersion, "obfuscated", mapping, input.sourcePriority, warnings, undefined, input.gradleUserHome
-      ),
-      svc.remapSignatureMembers(
-        [...delta.added, ...modifiedPairs.map((pair) => pair.to)],
-        kind, toVersion, "obfuscated", mapping, input.sourcePriority, warnings, undefined, input.gradleUserHome
-      )
-    ]);
-    const remappedModified = delta.modified.map((change, index) => {
-      const fromMember = fromSide.members[delta.removed.length + index];
-      const toMember = toSide.members[delta.added.length + index];
-      if (!fromMember || !toMember) {
-        throw createError({
-          code: ERROR_CODES.INTERNAL,
-          message: "Failed to remap modified diff members.",
-          details: {
-            key: change.key,
-            kind,
-            fromVersion,
-            toVersion,
-            mapping
-          }
-        });
-      }
-      return { ...change, from: fromMember, to: toMember };
-    });
-    return {
-      added: toSide.members.slice(0, delta.added.length),
-      removed: fromSide.members.slice(0, delta.removed.length),
-      modified: remappedModified
-    };
-  };
-
-  const [remappedConstructors, remappedMethods, remappedFields] = await Promise.all([
-    remapDelta(constructors, "method"),
-    remapDelta(methods, "method"),
-    remapDelta(fields, "field")
-  ]);
+  const remappedFields = buildMemberDelta(classChange, fromFields, toFields, (member) => member.name, true);
 
   const constructorCounts = countDelta(remappedConstructors);
   const methodCounts = countDelta(remappedMethods);

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ERROR_CODES } from "../../src/errors.ts";
+import { createError, ERROR_CODES } from "../../src/errors.ts";
 import { fakeExplorerContext, stubExplorer } from "../helpers/seed-artifact.ts";
 import { stubVersionService } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
@@ -811,4 +811,83 @@ test("SourceService traceSymbolLifecycle evaluates versions with bounded paralle
       { version: "1.0.7", exists: true }
     ]
   );
+});
+
+test("SourceService traceSymbolLifecycle leaves a version whose mapping data cannot translate the class unresolved", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-lifecycle-unmapped-version-"));
+  const service = new SourceService(buildTestConfig(root));
+
+  const versions = ["1.0.3", "1.0.2", "1.0.1", "1.0.0"];
+  const versionByJarPath = new Map(versions.map((version) => [join(root, `${version}.jar`), version]));
+  stubVersionService(service, root, versions);
+
+  (service as unknown as { explorerService: unknown }).explorerService = {
+    async getSignature(input: { fqn: string; jarPath: string }) {
+      if (input.fqn !== "a.b.C" || !versionByJarPath.has(input.jarPath)) {
+        throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: `Class "${input.fqn}" was not found.` });
+      }
+      return {
+        constructors: [],
+        fields: [],
+        methods: [
+          { ownerFqn: "a.b.C", name: "e", javaSignature: "public void e()", jvmDescriptor: "()V", accessFlags: 0x0001, isSynthetic: false }
+        ],
+        warnings: [],
+        context: fakeExplorerContext()
+      };
+    }
+  };
+
+  // 1.0.0 and 1.0.2 have no loadable mapping data; 1.0.1 and 1.0.3 map the names.
+  const unmappable = new Set(["1.0.0", "1.0.2"]);
+  (service as unknown as { mappingService: unknown }).mappingService = {
+    async findMapping(input: { version: string; kind: string; name: string }) {
+      if (unmappable.has(input.version)) {
+        return {
+          resolved: false,
+          status: "mapping_unavailable",
+          candidates: [],
+          warnings: [`No mapping path is available for mojang -> obfuscated on version "${input.version}".`]
+        };
+      }
+      if (input.kind === "class" && input.name === "com.example.Named") {
+        return { resolved: true, status: "resolved", resolvedSymbol: { name: "a.b.C" }, candidates: [], warnings: [] };
+      }
+      if (input.kind === "method" && input.name === "tick") {
+        return { resolved: true, status: "resolved", resolvedSymbol: { name: "e" }, candidates: [], warnings: [] };
+      }
+      return { resolved: false, status: "not_found", candidates: [], warnings: [] };
+    }
+  };
+
+  const result = await (service as unknown as {
+    traceSymbolLifecycle: (input: {
+      symbol: string;
+      fromVersion: string;
+      toVersion: string;
+      mapping: "mojang";
+      includeTimeline: boolean;
+    }) => Promise<{
+      presence: { firstSeen?: string; lastSeen?: string; missingBetween: string[]; existsNow: boolean };
+      timeline?: Array<{ version: string; exists: boolean; reason?: string }>;
+    }>;
+  }).traceSymbolLifecycle({
+    symbol: "com.example.Named.tick",
+    fromVersion: "1.0.0",
+    toVersion: "1.0.3",
+    mapping: "mojang",
+    includeTimeline: true
+  });
+
+  assert.equal(result.presence.firstSeen, "1.0.1");
+  assert.equal(result.presence.lastSeen, "1.0.3");
+  assert.deepEqual(result.presence.missingBetween, [], "a version that could not be looked up is not a gap");
+  assert.equal(result.presence.existsNow, true);
+  assert.deepEqual(result.timeline, [
+    { version: "1.0.0", exists: false, reason: "unresolved" },
+    { version: "1.0.1", exists: true, reason: undefined },
+    { version: "1.0.2", exists: false, reason: "unresolved" },
+    { version: "1.0.3", exists: true, reason: undefined }
+  ]);
 });
