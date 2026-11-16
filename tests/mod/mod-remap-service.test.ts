@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import assert from "node:assert/strict";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import fs, { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 
@@ -841,6 +842,46 @@ test("remapModJar removes its temporary file when the result cannot be moved ont
     assert.deepEqual(readdirSync(outDir), ["occupied.jar"], "no temporary file is left");
     assert.deepEqual(readdirSync(outputJar), ["inside"]);
   } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("remapModJar writes its temporary file in the directory an outputJar through a symbolic link and .. resolves in", async () => {
+  const tempDir = makeTempDir();
+  const copies: string[] = [];
+  const originalCopy = fs.copyFileSync;
+  try {
+    const jarPath = join(tempDir, "mod.jar");
+    await createMinimalFabricJar(jarPath);
+    const work = join(tempDir, "work");
+    const elsewhere = join(tempDir, "elsewhere");
+    mkdirSync(work);
+    mkdirSync(join(elsewhere, "real"), { recursive: true });
+    symlinkSync(join(elsewhere, "real"), join(work, "link"));
+    // The file system resolves link/.. to `elsewhere`; folding the text gives `work`.
+    const outputJar = `${join(work, "link")}${sep}..${sep}out.jar`;
+
+    fs.copyFileSync = ((source: string, destination: string, mode?: number) => {
+      copies.push(String(destination));
+      return originalCopy(source, destination, mode);
+    }) as typeof fs.copyFileSync;
+    syncBuiltinESMExports();
+
+    await remapModJar(
+      { inputJar: jarPath, outputJar, mcVersion: "1.21.1", targetMapping: "mojang" },
+      makeTestConfig(join(tempDir, "cache")),
+      fakeRemapDeps(tempDir, (passOutput) => writeFileSync(passOutput, "remapped"))
+    );
+
+    const temporary = copies.filter((destination) => basename(destination).startsWith(".out.jar."));
+    assert.equal(temporary.length, 1, JSON.stringify(copies));
+    // The native realpath asks the file system; the JavaScript one folds `..` as text first.
+    assert.equal(realpathSync.native(dirname(temporary[0]!)), realpathSync.native(elsewhere));
+    assert.equal(readFileSync(join(elsewhere, "out.jar"), "utf8"), "remapped");
+    assert.deepEqual(readdirSync(work), ["link"], "nothing is written beside the link");
+  } finally {
+    fs.copyFileSync = originalCopy;
+    syncBuiltinESMExports();
     rmSync(tempDir, { recursive: true, force: true });
   }
 });

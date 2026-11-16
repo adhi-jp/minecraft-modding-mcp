@@ -471,6 +471,25 @@ test("source-read and source-export honor per-call decompilation policy for part
             return true;
           }
         );
+        // The recovery call reads the class name in the namespace the caller named.
+        await assert.rejects(
+          service.getClassSource({
+            artifactId: resolved.artifactId, className: "com.example.Main", mode: "full", mapping: "obfuscated", allowDecompile: false
+          }),
+          (error: { code?: string; details?: Record<string, any> }) => {
+            assert.equal(error.code, "ERR_DECOMPILE_DISABLED");
+            assert.deepEqual(error.details?.suggestedCall, {
+              tool: "get-class-source",
+              params: {
+                className: "com.example.Main",
+                target: { kind: "artifact", artifactId: resolved.artifactId },
+                mode: "full",
+                mapping: "obfuscated"
+              }
+            });
+            return true;
+          }
+        );
 
         // A class in neither the sources nor the binary jar stays not_found.
         const absent = await injected(name, { ...args, classes: ["com.example.Absent"] }, service);

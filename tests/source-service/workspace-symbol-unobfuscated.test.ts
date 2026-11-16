@@ -135,7 +135,8 @@ async function createService(
       }
       throw createError({
         code: ERROR_CODES.CLASS_NOT_FOUND,
-        message: `Class "${input.fqn}" was not found.`
+        message: `Class "${input.fqn}" was not found.`,
+        details: { classEntry: "absent" }
       });
     }
   };

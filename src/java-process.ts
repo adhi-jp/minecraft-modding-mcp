@@ -20,7 +20,13 @@ let javaAvailabilityPromise: Promise<void> | undefined;
 // waits for the request queued before it to give the slot back.
 let javaProcessSlot: Promise<void> = Promise.resolve();
 
-function takeJavaProcessSlot(): Promise<() => void> {
+/**
+ * Waits for the process-wide Java slot and resolves with the function that
+ * gives it back. A caller that spawns `java` itself, instead of through
+ * {@link runJavaProcess}, takes it before spawning and gives it back once the
+ * child has exited or never started; giving it back twice is harmless.
+ */
+export function takeJavaProcessSlot(): Promise<() => void> {
   const previousHolder = javaProcessSlot;
   let giveBack!: () => void;
   javaProcessSlot = new Promise<void>((resolve) => {

@@ -11,19 +11,17 @@ import type {
  * What a runtime-bytecode existence check established.
  *
  * `verified` is true when the runtime jar answered: the class loaded and the member
- * lookup ran to completion, or the class was confirmed missing (CLASS_NOT_FOUND), which
- * makes the result `not_found`. It is false when the check could not be performed - a
- * short class name, a member query without an owner, or a class that failed to load
- * for any other reason (unreadable jar, malformed class file) - and `result` is then the fallback base with the
- * explanatory warning appended, so it still carries the caller's own status.
+ * lookup ran to completion, or the jar does not list the class (CLASS_NOT_FOUND with
+ * `classEntry: "absent"`), which makes the result `not_found`. It is false when the
+ * check could not be performed - a short class name, a member query without an owner,
+ * or a class that failed to load for any other reason (unreadable jar, a listed class
+ * entry that could not be read or parsed) - and `result` is then the fallback base with
+ * the explanatory warning appended, so it still carries the caller's own status.
  */
 interface UnobfuscatedRuntimeCheck {
   verified: boolean;
   result: CheckSymbolExistsOutput;
 }
-
-/** The bytecode reader's sentence for a class entry that exists but could not be parsed. */
-const CORRUPTED_CLASS_SENTENCE = /Class file may be corrupted\.$/;
 
 /**
  * check-symbol-exists's runtime fallback: the result of `runUnobfuscatedRuntimeCheck`
@@ -116,13 +114,12 @@ export async function runUnobfuscatedRuntimeCheck(
       includeInherited: input.kind === "method"
     });
   } catch (error) {
-    // Only CLASS_NOT_FOUND is an answer; any other failure means the lookup never completed.
-    // The bytecode reader reports a class entry it could not parse with the same code,
-    // so its corrupted-class sentence marks a class whose data could not be read.
+    // Only a class entry the jar does not list is an answer. A listed entry that could not
+    // be read or parsed, and any other failure, mean the lookup never completed.
     const classMissing =
       isAppError(error) &&
       error.code === ERROR_CODES.CLASS_NOT_FOUND &&
-      !CORRUPTED_CLASS_SENTENCE.test(error.message);
+      error.details?.classEntry === "absent";
     return {
       verified: classMissing,
       result: {

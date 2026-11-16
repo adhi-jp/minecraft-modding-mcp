@@ -593,7 +593,7 @@ test("symbol-map shares lazy unobfuscated build readability and retries a failed
   });
   t.mock.method(service.versionService, "resolveVersionJar", async () => ({ version: "26.1", jarPath: join(projectPath, "client.jar"), source: "downloaded", clientJarUrl: "https://fixture.test/client.jar" }));
   t.mock.method(service.explorerService, "getSignature", async (input) => {
-    if (input.fqn === "sample.Missing") throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "Class missing." });
+    if (input.fqn === "sample.Missing") throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "Class missing.", details: { classEntry: "absent" } });
     return { constructors: [], fields: [], methods: [], warnings: [], context: { minecraftVersion: "26.1", mappingType: "mojang", mappingNamespace: "mojang", jarSignature: "fixture", generatedAt: "2026-11-04T00:00:00Z" } };
   });
   const symbols = ["sample.First", "sample.Missing", "sample.Last"].map((className) => ({ kind: "class", className }));

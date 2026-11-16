@@ -874,13 +874,17 @@ export class MinecraftExplorerService {
       async (reader) => {
         let parsed: ParsedClassFile;
         let classBuffer: Buffer;
+        // `classEntry` tells a caller whether the jar lacks the class
+        // ("absent") or lists it and its bytes could not be read or parsed
+        // ("unreadable"): only the first proves the class does not exist.
         try {
           classBuffer = await reader.getEntryBuffer(classEntryPath);
-        } catch {
+        } catch (error) {
+          const absent = isAppError(error) && error.code === ERROR_CODES.SOURCE_NOT_FOUND;
           throw createError({
             code: ERROR_CODES.CLASS_NOT_FOUND,
             message: `Class "${fqn}" was not found in "${jarPath}".`,
-            details: { fqn, jarPath, classEntryPath }
+            details: { fqn, jarPath, classEntryPath, classEntry: absent ? "absent" : "unreadable" }
           });
         }
         try {
@@ -891,15 +895,18 @@ export class MinecraftExplorerService {
           // own deliberate throws (bad magic, unsupported constant-pool tag) -
           // is third-party jar content, never blamed on the caller as
           // ERR_INTERNAL. An AppError that already carries ERR_CLASS_NOT_FOUND
-          // (readUtf8/readClassName) is already in the right shape and passes
-          // through unchanged.
+          // (readUtf8/readClassName) keeps its message.
           if (isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND) {
-            throw error;
+            throw createError({
+              code: ERROR_CODES.CLASS_NOT_FOUND,
+              message: error.message,
+              details: { ...error.details, classEntry: "unreadable" }
+            });
           }
           throw createError({
             code: ERROR_CODES.CLASS_NOT_FOUND,
             message: `Class "${fqn}" in "${jarPath}" is malformed or truncated. Class file may be corrupted.`,
-            details: { fqn, jarPath, classEntryPath }
+            details: { fqn, jarPath, classEntryPath, classEntry: "unreadable" }
           });
         }
         const parsedClassCache = new Map<string, ParsedClassFile>([[parsed.internalName, parsed]]);

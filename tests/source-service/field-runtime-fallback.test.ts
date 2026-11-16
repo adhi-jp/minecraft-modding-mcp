@@ -176,7 +176,7 @@ test("a class absent from runtime bytecode stays not_found after the runtime che
   (service as unknown as {
     explorerService: { getSignature: (input: unknown) => Promise<unknown> };
   }).explorerService.getSignature = async () => {
-    throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "not in jar" });
+    throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "not in jar", details: { classEntry: "absent" } });
   };
 
   const result = await service.checkSymbolExists({

@@ -131,7 +131,8 @@ test("a class missing from the runtime jar yields a clear 'not found' warning", 
   const svc = buildSvc({
     throwError: createError({
       code: ERROR_CODES.CLASS_NOT_FOUND,
-      message: "Class not found."
+      message: "Class not found.",
+      details: { classEntry: "absent" }
     })
   });
   const out = await checkSymbolExistsInUnobfuscatedRuntime(svc, baseInput({}), fallbackBase);
@@ -206,4 +207,47 @@ test("an unverifiable runtime lookup keeps check-symbol-exists's own status and 
   }
   assert.match(shortName?.warnings[1] ?? "", /short class name "Block" could not be checked/);
   assert.match(unreadable?.warnings[1] ?? "", /runtime bytecode lookup could not load class/);
+});
+
+test("on an unobfuscated version only a class absent from the runtime jar is not_found; a listed but unreadable one keeps its status", async () => {
+  const { mkdirSync, mkdtempSync, readFileSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { SourceService } = await import("../../src/source-service.ts");
+  const { buildClassFile } = await import("../helpers/classfile.ts");
+  const { buildTestConfig } = await import("../helpers/test-config.ts");
+  const { createJar } = await import("../helpers/zip.ts");
+
+  const root = mkdtempSync(join(tmpdir(), "runtime-check-entry-state-"));
+  const jarPath = join(root, "client-26.1.jar");
+  const present = buildClassFile({ internalName: "net/minecraft/Present", methods: [{ name: "<init>", descriptor: "()V", accessFlags: 0x0001 }] });
+  await createJar(jarPath, {
+    // First entry: rewritten below to claim deflate over bytes that do not inflate.
+    "net/minecraft/Uninflatable.class": Buffer.alloc(64, 0xff),
+    "net/minecraft/Truncated.class": present.subarray(0, Math.floor(present.length / 2)),
+    "net/minecraft/Present.class": present
+  });
+  const bytes = readFileSync(jarPath);
+  bytes.writeUInt16LE(8, 8);
+  bytes.writeUInt16LE(8, bytes.readUInt32LE(bytes.length - 22 + 16) + 10);
+  writeFileSync(jarPath, bytes);
+  mkdirSync(join(root, "cache", "versions"), { recursive: true });
+  writeFileSync(
+    join(root, "cache", "versions", "index.json"),
+    JSON.stringify({ entries: [{ version: "26.1", jarPath, downloadedAt: "2026-11-16T00:00:00Z" }] })
+  );
+  const service = new SourceService(buildTestConfig(root));
+  const check = (name: string) =>
+    service.checkSymbolExists({ version: "26.1", kind: "class", name, sourceMapping: "mojang", nameMode: "fqcn" } as CheckSymbolExistsInput);
+
+  assert.equal((await check("net.minecraft.Present")).status, "resolved");
+  assert.equal((await check("net.minecraft.Absent")).status, "not_found");
+  for (const unreadable of ["net.minecraft.Truncated", "net.minecraft.Uninflatable"]) {
+    const out = await check(unreadable);
+    assert.notEqual(out.status, "not_found", `${unreadable} is listed in the jar`);
+    assert.ok(
+      out.warnings.some((warning) => /runtime bytecode lookup could not load class/.test(warning)),
+      `${unreadable}: ${JSON.stringify(out.warnings)}`
+    );
+  }
 });

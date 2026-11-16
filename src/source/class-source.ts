@@ -758,6 +758,23 @@ function identifierColumn(text: string, word: string, from: number): number {
 }
 
 /**
+ * Column of the type name `word` where it directly follows its declaration
+ * keyword (`class`, `interface`, `enum`, `record`, or the `interface` of
+ * `@interface`) in `text` at or after `from`, or -1. The same name earlier on
+ * the line, such as `Inner.class` in an annotation argument, is not the
+ * declaration.
+ */
+function typeNameColumn(text: string, word: string, from: number): number {
+  const declaration = new RegExp(
+    `(?<![\\w$])(?:class|interface|enum|record)\\s+${word.replaceAll("$", "\\$")}(?![\\w$])`,
+    "g"
+  );
+  declaration.lastIndex = from;
+  const match = declaration.exec(text);
+  return match === null ? -1 : match.index + match[0].length - word.length;
+}
+
+/**
  * The binary class names the declarations of one Java source file establish,
  * one entry per declaration the symbol extractor emits, in its order.
  *
@@ -771,7 +788,9 @@ function identifierColumn(text: string, word: string, from: number): number {
  *
  * Braces are followed on the noise-stripped text: a type's body is the first
  * "{" after its name outside parentheses opened since. When a declaration
- * cannot be placed on its line, nothing in the file is named.
+ * cannot be placed on its line, or the next declaration at a type's own
+ * nesting is reached before that type's body opened, nothing in the file is
+ * named.
  */
 export function declarationClassNames(filePath: string, content: string, packagePrefix: string): DeclarationClassName[] {
   const code = stripJavaNoise(content.split(/\r?\n/));
@@ -789,7 +808,7 @@ export function declarationClassNames(filePath: string, content: string, package
   const frames: Array<Owner | undefined> = [];
   let parenDepth = 0;
   // A type whose name was read and whose body has not opened yet.
-  let pendingType: (Owner & { parenDepth: number }) | undefined;
+  let pendingType: (Owner & { parenDepth: number; frameDepth: number }) | undefined;
 
   const follow = (text: string, from: number, to: number): void => {
     for (let column = from; column < to; column += 1) {
@@ -828,12 +847,18 @@ export function declarationClassNames(filePath: string, content: string, package
     const text = code[index] ?? "";
     let column = 0;
     for (const symbol of symbolsByLine.get(index + 1) ?? []) {
-      const at = identifierColumn(text, symbol.symbolName, column);
+      const isType = TYPE_SYMBOL_KINDS.includes(symbol.symbolKind);
+      const at = isType
+        ? typeNameColumn(text, symbol.symbolName, column)
+        : identifierColumn(text, symbol.symbolName, column);
       if (at < 0) return unnamed;
       follow(text, column, at);
       column = at;
+      if (pendingType && pendingType.frameDepth === frames.length && parenDepth <= pendingType.parenDepth) {
+        return unnamed;
+      }
       let owner: Owner;
-      if (TYPE_SYMBOL_KINDS.includes(symbol.symbolKind)) {
+      if (isType) {
         if (frames.length === 0) {
           const className = `${packagePrefix}${symbol.symbolName}`;
           owner = { className, topLevelClassName: className };
@@ -843,7 +868,7 @@ export function declarationClassNames(filePath: string, content: string, package
             ? { className: `${outer.className}$${symbol.symbolName}`, topLevelClassName: outer.topLevelClassName }
             : {};
         }
-        pendingType = { ...owner, parenDepth };
+        pendingType = { ...owner, parenDepth, frameDepth: frames.length };
       } else {
         owner = pendingType ?? (frames.length > 0 ? enclosingType() : {});
       }
@@ -1250,7 +1275,7 @@ export async function findClassIncludingNested(
  */
 async function throwIfDecompileDeclined(
   binaryJarPath: string | undefined,
-  input: { artifactId: string; className: string; lookupClassName: string; mode: SourceMode }
+  input: { artifactId: string; className: string; lookupClassName: string; mode: SourceMode; mapping?: SourceMapping }
 ): Promise<void> {
   if (binaryJarPath === undefined) {
     return;
@@ -1282,7 +1307,9 @@ async function throwIfDecompileDeclined(
         params: {
           className: input.className,
           target: { kind: "artifact", artifactId: input.artifactId },
-          mode: input.mode
+          mode: input.mode,
+          // On a reused artifact the name is read in the artifact's namespace unless the call names one.
+          ...(input.mapping !== undefined ? { mapping: input.mapping } : {})
         }
       })
     }
@@ -1376,7 +1403,14 @@ export async function getClassSource(
       // fallback used to hardcode allowDecompile:true and silently ran a full
       // Vineflower pass on the binary jar.
       allowDecompile: input.allowDecompile
-    });
+    };
+    // Every class of a batch read that misses its source asks for the same
+    // resolution; within one call it runs once, and each class still applies
+    // the outcome to its own state below.
+    const fallbackResolved = await shareWithinCall(
+      `binary-fallback\u0000${JSON.stringify(fallbackInput)}`,
+      () => svc.resolveBinaryFallbackArtifact(fallbackInput)
+    );
     if (!fallbackResolved && input.allowDecompile === false) {
       // A binary jar without source resolves only through the decompiler.
       fallbackDeclined = normalizedBinaryJarPath;
@@ -1421,14 +1455,7 @@ export async function getClassSource(
       outerArtifactId: shellArtifactId,
       inventory,
       className: lookupClassName
-    };
-    // Every class of a batch read that misses its source asks for the same
-    // resolution; within one call it runs once, and each class still applies
-    // the outcome to its own state below.
-    const fallbackResolved = await shareWithinCall(
-      `binary-fallback\u0000${JSON.stringify(fallbackInput)}`,
-      () => svc.resolveBinaryFallbackArtifact(fallbackInput)
-    );
+    });
     if (!match) {
       return false;
     }
@@ -1493,7 +1520,7 @@ export async function getClassSource(
     filePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName);
   }
   if (!filePath) {
-    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode });
+    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping });
     throw buildClassSourceNotFoundError(svc, {
       artifactId: activeArtifactId,
       requestedArtifactId: artifactId,
@@ -1542,7 +1569,7 @@ export async function getClassSource(
     row = svc.filesRepo.getFileContent(activeArtifactId, filePath);
   }
   if (!row) {
-    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode });
+    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping });
     throw buildClassSourceNotFoundError(svc, {
       artifactId: activeArtifactId,
       requestedArtifactId: artifactId,

@@ -9,7 +9,7 @@ import {
   rmSync,
   statSync
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
@@ -128,7 +128,12 @@ function copyJarToDestination(sourceJar: string, destinationJar: string): void {
   }
   const destinationDir = dirname(destinationJar);
   mkdirSync(destinationDir, { recursive: true });
-  const temporaryJar = join(destinationDir, `.${basename(destinationJar)}.${randomBytes(6).toString("hex")}.tmp`);
+  // Appended, not joined: `join` folds `dir/link/..` to `dir` as text, while
+  // the rename goes where the file system resolves it, beyond the link, and a
+  // rename across file systems fails.
+  const separator = destinationDir.endsWith("/") || destinationDir.endsWith(sep) ? "" : sep;
+  const temporaryJar =
+    `${destinationDir}${separator}.${basename(destinationJar)}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     copyFileSync(sourceJar, temporaryJar, fsConstants.COPYFILE_EXCL);
     renameSync(temporaryJar, destinationJar);

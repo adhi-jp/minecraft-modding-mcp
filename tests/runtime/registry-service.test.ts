@@ -6,6 +6,7 @@ import { delimiter, join } from "node:path";
 import test from "node:test";
 
 import { ERROR_CODES, isAppError } from "../../src/errors.ts";
+import { runJavaProcess } from "../../src/java-process.ts";
 import { RegistryService } from "../../src/registry-service.ts";
 import { mapErrorToProblem } from "../../src/tool-guidance.ts";
 import { getRegistryDataSchema } from "../../src/tool-schemas.ts";
@@ -482,4 +483,181 @@ test("unknown registry error with a name merely containing tags gets no tags sen
   const { error } = await unknownRegistryError("minecraft:block_tags/x");
   assert.ok(isAppError(error));
   assert.doesNotMatch(String((error.details as Record<string, unknown>).nextAction), /tags are data files/i);
+});
+
+/**
+ * A fake `java` (POSIX only) that logs "start <label>" and "end <label>" lines.
+ * Run as the data generator (it is given `--output`), it is labelled
+ * "registry", runs FAKE_REGISTRY_RUN_MS, writes a valid registries.json and
+ * exits; on SIGTERM it exits after FAKE_REGISTRY_TERM_MS. Run through
+ * runJavaProcess, its arguments after `-jar <jar>` are the label and how long
+ * it runs.
+ */
+async function installSlotLoggingJava(root: string): Promise<{ binDir: string; events: () => Promise<string[]> }> {
+  const binDir = join(root, "bin");
+  const logPath = join(root, "events.log");
+  await mkdir(binDir, { recursive: true });
+  await writeFile(logPath, "", "utf8");
+  await writeFile(
+    join(binDir, "java"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const outputIndex = args.lastIndexOf("--output");
+const generator = outputIndex >= 0;
+const label = generator ? "registry" : args[args.indexOf("-jar") + 2];
+const runMs = Number(generator ? process.env.FAKE_REGISTRY_RUN_MS : args[args.indexOf("-jar") + 3]);
+const log = (event) => fs.appendFileSync(${JSON.stringify(logPath)}, event + " " + label + "\\n");
+log("start");
+process.on("SIGTERM", () => {
+  setTimeout(() => { log("end"); process.exit(143); }, Number(process.env.FAKE_REGISTRY_TERM_MS ?? 0));
+});
+setTimeout(() => {
+  if (generator) {
+    const registryPath = path.join(args[outputIndex + 1], "reports", "registries.json");
+    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+    fs.writeFileSync(registryPath, JSON.stringify({ "minecraft:block": { entries: { "minecraft:stone": { protocol_id: 1 } } } }));
+  }
+  log("end");
+  process.exit(0);
+}, runMs);
+`,
+    "utf8"
+  );
+  await chmod(join(binDir, "java"), 0o755);
+  return {
+    binDir,
+    events: async () => (await readFile(logPath, "utf8")).split("\n").filter((line) => line.length > 0)
+  };
+}
+
+function registryServiceFor(root: string): RegistryService {
+  return new RegistryService(
+    buildTestConfig(root),
+    {
+      async resolveServerJar(requestedVersion: string) {
+        return { version: requestedVersion, jarPath: join(root, "fake-server.jar") };
+      }
+    } as any
+  );
+}
+
+async function withEnv<T>(values: Record<string, string>, task: () => Promise<T>): Promise<T> {
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, values);
+  try {
+    return await task();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/** Resolves with "stuck" when `pending` has not settled within `ms`. */
+async function settlesWithin<T>(pending: Promise<T>, ms: number): Promise<T | "stuck"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([pending, new Promise<"stuck">((resolve) => { timer = setTimeout(() => resolve("stuck"), ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("registry data generation and another Java process run one at a time", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "registry-service-java-slot-"));
+  const fake = await installSlotLoggingJava(root);
+  await writeFile(join(root, "fake-server.jar"), "stub", "utf8");
+  const service = registryServiceFor(root);
+  await withEnv({ PATH: `${fake.binDir}${delimiter}${process.env.PATH ?? ""}`, FAKE_REGISTRY_RUN_MS: "400" }, async () => {
+    const [registry, decompile] = await Promise.all([
+      service.getRegistryData({ version: "1.20.1" }),
+      runJavaProcess({ jarPath: join(root, "tool.jar"), args: ["decompile", "400"], timeoutMs: 10_000 })
+    ]);
+    assert.deepEqual(registry.registries, ["minecraft:block"]);
+    assert.equal(decompile.exitCode, 0);
+    const events = await fake.events();
+    assert.equal(events.length, 4, JSON.stringify(events));
+    // Whichever starts first ends before the other starts.
+    assert.equal(events[1], events[0]!.replace("start", "end"), JSON.stringify(events));
+    assert.equal(events[3], events[2]!.replace("start", "end"), JSON.stringify(events));
+
+    // The generator gave the slot back when it exited.
+    const after = await settlesWithin(
+      runJavaProcess({ jarPath: join(root, "tool.jar"), args: ["after", "50"], timeoutMs: 5_000 }),
+      5_000
+    );
+    assert.notEqual(after, "stuck");
+  });
+});
+
+test("registry data generation that cannot start gives the Java slot back", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "registry-service-java-slot-nostart-"));
+  const fake = await installSlotLoggingJava(root);
+  await writeFile(join(root, "fake-server.jar"), "stub", "utf8");
+  const emptyBin = join(root, "empty-bin");
+  await mkdir(emptyBin, { recursive: true });
+  await withEnv({ PATH: emptyBin }, async () => {
+    await assert.rejects(
+      () => registryServiceFor(root).getRegistryData({ version: "1.20.1" }),
+      (error: unknown) => isAppError(error) && error.code === ERROR_CODES.JAVA_UNAVAILABLE
+    );
+  });
+  await withEnv({ PATH: `${fake.binDir}${delimiter}${process.env.PATH ?? ""}` }, async () => {
+    const after = await settlesWithin(
+      runJavaProcess({ jarPath: join(root, "tool.jar"), args: ["after", "50"], timeoutMs: 5_000 }),
+      5_000
+    );
+    assert.notEqual(after, "stuck", "a generator that never started must not keep the Java slot");
+  });
+});
+
+test("registry data generation that times out keeps the Java slot until its process has exited", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "registry-service-java-slot-timeout-"));
+  const fake = await installSlotLoggingJava(root);
+  await writeFile(join(root, "fake-server.jar"), "stub", "utf8");
+  await withEnv(
+    { PATH: `${fake.binDir}${delimiter}${process.env.PATH ?? ""}`, FAKE_REGISTRY_RUN_MS: "60000", FAKE_REGISTRY_TERM_MS: "500" },
+    async () => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const generation = registryServiceFor(root).getRegistryData({ version: "1.20.1" });
+      const failed = assert.rejects(generation, (error: unknown) =>
+        isAppError(error) && error.code === ERROR_CODES.REGISTRY_GENERATION_FAILED && /timed out/.test(error.message)
+      );
+      while (!(await fake.events()).includes("start registry")) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      // The generator's five-minute limit passes; it is asked to stop and takes 500 ms to exit.
+      t.mock.timers.tick(5 * 60 * 1000);
+      const next = runJavaProcess({ jarPath: join(root, "tool.jar"), args: ["next", "50"], timeoutMs: 10_000 });
+      await failed;
+      assert.equal((await next).exitCode, 0);
+      assert.deepEqual(await fake.events(), ["start registry", "end registry", "start next", "end next"]);
+    }
+  );
+});
+
+test("registry data generation that ignores the stop request is killed and gives the Java slot back", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "registry-service-java-slot-kill-"));
+  const fake = await installSlotLoggingJava(root);
+  await writeFile(join(root, "fake-server.jar"), "stub", "utf8");
+  await withEnv(
+    { PATH: `${fake.binDir}${delimiter}${process.env.PATH ?? ""}`, FAKE_REGISTRY_RUN_MS: "60000", FAKE_REGISTRY_TERM_MS: "60000" },
+    async () => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const failed = assert.rejects(registryServiceFor(root).getRegistryData({ version: "1.20.1" }));
+      while (!(await fake.events()).includes("start registry")) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      t.mock.timers.tick(5 * 60 * 1000);
+      const next = runJavaProcess({ jarPath: join(root, "tool.jar"), args: ["next", "50"], timeoutMs: 10_000 });
+      await failed;
+      // The grace period after the stop request passes; the generator is killed.
+      t.mock.timers.tick(3_000);
+      assert.equal((await next).exitCode, 0);
+      assert.deepEqual(await fake.events(), ["start registry", "start next", "end next"]);
+    }
+  );
 });

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
 import { createError, ERROR_CODES } from "./errors.js";
-import { limitStdio } from "./java-process.js";
+import { JAVA_PROCESS_KILL_GRACE_MS, limitStdio, takeJavaProcessSlot } from "./java-process.js";
 import { log } from "./logger.js";
 import { VersionService } from "./version-service.js";
 import type { Config } from "./types.js";
@@ -150,11 +150,14 @@ function parseRegistrySnapshot(
   return parsed as Record<string, RegistryData>;
 }
 
-function runDataGen(
+async function runDataGen(
   serverJarPath: string,
   outputDir: string,
   version: string
 ): Promise<void> {
+  // The generator is a Java process like a decompile and takes the same slot,
+  // held until its child has exited, a timed-out one included.
+  const giveSlotBack = await takeJavaProcessSlot();
   return new Promise((resolve, reject) => {
     // MC 1.18+ uses bundler format, older versions use -cp with main class directly.
     // The bundler approach works for 1.18+ and the -cp approach for older versions.
@@ -179,14 +182,25 @@ function runDataGen(
 
     log("info", "registry.datagen.start", { version, isLegacy, serverJarPath, outputDir });
 
-    const proc = spawn("java", args, {
-      stdio: ["ignore", "ignore", "pipe"],
-      cwd: outputDir
-    });
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn("java", args, {
+        stdio: ["ignore", "ignore", "pipe"],
+        cwd: outputDir
+      });
+    } catch (error) {
+      giveSlotBack();
+      throw error;
+    }
 
     let stderr = "";
+    let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       proc.kill();
+      // The slot is held until the child exits, so one that ignores SIGTERM
+      // must not keep every later Java process waiting.
+      killTimer = setTimeout(() => proc.kill("SIGKILL"), JAVA_PROCESS_KILL_GRACE_MS);
+      killTimer.unref();
       reject(
         createError({
           code: ERROR_CODES.REGISTRY_GENERATION_FAILED,
@@ -203,6 +217,10 @@ function runDataGen(
 
     proc.once("error", (error) => {
       clearTimeout(timer);
+      if (proc.pid === undefined) {
+        clearTimeout(killTimer);
+        giveSlotBack();
+      }
       reject(
         createError({
           code: ERROR_CODES.JAVA_UNAVAILABLE,
@@ -214,6 +232,8 @@ function runDataGen(
 
     proc.once("exit", (code) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
+      giveSlotBack();
       if (code !== 0) {
         reject(
           createError({

@@ -257,3 +257,43 @@ test("MinecraftExplorerService reports a malformed method descriptor as a class-
     expectAppErrorCode(ERROR_CODES.CLASS_NOT_FOUND)
   );
 });
+
+/**
+ * Rewrites the jar so that its FIRST entry claims deflate compression while
+ * its bytes are not a deflate stream: the entry is listed, and reading it fails.
+ */
+async function makeFirstEntryUninflatable(jarPath: string): Promise<void> {
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const bytes = await readFile(jarPath);
+  const centralDirectoryOffset = bytes.readUInt32LE(bytes.length - 22 + 16);
+  bytes.writeUInt16LE(8, 8);
+  bytes.writeUInt16LE(8, centralDirectoryOffset + 10);
+  await writeFile(jarPath, bytes);
+}
+
+test("MinecraftExplorerService says whether a class it could not read is absent from the jar or present but unreadable", async () => {
+  const root = await mkdtemp(join(tmpdir(), "explorer-class-entry-state-"));
+  const wellFormed = buildClassFile({
+    internalName: "com/example/Truncated",
+    methods: [{ name: "<init>", descriptor: "()V", accessFlags: ACC_PUBLIC }]
+  });
+  const jarPath = await createExplorerJar(root, "demo-26.1.jar", {
+    "com/example/Uninflatable.class": Buffer.alloc(64, 0xff),
+    "com/example/Truncated.class": wellFormed.subarray(0, Math.floor(wellFormed.length / 2))
+  });
+  await makeFirstEntryUninflatable(jarPath);
+  const service = createService(root);
+
+  const stateOf = async (fqn: string): Promise<unknown> => {
+    try {
+      await service.getSignature({ jarPath, fqn });
+    } catch (error) {
+      assert.equal((error as { code?: string }).code, ERROR_CODES.CLASS_NOT_FOUND);
+      return (error as { details?: { classEntry?: unknown } }).details?.classEntry;
+    }
+    assert.fail(`${fqn} must not load`);
+  };
+  assert.equal(await stateOf("com.example.Absent"), "absent");
+  assert.equal(await stateOf("com.example.Truncated"), "unreadable");
+  assert.equal(await stateOf("com.example.Uninflatable"), "unreadable");
+});

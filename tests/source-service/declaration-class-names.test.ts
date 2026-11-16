@@ -113,3 +113,44 @@ test("braces in comments, strings and annotation arguments do not move the nesti
   assert.equal(names.open, "a.b.Outer$Inner");
   assert.equal(names.last, "a.b.Outer");
 });
+
+test("a type named in an annotation argument before its own declaration keeps the outer members with the outer type", () => {
+  const content = [
+    "package a.b;",
+    "public class Outer {",
+    "  @Mark(Inner.class) static class Inner {",
+    "    int innerField;",
+    "  }",
+    "  int outerField;",
+    "  @interface Tag {}",
+    "  @Mark(value = Rec.class) record Rec(int part) {}",
+    "  int lastField;",
+    "}",
+    ""
+  ].join("\n");
+  const names = Object.fromEntries(namesOf(content));
+  assert.equal(names.Inner, "a.b.Outer$Inner");
+  assert.equal(names.innerField, "a.b.Outer$Inner");
+  assert.equal(names.outerField, "a.b.Outer");
+  assert.equal(names.Tag, "a.b.Outer$Tag");
+  assert.equal(names.Rec, "a.b.Outer$Rec");
+  assert.equal(names.part, "a.b.Outer$Rec");
+  assert.equal(names.lastField, "a.b.Outer");
+});
+
+test("a type whose body never opens before the next declaration leaves the whole file unnamed", () => {
+  // The stray ")" leaves the "{" after it outside the parentheses the name was
+  // read in, so the walker never sees Broken's body open and cannot tell
+  // whose member `after` is.
+  const content = [
+    "package a.b;",
+    "public class Outer {",
+    "  static class Broken extends Base) {",
+    "    int inner;",
+    "  }",
+    "  int after;",
+    "}",
+    ""
+  ].join("\n");
+  assert.deepEqual(namesOf(content).filter(([, className]) => className !== undefined), []);
+});
