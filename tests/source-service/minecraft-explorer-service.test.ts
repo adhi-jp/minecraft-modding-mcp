@@ -130,12 +130,16 @@ function inspectClassFile(buffer: Buffer): {
 async function expectAppError(
   promise: Promise<unknown>,
   code: string,
-  message: RegExp
+  message: RegExp,
+  classEntry?: "unreadable"
 ): Promise<void> {
   await assert.rejects(promise, (error: unknown) => {
     assert.equal(typeof error, "object");
     assert.equal((error as { code?: string }).code, code);
     assert.match((error as Error).message, message);
+    if (classEntry !== undefined) {
+      assert.equal((error as { details?: { classEntry?: string } }).details?.classEntry, classEntry);
+    }
     return true;
   });
 }
@@ -249,7 +253,8 @@ test("MinecraftExplorerService rejects malformed field descriptors", async () =>
   await expectAppError(
     service.getSignature({ jarPath, fqn: "com.example.FieldDescriptor", access: "all" }),
     ERROR_CODES.CLASS_NOT_FOUND,
-    /malformed descriptor/
+    /malformed descriptor/,
+    "unreadable"
   );
 });
 
@@ -269,7 +274,8 @@ test("MinecraftExplorerService rejects malformed method descriptors", async () =
   await expectAppError(
     service.getSignature({ jarPath, fqn: "com.example.MethodDescriptor", access: "all" }),
     ERROR_CODES.CLASS_NOT_FOUND,
-    /malformed descriptor/
+    /malformed descriptor/,
+    "unreadable"
   );
 });
 

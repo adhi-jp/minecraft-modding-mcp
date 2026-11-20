@@ -1729,6 +1729,11 @@ export async function getClassSource(
   };
 }
 
+function isMissingBinaryClass(error: unknown): boolean {
+  return isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND &&
+    error.details?.classEntry !== "unreadable";
+}
+
 export async function getClassMembers(svc: SourceService, input: GetClassMembersInput): Promise<GetClassMembersOutput> {
   const className = input.className.trim();
   if (!className) {
@@ -1882,8 +1887,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
     } catch (missError) {
       const inventory = provenance?.nestedJars;
       if (
-        !isAppError(missError) ||
-        missError.code !== ERROR_CODES.CLASS_NOT_FOUND ||
+        !isMissingBinaryClass(missError) ||
         !inventory ||
         inventory.length === 0
       ) {
@@ -1900,10 +1904,10 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
         throw missError;
       }
       nestedJarRedirect = { entryName: match.entryName, shellArtifactId: artifactId };
+      signature = await fetchSignature(match.extractedPath);
       warnings.push(
         `Class "${className}" lives in nested jar "${match.entryName}" bundled by the shell jar; members were read from it.`
       );
-      signature = await fetchSignature(match.extractedPath);
     }
     warnings.push(...signature.warnings);
     signatureContext = signature.context;
@@ -1929,7 +1933,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
       // candidates error must not degrade into a members_unavailable response.
       throw error;
     }
-    if (isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND) {
+    if (isMissingBinaryClass(error)) {
       // Re-raise with the shared recovery shape (find-class/api-matrix
       // suggestedCall, namespace + scope hints) instead of the sparse bytecode
       // error, so members and source agree on CLASS_NOT_FOUND guidance.

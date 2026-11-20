@@ -1159,6 +1159,52 @@ test("withDescriptors and withAnnotations hold at every detail level, and withPr
   assert.equal(item.provenance?.resolvedFrom?.origin, legacyFull.provenance.resolvedFrom.origin);
 });
 
+test("member-list distinguishes unreadable class bytes from an absent class", async (t) => {
+  const fixtureRoot = mkdtempSync(join(root, "unreadable-members-"));
+  const jarPath = join(fixtureRoot, "shell.jar");
+  const nestedPath = "META-INF/jars/inner.jar";
+  const unreadable = buildClassFile({ internalName: "fixture/Unreadable" });
+  const withSource = buildClassFile({ internalName: "fixture/WithSource" });
+  const nested = await buildInnerJarBytes({ "fixture/Unreadable.class": unreadable });
+  await createShellJar(jarPath, { [nestedPath]: nested }, { extraEntries: {
+    "fixture/Unreadable.class": unreadable.subarray(0, 7),
+    "fixture/WithSource.class": withSource.subarray(0, 7)
+  } });
+  const service = new SourceService(buildTestConfig(fixtureRoot));
+  const artifactId = "unreadable-members";
+  seedIndexedArtifact(service, {
+    artifactId, origin: "local-jar", requestedMapping: "obfuscated", mappingApplied: "obfuscated",
+    binaryJarPath: jarPath, qualityFlags: ["shell-jar"],
+    provenance: {
+      target: { kind: "jar", value: jarPath }, resolvedAt: new Date().toISOString(),
+      resolvedFrom: { origin: "local-jar", binaryJarPath: jarPath }, transformChain: [], nestedJars: [nestedPath]
+    },
+    files: [{
+      filePath: "fixture/WithSource.java",
+      content: "package fixture;\npublic class WithSource {\n  public void sourceMethod() {}\n}"
+    }],
+    symbols: []
+  });
+  const list = async (className: string) => {
+    const reply = await injected("member-list", { target: { kind: "artifact", artifactId }, classes: [className] }, service);
+    return reply.result!.items![0]!;
+  };
+  await t.test("an unreadable outer class takes precedence over a class in a nested jar", async () => {
+    const item = await list("fixture.Unreadable");
+    assert.equal(item.status, "unavailable");
+    assert.match(item.unavailableReason, /malformed or truncated/);
+  });
+  await t.test("source member names can back an unreadable class", async () => {
+    const item = await list("fixture.WithSource");
+    assert.equal(item.status, "partial");
+    assert.deepEqual(item.decompiledFallback.methods.map((method: { name: string }) => method.name), ["sourceMethod"]);
+  });
+  await t.test("a genuinely absent class is reported as not found", async () => {
+    const item = await list("fixture.Absent");
+    assert.equal(item.status, "not_found");
+  });
+});
+
 test("member-list reports partial and unavailable classes and a capped decompiled-source fallback", async () => {
   const root = mkdtempSync(join(tmpdir(), "catalog-source-members-status-"));
   const service = new SourceService(buildTestConfig(root));

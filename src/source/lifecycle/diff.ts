@@ -94,7 +94,11 @@ export async function diffClassSignatures(svc: SourceService, input: DiffClassSi
         warnings: signature.warnings
       };
     } catch (caughtError) {
-      if (isAppError(caughtError) && caughtError.code === ERROR_CODES.CLASS_NOT_FOUND) {
+      if (
+        isAppError(caughtError) &&
+        caughtError.code === ERROR_CODES.CLASS_NOT_FOUND &&
+        caughtError.details?.classEntry === "absent"
+      ) {
         return undefined;
       }
       throw caughtError;

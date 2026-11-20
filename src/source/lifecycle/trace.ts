@@ -207,7 +207,11 @@ export async function traceSymbolLifecycle(svc: SourceService, input: TraceSymbo
           warnings: versionWarnings
         };
       } catch (caughtError) {
-        if (isAppError(caughtError) && caughtError.code === ERROR_CODES.CLASS_NOT_FOUND) {
+        if (
+          isAppError(caughtError) &&
+          caughtError.code === ERROR_CODES.CLASS_NOT_FOUND &&
+          caughtError.details?.classEntry === "absent"
+        ) {
           if (await classNameUntranslatable(svc, userClassName, version, mapping, input.sourcePriority, input.gradleUserHome)) {
             return {
               entry: { version, exists: false, reason: "unresolved", determinate: false } satisfies LifecycleScanEntry,

@@ -1027,7 +1027,7 @@ export class MinecraftExplorerService {
           throw createError({
             code: ERROR_CODES.CLASS_NOT_FOUND,
             message: `Field "${member.name}" in "${ownerFqn}" has a malformed descriptor in "${jarPath}". Class file may be corrupted.`,
-            details: { ownerFqn, jarPath, member: member.name, descriptor: member.descriptor }
+            details: { ownerFqn, jarPath, member: member.name, descriptor: member.descriptor, classEntry: "unreadable" }
           });
         }
         const fieldType = parsedField.type;
@@ -1051,7 +1051,7 @@ export class MinecraftExplorerService {
         throw createError({
           code: ERROR_CODES.CLASS_NOT_FOUND,
           message: `Method "${member.name}" in "${ownerFqn}" has a malformed descriptor in "${jarPath}". Class file may be corrupted.`,
-          details: { ownerFqn, jarPath, member: member.name, descriptor: member.descriptor }
+          details: { ownerFqn, jarPath, member: member.name, descriptor: member.descriptor, classEntry: "unreadable" }
         });
       }
       const modifiers = modifierPrefix(member.accessFlags, "method");

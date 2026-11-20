@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { createError, ERROR_CODES } from "../../src/errors.ts";
+import { buildClassFile } from "../helpers/classfile.ts";
 import { stubVersionService } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
+import { createJar } from "../helpers/zip.ts";
 
 test("SourceService diffClassSignatures returns member added/removed/modified deltas", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
@@ -342,11 +344,11 @@ test("SourceService diffClassSignatures reports class added and absent_in_both s
       }
 
       if (input.fqn === "net.minecraft.server.AlwaysMissing") {
-        throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "missing" });
+        throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "missing", details: { classEntry: "absent" } });
       }
 
       if (version === "1.0.0") {
-        throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "missing" });
+        throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "missing", details: { classEntry: "absent" } });
       }
 
       return {
@@ -418,6 +420,52 @@ test("SourceService diffClassSignatures reports class added and absent_in_both s
     absentInBoth.warnings[0] ?? "",
     /Class "net\.minecraft\.server\.AlwaysMissing" was not found in both versions\./
   );
+});
+
+test("SourceService diffClassSignatures surfaces an unreadable class at either endpoint", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-diff-unreadable-class-"));
+  const service = new SourceService(buildTestConfig(root));
+  t.after(async () => {
+    service.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  stubVersionService(service, root, ["1.0.3", "1.0.2", "1.0.1", "1.0.0"]);
+
+  const internalName = "net/minecraft/server/Main";
+  const entry = `${internalName}.class`;
+  const readable = buildClassFile({
+    internalName,
+    methods: [{ name: "tick", descriptor: "()V", accessFlags: 0x0001 }]
+  });
+  const malformedDescriptor = buildClassFile({
+    internalName,
+    methods: [{ name: "tick", descriptor: "invalid", accessFlags: 0x0001 }]
+  });
+  await createJar(join(root, "1.0.0.jar"), { [entry]: readable });
+  await createJar(join(root, "1.0.1.jar"), { [entry]: readable.subarray(0, 4) });
+  await createJar(join(root, "1.0.2.jar"), { [entry]: readable });
+  await createJar(join(root, "1.0.3.jar"), { [entry]: malformedDescriptor });
+
+  const className = "net.minecraft.server.Main";
+  await t.test("unreadable class on the newer side", async () => {
+    await assert.rejects(
+      () => service.diffClassSignatures({ className, fromVersion: "1.0.0", toVersion: "1.0.1" }),
+      expectAppErrorCode(ERROR_CODES.CLASS_NOT_FOUND, { classEntry: "unreadable" })
+    );
+  });
+  await t.test("unreadable class on the older side", async () => {
+    await assert.rejects(
+      () => service.diffClassSignatures({ className, fromVersion: "1.0.1", toVersion: "1.0.2" }),
+      expectAppErrorCode(ERROR_CODES.CLASS_NOT_FOUND, { classEntry: "unreadable" })
+    );
+  });
+  await t.test("class with a malformed member descriptor", async () => {
+    await assert.rejects(
+      () => service.diffClassSignatures({ className, fromVersion: "1.0.2", toVersion: "1.0.3" }),
+      expectAppErrorCode(ERROR_CODES.CLASS_NOT_FOUND, { member: "tick", descriptor: "invalid" })
+    );
+  });
 });
 
 test("SourceService diffClassSignatures validates version range order", async () => {

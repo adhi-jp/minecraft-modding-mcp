@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { createError, ERROR_CODES } from "../../src/errors.ts";
+import { buildClassFile } from "../helpers/classfile.ts";
 import { fakeExplorerContext, stubExplorer } from "../helpers/seed-artifact.ts";
 import { stubVersionService } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
+import { createJar } from "../helpers/zip.ts";
 
 test("SourceService traces symbol lifecycle across versions and reports gaps", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
@@ -94,6 +96,49 @@ test("SourceService traces symbol lifecycle across versions and reports gaps", a
       { version: "1.0.3", exists: true }
     ]
   );
+});
+
+test("SourceService traceSymbolLifecycle leaves an unreadable class unresolved and counts an absent class as a gap", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-lifecycle-unreadable-class-"));
+  const service = new SourceService(buildTestConfig(root));
+  t.after(async () => {
+    service.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  stubVersionService(service, root, ["1.0.3", "1.0.2", "1.0.1", "1.0.0"]);
+
+  const internalName = "net/minecraft/server/Main";
+  const entry = `${internalName}.class`;
+  const readable = buildClassFile({
+    internalName,
+    methods: [{ name: "tick", descriptor: "()V", accessFlags: 0x0001 }]
+  });
+  await createJar(join(root, "1.0.0.jar"), { [entry]: readable });
+  await createJar(join(root, "1.0.1.jar"), { [entry]: readable.subarray(0, 4) });
+  await createJar(join(root, "1.0.2.jar"), {});
+  await createJar(join(root, "1.0.3.jar"), { [entry]: readable });
+
+  const result = await service.traceSymbolLifecycle({
+    symbol: "net.minecraft.server.Main.tick",
+    fromVersion: "1.0.0",
+    toVersion: "1.0.3",
+    includeTimeline: true
+  });
+
+  assert.deepEqual(result.timeline, [
+    { version: "1.0.0", exists: true, reason: undefined },
+    { version: "1.0.1", exists: false, reason: "unresolved" },
+    { version: "1.0.2", exists: false, reason: "class-not-found" },
+    { version: "1.0.3", exists: true, reason: undefined }
+  ]);
+  assert.deepEqual(result.presence, {
+    firstSeen: "1.0.0",
+    lastSeen: "1.0.3",
+    missingBetween: ["1.0.2"],
+    existsNow: true
+  });
+  assert.ok(result.warnings.some((warning) => /Failed to evaluate 1\.0\.1.*malformed or truncated/.test(warning)));
 });
 
 test("SourceService traceSymbolLifecycle with non-obfuscated mapping resolves symbol to obfuscated", async () => {
@@ -825,7 +870,11 @@ test("SourceService traceSymbolLifecycle leaves a version whose mapping data can
   (service as unknown as { explorerService: unknown }).explorerService = {
     async getSignature(input: { fqn: string; jarPath: string }) {
       if (input.fqn !== "a.b.C" || !versionByJarPath.has(input.jarPath)) {
-        throw createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: `Class "${input.fqn}" was not found.` });
+        throw createError({
+          code: ERROR_CODES.CLASS_NOT_FOUND,
+          message: `Class "${input.fqn}" was not found.`,
+          details: { classEntry: "absent" }
+        });
       }
       return {
         constructors: [],
