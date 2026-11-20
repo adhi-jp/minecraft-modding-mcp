@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import fastGlob from "fast-glob";
 
 import { type AppError, ERROR_CODES, createError, isAppError } from "../errors.js";
+import { normalizeOptionalProjectPath } from "../gradle-paths.js";
 import {
   type IssueConfidence,
   type MixinValidationProvenance,
@@ -243,6 +244,7 @@ async function runValidateMixinDispatcher(
   // wire boundary, where Zod applies it) get the lean summary-first report shape.
   const input: VersionedValidateMixinInput = {
     ...rawInput,
+    projectPath: normalizeOptionalProjectPath(rawInput.projectPath),
     version: requestedVersion,
     reportMode: rawInput.reportMode ?? "summary-first"
   };
@@ -832,13 +834,11 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
       continue;
     }
 
-    const projectBase = input.projectPath
-      ? (isAbsolute(input.projectPath) ? input.projectPath : resolvePath(process.cwd(), input.projectPath))
-      : dirname(resolvedConfigPath);
+    const projectBase = input.projectPath ?? dirname(resolvedConfigPath);
     // A config's entries are project content, and a `package` or entry can name
     // any path (dots become separators, so a leading `..` makes it absolute).
     // With a project to hold them to, a path outside it is never probed.
-    const confineTo = input.projectPath ? resolvePath(projectBase) : undefined;
+    const confineTo = input.projectPath;
     const mayProbe = (path: string): boolean => confineTo === undefined || isInsideDirectory(confineTo, path);
 
     let sourceRootCandidates: string[];

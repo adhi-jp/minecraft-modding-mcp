@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -264,5 +264,30 @@ test("a malformed drive path is refused as invalid input, not read as a director
         ),
       expectAppErrorCode(ERROR_CODES.INVALID_INPUT)
     );
+  });
+});
+
+test("validateMixin discovers and reads config sources under a WSL-spelled projectPath", { skip: LINUX_ONLY }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "mixin-unc-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectPath = uncSpelling(root);
+  const resources = join(root, "src", "main", "resources");
+  await mkdir(resources, { recursive: true });
+  const config = join(resources, "example.mixins.json");
+  const sources = join(root, "src", "main", "java");
+  await mkdir(sources, { recursive: true });
+  await writeFile(config, JSON.stringify({ mixins: ["Example"] }));
+  const javaFile = join(sources, "Example.java");
+  await writeFile(javaFile, " "); // Stop after reading, before resolving a Minecraft jar.
+  const service = new SourceService(buildTestConfig(root));
+  await withEnv(WSL_ENV, async () => {
+    for (const input of [
+      { mode: "config" as const, configPaths: [uncSpelling(config)] },
+      { mode: "project" as const, path: projectPath }
+    ]) {
+      const report = await service.validateMixin({ input, projectPath, version: "1.21" });
+      assert.equal(report.results[0]?.source.path, javaFile);
+      assert.equal(report.results[0]?.error, "source must be non-empty.");
+    }
   });
 });
