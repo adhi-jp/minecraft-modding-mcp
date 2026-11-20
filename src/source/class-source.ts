@@ -25,6 +25,7 @@ import type {
   ArtifactProvenance,
   ArtifactRow,
   ArtifactScope,
+  FileRow,
   MappingSourcePriority,
   ResolvedSourceArtifact,
   SourceMapping,
@@ -253,9 +254,10 @@ function classNameToClassPath(className: string): string {
   return packagePath ? `${packagePath}/${typePath}` : typePath;
 }
 
-function resolveClassFilePath(svc: SourceService, artifactId: string, className: string): string | undefined {
+function resolveClassFilePath(
+  svc: SourceService, artifactId: string, className: string, classPath: string
+): string | undefined {
   const normalizedClassName = className.trim();
-  const classPath = classNameToClassPath(normalizedClassName);
   if (!classPath) {
     return undefined;
   }
@@ -278,6 +280,40 @@ function resolveClassFilePath(svc: SourceService, artifactId: string, className:
     simpleName,
     expectedPrefix
   );
+}
+
+function* exactDollarClassFiles(svc: SourceService, artifactId: string, classPath: string): Generator<FileRow, void> {
+  const typeStart = classPath.lastIndexOf("/") + 1;
+
+  // Check the full file name first, then each possible enclosing class.
+  // A dollar may be literal, so a shorter prefix also needs its own lookup.
+  for (let end = classPath.length; end > typeStart; end = classPath.lastIndexOf("$", end - 1)) {
+    const row = svc.filesRepo.getFileContent(artifactId, `${classPath.slice(0, end)}.java`);
+    if (row) yield row;
+  }
+}
+
+function resolveReadableClassFile(
+  svc: SourceService, artifactId: string, className: string
+): { filePath?: string; row?: FileRow } {
+  const classPath = classNameToClassPath(className);
+  if (classPath.includes("$")) {
+    const candidates = exactDollarClassFiles(svc, artifactId, classPath);
+    const first = candidates.next().value;
+    if (first) {
+      // Only inspect declarations when more than one exact file could hold the class.
+      const second = candidates.next().value;
+      if (second && !matchQualifiedClassDeclaration(first, className, true)) {
+        for (let row: FileRow | void = second; row; row = candidates.next().value) {
+          if (matchQualifiedClassDeclaration(row, className, true)) return { filePath: row.filePath, row };
+        }
+      }
+      return { filePath: first.filePath, row: first };
+    }
+  }
+
+  const filePath = resolveClassFilePath(svc, artifactId, className, classPath);
+  return filePath === undefined ? {} : { filePath, row: svc.filesRepo.getFileContent(artifactId, filePath) };
 }
 
 type ClassNameLookupInput = {
@@ -648,15 +684,11 @@ export function buildClassSourceNotFoundError(svc: SourceService, input: {
 }
 
 function buildDecompiledFallback(svc: SourceService, artifactId: string, lookupClassName: string, memberPattern: string | undefined, maxMembers: number): { fallback: DecompiledFallback; counts: NonNullable<GetClassMembersOutput["decompiledMemberCounts"]>; truncated: boolean } | undefined {
-  const filePath = resolveClassFilePath(svc, artifactId, lookupClassName);
-  if (!filePath) {
-    return undefined;
-  }
-  const row = svc.filesRepo.getFileContent(artifactId, filePath);
+  const { row } = resolveReadableClassFile(svc, artifactId, lookupClassName);
   if (!row) {
     return undefined;
   }
-  const extracted = classSourceHelpers.extractDecompiledMembers(lookupClassName, filePath, row.content);
+  const extracted = classSourceHelpers.extractDecompiledMembers(lookupClassName, row.filePath, row.content);
   const filterByPattern = (list: DecompiledMember[]): DecompiledMember[] => {
     if (!memberPattern) {
       return list;
@@ -735,7 +767,8 @@ export type FindClassRequest = FindClassInput & { classNameForm?: "binary" };
  * The binary class name a declaration of a Java source file belongs to: a
  * type's own name, or the type that directly declares a field or method.
  * `topLevelClassName` is the file's top-level type that holds it. Both are
- * absent when the source does not establish them.
+ * absent when the source does not establish them. When requested, `sourceClassName`
+ * uses dots at declaration boundaries and keeps dollars in the declared identifiers.
  */
 export type DeclarationClassName = {
   symbolKind: string;
@@ -743,6 +776,7 @@ export type DeclarationClassName = {
   line: number;
   className?: string;
   topLevelClassName?: string;
+  sourceClassName?: string;
 };
 
 const IDENTIFIER_CHARACTER = /[\w$]/;
@@ -792,7 +826,9 @@ function typeNameColumn(text: string, word: string, from: number): number {
  * nesting is reached before that type's body opened, nothing in the file is
  * named.
  */
-export function declarationClassNames(filePath: string, content: string, packagePrefix: string): DeclarationClassName[] {
+export function declarationClassNames(
+  filePath: string, content: string, packagePrefix: string, includeSourceClassName = false
+): DeclarationClassName[] {
   const code = stripJavaNoise(content.split(/\r?\n/));
   const symbols = extractSymbolsFromCode(filePath, code);
   const unnamed = symbols.map(({ symbolKind, symbolName, line }) => ({ symbolKind, symbolName, line }));
@@ -803,12 +839,12 @@ export function declarationClassNames(filePath: string, content: string, package
     else symbolsByLine.set(symbol.line, [symbol]);
   }
 
-  type Owner = { className?: string; topLevelClassName?: string };
+  type Owner = Pick<DeclarationClassName, "className" | "topLevelClassName" | "sourceClassName">;
   // One entry per open "{": the type whose body it opens, or undefined for any other block.
   const frames: Array<Owner | undefined> = [];
   let parenDepth = 0;
   // A type whose name was read and whose body has not opened yet.
-  let pendingType: (Owner & { parenDepth: number; frameDepth: number }) | undefined;
+  let pendingType: { owner: Owner; parenDepth: number; frameDepth: number } | undefined;
 
   const follow = (text: string, from: number, to: number): void => {
     for (let column = from; column < to; column += 1) {
@@ -821,7 +857,7 @@ export function declarationClassNames(filePath: string, content: string, package
           break;
         case "{":
           if (pendingType && pendingType.parenDepth === parenDepth) {
-            frames.push({ className: pendingType.className, topLevelClassName: pendingType.topLevelClassName });
+            frames.push(pendingType.owner);
             pendingType = undefined;
           } else {
             frames.push(undefined);
@@ -862,21 +898,25 @@ export function declarationClassNames(filePath: string, content: string, package
         if (frames.length === 0) {
           const className = `${packagePrefix}${symbol.symbolName}`;
           owner = { className, topLevelClassName: className };
+          if (includeSourceClassName) owner.sourceClassName = className;
         } else {
           const outer = enclosingType();
           owner = outer.className !== undefined
             ? { className: `${outer.className}$${symbol.symbolName}`, topLevelClassName: outer.topLevelClassName }
             : {};
+          if (includeSourceClassName && outer.sourceClassName !== undefined) {
+            owner.sourceClassName = `${outer.sourceClassName}.${symbol.symbolName}`;
+          }
         }
-        pendingType = { ...owner, parenDepth, frameDepth: frames.length };
+        pendingType = { owner, parenDepth, frameDepth: frames.length };
       } else {
-        owner = pendingType ?? (frames.length > 0 ? enclosingType() : {});
+        owner = pendingType?.owner ?? (frames.length > 0 ? enclosingType() : {});
       }
       named.push({
         symbolKind: symbol.symbolKind,
         symbolName: symbol.symbolName,
         line: symbol.line,
-        ...(owner.className !== undefined ? { className: owner.className, topLevelClassName: owner.topLevelClassName } : {})
+        ...owner
       });
     }
     follow(text, column, text.length);
@@ -980,17 +1020,49 @@ function findQualifiedClassMatch(
   className: string,
   binaryNames: boolean
 ): FindClassMatch | undefined {
-  const filePath = resolveClassFilePath(svc, artifactId, className);
-  if (!filePath) return undefined;
+  const classPath = classNameToClassPath(className);
+  let checkedPaths: Set<string> | undefined;
+  if (binaryNames && classPath.includes("$")) {
+    for (const row of exactDollarClassFiles(svc, artifactId, classPath)) {
+      const match = matchQualifiedClassDeclaration(row, className, binaryNames);
+      if (match) return match;
+      (checkedPaths ??= new Set()).add(row.filePath);
+    }
+  }
+  const filePath = resolveClassFilePath(svc, artifactId, className, classPath);
+  if (!filePath || checkedPaths?.has(filePath)) return undefined;
   const row = svc.filesRepo.getFileContent(artifactId, filePath);
-  if (!row) return undefined;
+  return row && matchQualifiedClassDeclaration(row, className, binaryNames);
+}
+
+function matchQualifiedClassDeclaration(row: FileRow, className: string, binaryNames: boolean): FindClassMatch | undefined {
+  const { filePath } = row;
 
   // File lookup can fall back to another same-named type. Verify its package
   // and declaration chain before assigning the caller's qualified name to it.
   const packagePrefix = filePath.slice(0, filePath.lastIndexOf("/") + 1).replaceAll("/", ".");
-  const normalizedClassName = className.replaceAll("$", ".");
+  const normalizedClassName = binaryNames ? className : className.replaceAll("$", ".");
   if (!normalizedClassName.startsWith(packagePrefix)) return undefined;
-  const typeNames = normalizedClassName.slice(packagePrefix.length).split(".");
+  const typeName = normalizedClassName.slice(packagePrefix.length);
+  if (binaryNames && /[.$]/.test(typeName)) {
+    const binaryName = `${packagePrefix}${typeName.replaceAll(".", "$")}`;
+    // Each dot in the type name has to separate two declarations. A dollar
+    // in the binary name can also belong to a declared identifier.
+    const dotPositions = [...typeName.matchAll(/\./g)].map(({ index }) => packagePrefix.length + index);
+    const declared = declarationClassNames(filePath, row.content, packagePrefix, dotPositions.length > 0)
+      .find((entry) => entry.className === binaryName && TYPE_SYMBOL_KINDS.includes(entry.symbolKind) &&
+        dotPositions.every((position) => entry.sourceClassName?.[position] === "."));
+    if (!declared) return undefined;
+    return {
+      qualifiedName: binaryName,
+      filePath,
+      line: declared.line,
+      symbolKind: declared.symbolKind,
+      ...(binaryName !== declared.topLevelClassName ? { nested: true, enclosingClass: declared.topLevelClassName } : {})
+    };
+  }
+
+  const typeNames = typeName.split(".");
   const typeSymbols = extractSymbolsFromSource(filePath, row.content)
     .filter((symbol) => TYPE_SYMBOL_KINDS.includes(symbol.symbolKind));
 
@@ -1025,25 +1097,6 @@ function findQualifiedClassMatch(
       selectedSymbol = child;
       body = children.find((range) => range.declarationLine === child.line)!;
     }
-  }
-
-  if (binaryNames) {
-    // The brace ranges above also count a type declared in a method body as
-    // a child; only a member type has the binary name the chain spells.
-    const binaryName = `${packagePrefix}${typeNames.join("$")}`;
-    if (typeNames.length > 1) {
-      const declared = declarationClassNames(filePath, row.content, packagePrefix).find((entry) =>
-        entry.line === selectedSymbol.line && entry.symbolName === selectedSymbol.symbolName
-      );
-      if (declared?.className !== binaryName) return undefined;
-    }
-    return {
-      qualifiedName: binaryName,
-      filePath,
-      line: selectedSymbol.line,
-      symbolKind: selectedSymbol.symbolKind,
-      ...(typeNames.length > 1 ? { nested: true, enclosingClass: `${packagePrefix}${rootSymbol.symbolName}` } : {})
-    };
   }
 
   return {
@@ -1103,6 +1156,12 @@ export function findClass(svc: SourceService, input: FindClassRequest): FindClas
   // returned a qualifiedName that did not contain the searched token at all —
   // feeding match[0] into get-class-source then fetched the wrong class.
   const candidates: FindClassMatch[] = [];
+  if (binaryNames && className.includes("$")) {
+    // A default-package member has a binary name with no dots. Keep simple
+    // symbol matches too, since a Java identifier can contain dollars.
+    const declared = findQualifiedClassMatch(svc, artifactId, className, binaryNames);
+    if (declared?.nested) candidates.push(declared);
+  }
   const namesByFile = new Map<string, DeclarationClassName[] | undefined>();
   for (const row of result.items) {
     const enclosingQualifiedName = fqnOfRow(row);
@@ -1501,57 +1560,11 @@ export async function getClassSource(
     warnings,
     context: "source lookup"
   });
-  let filePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName);
-  if (!filePath && (await tryNestedJarRedirect(activeLookupClassName))) {
-    filePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName);
-  }
-  if (!filePath && (await tryBinaryFallback())) {
-    activeLookupClassName = await resolveArtifactClassNameForLookup(svc, {
-      className,
-      version,
-      minecraftVersion,
-      sourceMapping: requestedMapping,
-      targetMapping: activeMappingApplied,
-      sourcePriority: input.sourcePriority,
-      gradleUserHome: input.gradleUserHome,
-      warnings,
-      context: "source lookup"
-    });
-    filePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName);
-  }
-  if (!filePath) {
-    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping });
-    throw buildClassSourceNotFoundError(svc, {
-      artifactId: activeArtifactId,
-      requestedArtifactId: artifactId,
-      className,
-      lookupClassName: activeLookupClassName,
-      // The REQUESTED artifact's namespace and quality, matching the artifactId this
-      // error reports. The nested-jar redirect replaces the active values with the
-      // inner jar's, which would otherwise describe an artifact the caller never named.
-      mappingApplied,
-      requestedMapping,
-      qualityFlags,
-      callerSuppliedMapping: input.mapping,
-      nativeDependency: artifactResolver.isDependencyLikeArtifact({ provenance, coordinate }),
-      attemptedBinaryFallback,
-      targetKind: input.target?.kind,
-      targetValue:
-        input.target && "value" in input.target ? input.target.value : undefined,
-      scope: input.scope,
-      projectPath: input.projectPath,
-      version,
-      nestedJars: activeProvenance?.nestedJars
-    });
-  }
-
-  let row = svc.filesRepo.getFileContent(activeArtifactId, filePath);
+  let { filePath: matchedPath, row } = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
   if (!row && (await tryNestedJarRedirect(activeLookupClassName))) {
-    const redirectedFilePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName);
-    if (redirectedFilePath) {
-      filePath = redirectedFilePath;
-      row = svc.filesRepo.getFileContent(activeArtifactId, filePath);
-    }
+    const redirected = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
+    matchedPath = redirected.filePath ?? matchedPath;
+    row = redirected.row;
   }
   if (!row && (await tryBinaryFallback())) {
     activeLookupClassName = await resolveArtifactClassNameForLookup(svc, {
@@ -1565,8 +1578,11 @@ export async function getClassSource(
       warnings,
       context: "source lookup"
     });
-    filePath = resolveClassFilePath(svc, activeArtifactId, activeLookupClassName) ?? filePath;
-    row = svc.filesRepo.getFileContent(activeArtifactId, filePath);
+    const fallback = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
+    row = fallback.filePath === undefined && matchedPath !== undefined
+      ? svc.filesRepo.getFileContent(activeArtifactId, matchedPath)
+      : fallback.row;
+    matchedPath = fallback.filePath ?? matchedPath;
   }
   if (!row) {
     await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping });
@@ -1584,7 +1600,7 @@ export async function getClassSource(
       callerSuppliedMapping: input.mapping,
       nativeDependency: artifactResolver.isDependencyLikeArtifact({ provenance, coordinate }),
       attemptedBinaryFallback,
-      filePath,
+      filePath: matchedPath,
       targetKind: input.target?.kind,
       targetValue:
         input.target && "value" in input.target ? input.target.value : undefined,
@@ -1595,6 +1611,7 @@ export async function getClassSource(
     });
   }
 
+  const { filePath } = row;
   const snippet = buildClassSourceSnippet({
     filePath,
     content: row.content,

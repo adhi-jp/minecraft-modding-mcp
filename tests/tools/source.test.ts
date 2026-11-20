@@ -1447,6 +1447,114 @@ test("source-export names files after the source file read: a dotted nested name
   assert.equal(readFileSync(gson!.path, "utf8"), GSON_TYPES_SOURCE.replace(/\n$/, ""));
 });
 
+test("class-find resolves the declared class identity", async (t) => {
+  const sourceJar = join(root, "class-find-identities-sources.jar");
+  await createJar(sourceJar, {
+    "names/Holder.java": [
+      "package names;",
+      "public class Holder {",
+      "  void method() {",
+      "    class Item {}",
+      "  }",
+      "  public static class Item {}",
+      "}"
+    ].join("\n"),
+    "names/$Owner.java": [
+      "package names;",
+      "public class $Owner {",
+      "  public interface Value$Part {}",
+      "}"
+    ].join("\n"),
+    "names/Part.java": "package names;\npublic class Part {}",
+    "names/A.java": "package names;\npublic class A {\n  public interface $B {}\n}",
+    "names/A$.java": "package names;\npublic class A$ {}",
+    "names/A$B.java": "package names;\npublic class A$B {}",
+    "names/End$.java": "package names;\npublic class End$ {}",
+    "Outer.java": ["public class Outer {", "  public static class Inner {}", "}"].join("\n")
+  });
+  const target = { kind: "jar", jarPath: sourceJar };
+  const cases = [
+    {
+      query: "com.google.gson.internal.$Gson$Types",
+      target: jarTarget(),
+      symbolName: "$Gson$Types",
+      expected: {
+        className: "com.google.gson.internal.$Gson$Types", filePath: "com/google/gson/internal/$Gson$Types.java",
+        line: 3, symbolKind: "class"
+      }
+    },
+    {
+      query: "names.Holder$Item",
+      target,
+      symbolName: "Item",
+      expected: {
+        className: "names.Holder$Item", filePath: "names/Holder.java", line: 6, symbolKind: "class",
+        nested: true, enclosingClass: "names.Holder"
+      }
+    },
+    {
+      query: "Outer$Inner",
+      target,
+      symbolName: "Inner",
+      expected: {
+        className: "Outer$Inner", filePath: "Outer.java", line: 2, symbolKind: "class",
+        nested: true, enclosingClass: "Outer"
+      }
+    },
+    {
+      query: "names.End$",
+      target,
+      symbolName: "End$",
+      expected: { className: "names.End$", filePath: "names/End$.java", line: 2, symbolKind: "class" }
+    },
+    {
+      query: "names.A$B",
+      target,
+      symbolName: "A$B",
+      expected: { className: "names.A$B", filePath: "names/A$B.java", line: 2, symbolKind: "class" }
+    },
+    {
+      query: "names.A.$B",
+      target,
+      symbolName: "$B",
+      expected: {
+        className: "names.A$$B", filePath: "names/A.java", line: 3, symbolKind: "interface",
+        nested: true, enclosingClass: "names.A"
+      }
+    },
+    ...["names.$Owner$Value$Part", "names.$Owner.Value$Part", "Value$Part"].map((query) => ({
+      query,
+      target,
+      symbolName: "Value$Part",
+      expected: {
+        className: "names.$Owner$Value$Part", filePath: "names/$Owner.java", line: 3, symbolKind: "interface",
+        nested: true, enclosingClass: "names.$Owner"
+      }
+    }))
+  ];
+  for (const { query, target, symbolName, expected } of cases) {
+    await t.test(query, async () => {
+      const { envelope } = await catalog("class-find", { target, className: query });
+      assert.equal(envelope.error, undefined, JSON.stringify(envelope));
+      assert.equal(envelope.result!.status, "ok");
+      assert.deepEqual(envelope.result!.classes, [expected]);
+      const readNames = query.includes(".") && query !== expected.className ? [expected.className, query] : [expected.className];
+      const read = await catalog("source-read", { target, classes: readNames, mode: "full" });
+      assert.deepEqual(read.envelope.result!.items!.map((item) => item.status), readNames.map(() => "ok"));
+      for (const item of read.envelope.result!.items!) {
+        const declaration = item.sourceText.split("\n")[expected.line - 1];
+        assert.ok(declaration?.includes(`${expected.symbolKind} ${symbolName} `), declaration);
+      }
+    });
+  }
+  await t.test("a dot cannot replace a dollar in a declared identifier", async () => {
+    for (const className of ["names.$Owner.Value.Part", "names.A.B"]) {
+      const { envelope } = await catalog("class-find", { target, className });
+      assert.equal(envelope.result!.status, "not_found", className);
+    }
+  });
+});
+
 test("a nested class found by class-find under its binary name reads, lists and exports under that name", async () => {
   const fixtureRoot = mkdtempSync(join(root, "nested-names-"));
   const nestedJar = join(fixtureRoot, "nested-lib-1.0.0.jar");
