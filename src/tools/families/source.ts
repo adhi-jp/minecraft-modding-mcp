@@ -421,7 +421,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
           // The vanilla scope decompiles the client jar, which a call that declined decompilation cannot do.
           if (input.allowDecompile !== false) {
             const { target: _target, ...sameRead } = retry;
-            offerVanillaScope(caught, resolvedTarget, followUps, call.tool, sameRead);
+            offerVanillaScope(caught, resolvedTarget, followUps, call.tool, { ...sameRead, ...defined({ mapping }) });
           }
           return failed;
         }
@@ -459,7 +459,8 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
               allowDecompile: input.allowDecompile,
               endLine: input.endLine,
               maxLines: appliedMaxLines(input, mode),
-              maxChars: input.maxChars
+              maxChars: input.maxChars,
+              withProvenance: input.withProvenance || undefined
             })
           },
           reason: `Read the next lines of ${outcome.className}.`
@@ -772,6 +773,8 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
 
     // The index names classes in the artifact's own namespace.
     const indexNamespace = input.mapping === undefined || input.mapping === shared.artifact.mappingApplied;
+    // Each follow-up selects its own artifact, class and page. Keep the rest of the listing as requested.
+    const { target: _target, classes: _classes, cursor: _cursor, ...listing } = input;
     const outcomes = await mapWithConcurrencyLimit(
       input.classes,
       ITEM_CONCURRENCY,
@@ -807,7 +810,9 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
             }
           }
           const failed = failedItem(className, failure, call, followUps);
-          offerVanillaScope(failure, shared.target, followUps, call.tool, { classes: [className], ...defined({ mapping: input.mapping }) });
+          offerVanillaScope(failure, shared.target, followUps, call.tool, {
+            ...listing, classes: [className], ...defined({ mapping })
+          });
           return failed;
         }
       }
@@ -838,14 +843,8 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
           params: {
             target: { kind: "artifact", artifactId: output.artifactId },
             classes: [outcome.className],
-            ...defined({ mapping, memberPattern: input.memberPattern }),
-            access: input.access,
-            includeSynthetic: input.includeSynthetic,
-            includeInherited: input.includeInherited,
-            withDescriptors: input.withDescriptors,
-            withAnnotations: input.withAnnotations,
-            limit: input.limit,
-            detail: input.detail,
+            ...listing,
+            ...defined({ mapping }),
             cursor: output.nextCursor
           },
           reason: `Read the next page of ${outcome.className} members.`

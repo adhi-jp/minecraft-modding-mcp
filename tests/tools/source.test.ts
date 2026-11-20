@@ -551,12 +551,15 @@ test("a class missing from a version target offers the vanilla scope, which hold
   const reason =
     'Client-only classes can be missing from merged split-source indexes; scope "vanilla" decompiles the client jar, which contains them.';
   for (const name of ["source-read", "member-list"]) {
-    const options = name === "source-read" ? { mode: "metadata" } : {};
+    const options = name === "source-read" ? { mode: "metadata" } : {
+      access: "all", includeInherited: true, includeSynthetic: true, memberPattern: "render",
+      withDescriptors: true, withAnnotations: true, limit: 7, detail: "full"
+    };
     for (const projectPath of ["/ws", undefined]) {
       const reply = await injected(name, {
         target: { kind: "version", version: "1.21.10", scope: "merged", ...(projectPath !== undefined ? { projectPath } : {}) },
         classes: [missing],
-        mapping: "mojang",
+        ...(projectPath === undefined ? { mapping: "mojang" } : {}),
         ...options
       }, service);
       assert.equal(reply.result!.items![0]!.status, "not_found", JSON.stringify(reply));
@@ -800,7 +803,8 @@ test("source-read reports a line or character cut in meta.truncation and its con
     target: jarTarget(),
     classes: ["com.example.Widget"],
     mode: "snippet",
-    maxLines: 5
+    maxLines: 5,
+    withProvenance: true
   });
   assert.deepEqual(first.envelope.meta.truncation, [{ field: "items[0].sourceText", limitedBy: "maxLines" }]);
   const next = first.envelope.meta.nextActions?.find((action) => action.tool === "source-read");
@@ -809,6 +813,8 @@ test("source-read reports a line or character cut in meta.truncation and its con
   assert.deepEqual(next.params.classes, ["com.example.Widget"]);
 
   const second = await catalog("source-read", next.params);
+  assert.ok(first.envelope.result!.items![0]!.provenance);
+  assert.deepEqual(second.envelope.result!.items![0]!.provenance, first.envelope.result!.items![0]!.provenance);
   const legacySecond = (await eightX("get-class-source", {
     target: legacyJarTarget(),
     className: "com.example.Widget",
