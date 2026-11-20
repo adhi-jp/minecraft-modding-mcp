@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -614,6 +615,81 @@ test("SourceService validateMixin toolHealth.overallHealthy is false for request
   const single = await runMappingHealthGateCase(root, jarPath, "mojang");
   assert.ok(single?.toolHealth);
   assert.equal(single!.toolHealth!.overallHealthy, false);
+});
+
+test("SourceService validateMixin refuses a config source replaced between its file check and open", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "validate-mixin-replaced-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sourceRoot = join(root, "src", "main", "java");
+  const configPath = join(root, "mod.mixins.json");
+  const sourcePath = join(sourceRoot, "Example.java");
+  const replacementPath = join(sourceRoot, "Example.replacement");
+  await mkdir(sourceRoot, { recursive: true });
+  await writeFile(configPath, JSON.stringify({ mixins: ["Example"] }));
+  // Both files are blank so this test only exercises the input-validation stage.
+  await writeFile(sourcePath, " ");
+  await writeFile(replacementPath, "\n");
+
+  const originalOpen = fs.open;
+  const openMock = t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    if (args[0] === sourcePath) await rename(replacementPath, sourcePath);
+    return originalOpen(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const service = new SourceService(buildTestConfig(root));
+  const output = await service.validateMixin({
+    input: { mode: "config", configPaths: [configPath] },
+    projectPath: root,
+    version: "1.21",
+    mapping: "obfuscated"
+  });
+  assert.equal(output.results[0]?.errorCode, ERROR_CODES.INVALID_INPUT);
+  assert.equal(output.results[0]?.errorDetails?.failedStage, "input-validation");
+  assert.match(output.results[0]?.error ?? "", /changed while it was being checked/);
+});
+
+test("SourceService validateMixin checks source identity when validation starts and accepts in-project symlinks", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "validate-mixin-editor-save-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sourceRoot = join(root, "src", "main", "java");
+  const configPath = join(root, "mod.mixins.json");
+  const sourcePath = join(sourceRoot, "Example.java");
+  const replacementPath = join(sourceRoot, "Example.replacement");
+  await mkdir(sourceRoot, { recursive: true });
+  await writeFile(configPath, JSON.stringify({ mixins: ["Example", "Linked", "Missing"] }));
+  await writeFile(sourcePath, " ");
+  await writeFile(replacementPath, "\n");
+  const generatedRoot = join(root, "..generated");
+  await mkdir(generatedRoot);
+  const generatedSource = join(generatedRoot, "Generated.java");
+  await writeFile(generatedSource, " ");
+  await symlink(generatedSource, join(sourceRoot, "Linked.java"), "file");
+
+  const service = new SourceService(buildTestConfig(root));
+  const validateSingle = service.validateMixinSingle.bind(service);
+  t.mock.method(service, "validateMixinSingle", async (input: Parameters<typeof validateSingle>[0]) => {
+    if (input.sourcePath === sourcePath) await rename(replacementPath, sourcePath);
+    return validateSingle(input);
+  });
+  const output = await service.validateMixin({
+    input: { mode: "config", configPaths: [configPath] },
+    projectPath: root,
+    version: "1.21",
+    mapping: "obfuscated"
+  });
+
+  assert.deepEqual(output.results.slice(0, 2).map((result) => result.error), [
+    "source must be non-empty.",
+    "source must be non-empty."
+  ]);
+  assert.match(output.results[2]?.error ?? "", /^Could not read sourcePath .*Missing\.java.*ENOENT/);
 });
 
 test("SourceService validateMixin project mode does not follow symbolic links back into the project", { timeout: 15000 }, async (t) => {

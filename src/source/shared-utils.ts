@@ -1,4 +1,6 @@
-import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, open, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { ERROR_CODES, createError } from "../errors.js";
@@ -10,6 +12,75 @@ import type { SourceMapping } from "../types.js";
  * and skip directories that cannot be read instead of throwing.
  */
 export const PROJECT_TREE_GLOB_OPTIONS = { followSymbolicLinks: false, suppressErrors: true } as const;
+
+type FileRefusal = (reason: string) => Error;
+type FileSizeLimit = { bytes: number; reason: string };
+
+export function isInsideDirectory(root: string, filePath: string): boolean {
+  const fromRoot = relative(root, filePath);
+  return fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
+}
+
+/** Check a project-controlled file name without opening the file. */
+export async function checkContainedProjectFile(
+  projectPath: string,
+  filePath: string,
+  refuse: FileRefusal,
+  limit?: FileSizeLimit
+) {
+  const root = resolve(projectPath);
+  if (!isInsideDirectory(root, resolve(filePath))) throw refuse("it is outside the project directory");
+  const [realRoot, realFile] = await Promise.all([realpath(root), realpath(filePath)]);
+  if (!isInsideDirectory(realRoot, realFile)) throw refuse("it is outside the project directory");
+  const stats = await stat(realFile, { bigint: true });
+  if (!stats.isFile()) throw refuse("it is not a regular file");
+  if (limit && stats.size > BigInt(limit.bytes)) throw refuse(limit.reason);
+  return { root, filePath, realRoot, realFile, stats, limit };
+}
+
+/** Read through the same handle whose type, identity and location were checked. */
+export async function readContainedProjectFile(
+  file: Awaited<ReturnType<typeof checkContainedProjectFile>>,
+  refuse: FileRefusal
+): Promise<string> {
+  const { root, filePath, realRoot, realFile, stats, limit } = file;
+  // Open the resolved target of an accepted in-project symlink. A substituted
+  // leaf symlink is refused where supported, and a FIFO cannot block open.
+  const handle = await open(realFile, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const currentRoot = await realpath(root);
+    const currentFile = await realpath(filePath);
+    if (currentRoot !== realRoot || currentFile !== realFile) {
+      throw refuse("it changed while it was being checked");
+    }
+    const current = await stat(currentFile, { bigint: true });
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino
+      || opened.dev !== current.dev || opened.ino !== current.ino) {
+      throw refuse("it changed while it was being checked");
+    }
+    if (!limit) return await handle.readFile("utf8");
+    if (opened.size > BigInt(limit.bytes)) throw refuse(limit.reason);
+
+    // Read at most one byte beyond the cap to detect growth after the stat.
+    const maxRead = limit.bytes + 1;
+    let buffer = Buffer.allocUnsafe(Math.min(maxRead, Math.max(4096, Number(opened.size) + 1)));
+    let length = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+      if (bytesRead === 0) return buffer.toString("utf8", 0, length);
+      length += bytesRead;
+      if (length > limit.bytes) throw refuse(limit.reason);
+      if (length === buffer.length) {
+        const next = Buffer.allocUnsafe(Math.min(maxRead, buffer.length * 2));
+        buffer.copy(next);
+        buffer = next;
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+}
 
 /** Converts a `.java` source path (pkg/Outer.java) to its dotted class name (pkg.Outer). */
 export function sourcePathToFqcn(filePath: string): string {

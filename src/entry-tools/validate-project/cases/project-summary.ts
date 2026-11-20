@@ -1,10 +1,8 @@
-import { constants, type Stats } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
 import { mapWithConcurrencyLimit } from "../../../concurrency.js";
 import { buildEntryToolResult, createSummarySubject, type DetailLevel } from "../../response-contract.js";
 import { ERROR_CODES, createError, isAppError, type AppError } from "../../../errors.js";
 import type { StageEmitter } from "../../../stage-emitter.js";
+import { checkContainedProjectFile, readContainedProjectFile } from "../../../source/shared-utils.js";
 import type { ValidateProjectInput } from "../../validate-project-service.js";
 import { buildEarlyTasksForBlocked, buildFullTaskStatusReport, type ValidateProjectDeps } from "../internal.js";
 
@@ -28,14 +26,9 @@ async function safeEmit(
 }
 
 /** Largest access widener or transformer a project's descriptors may name; real ones are a few KiB. */
-const DISCOVERED_FILE_MAX_BYTES = 1024 * 1024;
+const DISCOVERED_FILE_LIMIT = { bytes: 1024 * 1024, reason: "it is larger than 1 MiB" };
 
 type DiscoveredFileKind = "access widener" | "access transformer";
-
-function isInside(root: string, path: string): boolean {
-  const fromRoot = relative(root, path);
-  return fromRoot === "" || (!fromRoot.startsWith("..") && !isAbsolute(fromRoot));
-}
 
 function refusal(kind: DiscoveredFileKind, filePath: string, reason: string): AppError {
   return createError({
@@ -57,18 +50,8 @@ export async function checkDiscoveredProjectFile(
   projectPath: string,
   filePath: string,
   kind: DiscoveredFileKind
-): Promise<{ realFile: string; stats: Stats }> {
-  const root = resolve(projectPath);
-  // Checked before any file system call, so the answer for a path outside the
-  // project does not depend on whether something exists there.
-  if (!isInside(root, resolve(filePath))) throw refusal(kind, filePath, "it is outside the project directory");
-  const realRoot = await realpath(root).catch(() => root);
-  const realFile = await realpath(filePath);
-  if (!isInside(realRoot, realFile)) throw refusal(kind, filePath, "it is outside the project directory");
-  const stats = await stat(realFile);
-  if (!stats.isFile()) throw refusal(kind, filePath, "it is not a regular file");
-  if (stats.size > DISCOVERED_FILE_MAX_BYTES) throw refusal(kind, filePath, "it is larger than 1 MiB");
-  return { realFile, stats };
+) {
+  return checkContainedProjectFile(projectPath, filePath, (reason) => refusal(kind, filePath, reason), DISCOVERED_FILE_LIMIT);
 }
 
 /** Reads a discovered access file that passes {@link checkDiscoveredProjectFile}. */
@@ -77,20 +60,8 @@ export async function readDiscoveredProjectFile(
   filePath: string,
   kind: DiscoveredFileKind
 ): Promise<string> {
-  const { realFile, stats: before } = await checkDiscoveredProjectFile(projectPath, filePath, kind);
-  // The checks are repeated on the opened handle so a file swapped after
-  // them is not read; O_NONBLOCK keeps a swapped-in FIFO from blocking open.
-  const handle = await open(realFile, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  try {
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
-      throw refusal(kind, filePath, "it changed while it was being checked");
-    }
-    if (opened.size > DISCOVERED_FILE_MAX_BYTES) throw refusal(kind, filePath, "it is larger than 1 MiB");
-    return await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
+  const file = await checkDiscoveredProjectFile(projectPath, filePath, kind);
+  return readContainedProjectFile(file, (reason) => refusal(kind, filePath, reason));
 }
 
 const DISCOVER_KIND_LABELS = [

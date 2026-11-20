@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import fs, { appendFile, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
+import { readDiscoveredProjectFile } from "../../../src/entry-tools/validate-project/cases/project-summary.ts";
 import { ValidateProjectService } from "../../../src/entry-tools/validate-project-service.ts";
 
 // validate-project task=access-widener publishes output.issues, a
@@ -104,6 +109,37 @@ test("ValidateProjectService access-widener issues block appears under include:[
 
   assert.equal(Array.isArray(result.issues), true);
   assert.equal((result.issues as Array<Record<string, unknown>>).length, 1);
+});
+
+test("discovered access widener reads stop at the byte cap if the file grows after checking its size", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "validate-project-widener-growth-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const awPath = join(root, "demo.accesswidener");
+  await writeFile(awPath, "accessWidener v2 named\n");
+
+  const originalOpen = fs.open;
+  const openMock = t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    const handle = await originalOpen(...args);
+    if (args[0] === awPath) {
+      const originalStat = handle.stat.bind(handle);
+      t.mock.method(handle, "stat", async (...statArgs: Parameters<typeof handle.stat>) => {
+        const stats = await originalStat(...statArgs);
+        await appendFile(awPath, Buffer.alloc(1024 * 1024, 0x20));
+        return stats;
+      }, { times: 1 });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  await assert.rejects(readDiscoveredProjectFile(root, awPath, "access widener"), {
+    code: "ERR_INVALID_INPUT",
+    message: `The access widener "${awPath}" was not read because it is larger than 1 MiB.`
+  });
 });
 
 test("ValidateProjectService project-summary counts a classTweaker file as a processing error, not an invalid access widener", async () => {
