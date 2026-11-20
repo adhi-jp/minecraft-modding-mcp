@@ -1,3 +1,4 @@
+import type { EventEmitter } from "node:events";
 import type { Readable } from "node:stream";
 
 import * as yauzl from "yauzl";
@@ -38,6 +39,7 @@ export interface ZipFile {
   removeListener(event: "entry", listener: (entry: ZipEntry) => void): this;
   removeListener(event: "end", listener: () => void): this;
   removeListener(event: "error", listener: (error: Error) => void): this;
+  removeListener(event: "close", listener: () => void): this;
   openReadStream(
     entry: ZipEntry,
     callback: (error: Error | null, stream: Readable | null) => void
@@ -625,6 +627,7 @@ function readEntryStreamPrefix(
         }
       });
       stream.once("error", (streamError: Error) => {
+        stream.destroy();
         if (settled) return;
         settled = true;
         reject(
@@ -649,6 +652,27 @@ export interface JarEntryReader {
    * stream has ended, and asynchronously; the promise settles when it has.
    */
   close(): Promise<void>;
+}
+
+function closeIndexedZipFile(zipFile: ZipFile): Promise<void> {
+  // yauzl forwards its reader's close event but suppresses subsequent error
+  // events after a failed directory walk. Observe the reader's own events so
+  // a close failure also settles the wait.
+  const { reader } = zipFile as ZipFile & { reader?: Pick<EventEmitter, "once" | "removeListener"> };
+  const events = reader ?? zipFile;
+  return new Promise<void>((resolve) => {
+    const onZipError = (): void => {};
+    const finish = (): void => {
+      events.removeListener("close", finish);
+      events.removeListener("error", finish);
+      zipFile.removeListener("error", onZipError);
+      resolve();
+    };
+    zipFile.once("error", onZipError);
+    events.once("close", finish);
+    events.once("error", finish);
+    zipFile.close();
+  });
 }
 
 /**
@@ -680,7 +704,7 @@ export async function createJarEntryReader(jarPath: string): Promise<JarEntryRea
       }
     }
   } catch (error) {
-    zipFile.close();
+    await closeIndexedZipFile(zipFile).catch(() => undefined);
     throw error;
   }
 
@@ -694,15 +718,7 @@ export async function createJarEntryReader(jarPath: string): Promise<JarEntryRea
       return readEntryStream(zipFile, entry, jarPath);
     },
     close(): Promise<void> {
-      if (closing === undefined) {
-        closing = new Promise<void>((resolve) => {
-          zipFile.once("close", resolve);
-          // A failed close(2) is reported as an error instead; nothing is left to wait for.
-          zipFile.once("error", () => resolve());
-        });
-        zipFile.close();
-      }
-      return closing;
+      return closing ??= closeIndexedZipFile(zipFile);
     }
   };
 }

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
+
+import * as yauzl from "yauzl";
 
 import {
   __getOpenZipHandleCount,
@@ -20,6 +22,7 @@ import {
   listJavaEntries,
   openZipFile,
   readJarEntryAsBuffer,
+  readJarEntryCapped,
   readJarEntryAsUtf8,
   type ZipFile
 } from "../../src/source-jar-reader.ts";
@@ -605,4 +608,44 @@ test("a jar entry reader still releases its file handle after an entry fails mid
   await assert.rejects(reader.getEntryBuffer("big.bin"), /invalid block type/);
   await reader.close();
   assert.equal(__getOpenZipHandleCount(), 0);
+});
+
+test("a jar entry reader waits for the file handle to close after the directory walk fails", { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-failed-directory-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  await createJar(jarPath, { "a.txt": "alpha" });
+  const failure = new Error("Could not read the directory.");
+  t.mock.method(yauzl.ZipFile.prototype, "readEntry", function (this: yauzl.ZipFile) {
+    this.emittedError = true;
+    this.emit("error", failure);
+  });
+
+  await assert.rejects(createJarEntryReader(jarPath), (error) => error === failure);
+  assert.equal(__getOpenZipHandleCount(), 0);
+});
+
+test("a capped jar entry read destroys its stream after a read error", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-capped-error-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  await createJar(jarPath, { "a.txt": "alpha" });
+  const stream = new Readable({
+    read() {
+      this.emit("error", new Error("entry read failed"));
+    }
+  });
+  let jarClosed: Promise<unknown> | undefined;
+  t.mock.method(yauzl.ZipFile.prototype, "openReadStream", function (
+    this: yauzl.ZipFile,
+    _entry: yauzl.Entry,
+    callback: (error: Error | null, stream: Readable) => void
+  ) {
+    jarClosed = once(this, "close");
+    callback(null, stream);
+  });
+
+  await assert.rejects(readJarEntryCapped(jarPath, "a.txt", 4), /entry read failed/);
+  await jarClosed;
+  assert.equal(stream.destroyed, true);
 });
