@@ -1,11 +1,7 @@
 # Release CHANGELOG gate.
 #
-# Separate from ci.yml on purpose. ci.yml covers the gate's own sources — `scripts/**` and
-# `.github/workflows/**` — so changing the policy module runs the contract tests. What it
-# does not cover, and must not, is a CHANGELOG.md or AGENTS.md edit: running the full suite
-# and coverage for a documentation-only commit would be the wrong trade. This workflow
-# carries only the gate for those commits: no pnpm install, no build, no tests, seconds per
-# run. A release cut touches package.json and CHANGELOG.md, so it reaches both.
+# A policy-only change to AGENTS.md runs this dependency-free check on release notes.
+# Changes to CHANGELOG.md also trigger the full CI suite.
 name: Changelog gate
 on:
   push:
