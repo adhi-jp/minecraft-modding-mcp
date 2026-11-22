@@ -42,7 +42,9 @@ stdio で動作し、Claude Desktop、Claude Code、VS Code、Codex CLI、Gemini
 npx -y @adhisang/minecraft-modding-mcp
 ```
 
-各 MCP クライアント設定でも同じコマンドを使います。環境によって自動 JAR ダウンロードがブロックされる場合は、その設定内で `MCP_VINEFLOWER_JAR_PATH` と `MCP_TINY_REMAPPER_JAR_PATH` を指定してください。
+各 MCP クライアント設定でも同じコマンドを使います。サーバーは既定の Vineflower と Tiny Remapper の JAR を実行する前に、SHA-256 で検証します。キャッシュ内の JAR が検証に失敗した場合は再ダウンロードを試み、検証に通った JAR でのみ置き換えます。検証に失敗した JAR は実行しません。
+
+自動ダウンロードがブロックされる場合は、クライアント設定で `MCP_VINEFLOWER_JAR_PATH` と `MCP_TINY_REMAPPER_JAR_PATH` を指定してください。ローカルパスや既定以外のバージョンを指定する場合は、JAR の整合性を別途確認してください。詳細は [Decompilation and Remapping](tool-reference.md#decompilation-and-remapping) を参照してください。
 
 ### クライアント設定
 

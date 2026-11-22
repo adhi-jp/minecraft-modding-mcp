@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
-import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
 import { resolveTinyRemapperJar } from "../../src/tiny-remapper-resolver.ts";
+import { withEnv } from "../helpers/env.ts";
 
 function makeTempDir(): string {
   const dir = join(tmpdir(), `mcp-test-remapper-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -46,21 +47,61 @@ test("resolveTinyRemapperJar throws INVALID_INPUT when the override path does no
   }
 });
 
-test("resolveTinyRemapperJar returns cached jar when it exists", async () => {
+test("resolveTinyRemapperJar returns a cached nondefault JAR without download", async () => {
   const tempDir = makeTempDir();
   try {
     const resourcesDir = join(tempDir, "resources");
     mkdirSync(resourcesDir, { recursive: true });
 
-    const version = process.env.MCP_TINY_REMAPPER_VERSION ?? "0.10.3";
-    const cachedPath = join(resourcesDir, `tiny-remapper-${version}-fat.jar`);
+    const cachedPath = join(resourcesDir, "tiny-remapper-0.10.2-fat.jar");
     writeFileSync(cachedPath, "fake cached jar");
 
-    const result = await resolveTinyRemapperJar(tempDir, undefined);
+    const result = await withEnv({ MCP_TINY_REMAPPER_VERSION: "0.10.2" }, () =>
+      resolveTinyRemapperJar(tempDir, undefined, async () => { throw new Error("unexpected download"); })
+    );
     assert.equal(result, cachedPath);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("resolveTinyRemapperJar refuses to cache a default download with the wrong SHA-256", async (t) => {
+  const root = makeTempDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fetchFn: typeof fetch = async () => new Response("wrong bytes");
+
+  await withEnv({ MCP_TINY_REMAPPER_VERSION: undefined }, () =>
+    assert.rejects(() => resolveTinyRemapperJar(root, undefined, fetchFn), {
+      code: ERROR_CODES.REMAPPER_UNAVAILABLE,
+      message: /SHA-256/
+    })
+  );
+  assert.equal(existsSync(join(root, "resources", "tiny-remapper-0.10.3-fat.jar")), false);
+});
+
+test("resolveTinyRemapperJar checks the cache for the explicitly selected default version", async (t) => {
+  const root = makeTempDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const resourcesDir = join(root, "resources");
+  const cached = join(resourcesDir, "tiny-remapper-0.10.3-fat.jar");
+  mkdirSync(resourcesDir);
+  writeFileSync(cached, "wrong cached bytes");
+  let requests = 0;
+  const fetchFn: typeof fetch = async () => {
+    requests += 1;
+    return new Response("wrong replacement bytes");
+  };
+
+  await withEnv({ MCP_TINY_REMAPPER_VERSION: "0.10.3" }, async () => {
+    await Promise.all([1, 2].map(() =>
+      assert.rejects(() => resolveTinyRemapperJar(root, undefined, fetchFn), {
+        code: ERROR_CODES.REMAPPER_UNAVAILABLE,
+        message: /SHA-256/
+      })
+    ));
+  });
+  assert.equal(requests, 1);
+  assert.equal(readFileSync(cached, "utf8"), "wrong cached bytes");
 });
 
 test("resolveTinyRemapperJar throws REMAPPER_UNAVAILABLE on download failure", async () => {
@@ -87,13 +128,10 @@ test("resolveTinyRemapperJar deduplicates concurrent downloads", async () => {
     const resourcesDir = join(tempDir, "resources");
     mkdirSync(resourcesDir, { recursive: true });
 
-    const version = process.env.MCP_TINY_REMAPPER_VERSION ?? "0.10.3";
-    const expectedPath = join(resourcesDir, `tiny-remapper-${version}-fat.jar`);
+    const expectedPath = join(resourcesDir, "tiny-remapper-0.10.2-fat.jar");
 
     const mockFetch = (async () => {
       fetchCount++;
-      // Simulate a successful download by writing the file
-      writeFileSync(expectedPath, "downloaded jar");
       return new Response("jar content", {
         status: 200,
         headers: { "content-length": "11" }
@@ -101,10 +139,12 @@ test("resolveTinyRemapperJar deduplicates concurrent downloads", async () => {
     }) as unknown as typeof fetch;
 
     // Launch two concurrent resolutions
-    const [result1, result2] = await Promise.all([
-      resolveTinyRemapperJar(tempDir, undefined, mockFetch),
-      resolveTinyRemapperJar(tempDir, undefined, mockFetch)
-    ]);
+    const [result1, result2] = await withEnv({ MCP_TINY_REMAPPER_VERSION: "0.10.2" }, () =>
+      Promise.all([
+        resolveTinyRemapperJar(tempDir, undefined, mockFetch),
+        resolveTinyRemapperJar(tempDir, undefined, mockFetch)
+      ])
+    );
 
     // Both should succeed
     assert.ok(existsSync(result1));

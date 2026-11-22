@@ -62,6 +62,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- Decompilation and remapping verify cached and newly downloaded JARs for the default Vineflower and Tiny Remapper versions against fixed SHA-256 digests. A cached JAR that fails verification is replaced only by a verified download. The server refuses to execute a JAR that fails the check. Verify JARs independently when supplying a local path or choosing a different version.
 - `mod-inspect` and the 8.x tools that read mod metadata use an updated TOML parser. It avoids excessive parsing time in Forge and NeoForge metadata files with many keys and can read metadata after long runs of comments.
 - `class-find` resolves declared names containing literal dollar signs, including `com.google.gson.internal.$Gson$Types`, and nested classes in the default package. A local class with the same name as a member class no longer hides the member.
 - A `source-read` continuation keeps `withProvenance`. The vanilla-scope retry for `source-read` and `member-list` keeps the class namespace, and `member-list` also keeps the requested member filters, output detail and page size.

@@ -53,7 +53,9 @@ Start the server locally:
 npx -y @adhisang/minecraft-modding-mcp
 ```
 
-Use this same command in MCP client configs. If automatic JAR downloads are blocked in your environment, set `MCP_VINEFLOWER_JAR_PATH` and `MCP_TINY_REMAPPER_JAR_PATH` there.
+Use this same command in MCP client configs. Before running the default Vineflower and Tiny Remapper JARs, the server checks their SHA-256 digests. If a cached copy fails verification, the server tries to download a verified replacement. It refuses to run a JAR that fails the check.
+
+If automatic JAR downloads are blocked, set `MCP_VINEFLOWER_JAR_PATH` and `MCP_TINY_REMAPPER_JAR_PATH` in your client config. Verify the JARs independently when you supply local paths or select different versions. See [Decompilation and Remapping](docs/tool-reference.md#decompilation-and-remapping).
 
 ### Client Setup
 

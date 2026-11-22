@@ -3,9 +3,10 @@ import { join } from "node:path";
 
 import { createError, ERROR_CODES } from "./errors.js";
 import { log } from "./logger.js";
-import { downloadToCache } from "./repo-downloader.js";
+import { cachedFileMatchesSha256, downloadToCache } from "./repo-downloader.js";
 
 const DEFAULT_VERSION = "0.10.3";
+const DEFAULT_SHA256 = "95cd1d91d13535d9a8fddfe81d07f19246ab7589fd39e55227441f8475a6713c";
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 
 const inflightDownloads = new Map<string, Promise<string>>();
@@ -42,31 +43,34 @@ export async function resolveTinyRemapperJar(
   const version = process.env.MCP_TINY_REMAPPER_VERSION ?? DEFAULT_VERSION;
   const cached = tinyRemapperCachePath(cacheDir, version);
 
-  // 2. Already cached
-  if (existsSync(cached)) {
-    return cached;
-  }
-
-  // 3. Download with per-target lock
+  // Verify the cache and any replacement once for callers sharing this path.
   const inflight = inflightDownloads.get(cached);
   if (inflight) {
     return inflight;
   }
 
-  const downloadPromise = downloadTinyRemapper(version, cached, fetchFn);
-  inflightDownloads.set(cached, downloadPromise);
+  const resolution = resolveCachedTinyRemapper(version, cached, fetchFn);
+  inflightDownloads.set(cached, resolution);
   try {
-    return await downloadPromise;
+    return await resolution;
   } finally {
     inflightDownloads.delete(cached);
   }
 }
 
-async function downloadTinyRemapper(
+async function resolveCachedTinyRemapper(
   version: string,
   destination: string,
   fetchFn?: typeof fetch
 ): Promise<string> {
+  const expectedSha256 = version === DEFAULT_VERSION ? DEFAULT_SHA256 : undefined;
+  const cacheHit = expectedSha256 === undefined
+    ? existsSync(destination)
+    : await cachedFileMatchesSha256(destination, expectedSha256);
+  if (cacheHit) {
+    return destination;
+  }
+
   const url = tinyRemapperDownloadUrl(version);
 
   log("info", "tiny-remapper.download.start", { version, url });
@@ -74,13 +78,16 @@ async function downloadTinyRemapper(
   const result = await downloadToCache(url, destination, {
     timeoutMs: DOWNLOAD_TIMEOUT_MS,
     retries: 2,
+    expectedSha256,
     ...(fetchFn ? { fetchFn } : {})
   });
 
   if (!result.ok || !result.path) {
     throw createError({
       code: ERROR_CODES.REMAPPER_UNAVAILABLE,
-      message: `Failed to download tiny-remapper ${version} from Fabric Maven.`,
+      message: result.checksumMismatch
+        ? `tiny-remapper ${version} download failed SHA-256 verification.`
+        : `Failed to download tiny-remapper ${version} from Fabric Maven.`,
       details: { version, url, statusCode: result.statusCode }
     });
   }

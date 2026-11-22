@@ -10,6 +10,7 @@ import {
   unlinkSync,
   writeFileSync
 } from "node:fs";
+import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
@@ -50,6 +51,8 @@ export interface DownloadResult {
    * observe it.
    */
   notModified?: boolean;
+  /** True when a nonempty response failed SHA-256 verification. No bytes were published. */
+  checksumMismatch?: boolean;
   etag?: string;
   lastModified?: string;
   contentLength?: number;
@@ -84,6 +87,8 @@ interface DownloadOptions {
    * retried.
    */
   maxBytes?: number;
+  /** Verify the temporary file against this SHA-256 before replacing the cache entry. */
+  expectedSha256?: string;
 }
 
 /**
@@ -688,6 +693,21 @@ export async function digestFile(filePath: string): Promise<{ contentSha256: str
   return { contentSha256: hash.digest("hex"), contentLength };
 }
 
+/** Verify a cached file against a pinned SHA-256, treating an absent file as a cache miss. */
+export async function cachedFileMatchesSha256(filePath: string, expectedSha256: string): Promise<boolean> {
+  try {
+    if (!(await stat(filePath)).isFile()) {
+      return false;
+    }
+    return (await digestFile(filePath)).contentSha256 === expectedSha256;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
 /** The identity of the bytes at `filePath`: their digest, and the stat that pins it to them. */
 type FileIdentity = Pick<DownloadSidecar, "contentSha256" | "contentLength" | "contentMtimeMs">;
 
@@ -1096,7 +1116,7 @@ function cachedByteCount(filePath: string): number {
 export async function resolveCachedDownload(
   url: string,
   destinationPath: string,
-  options: Omit<DownloadOptions, "requestHeaders"> & { freshness: CacheFreshness }
+  options: Omit<DownloadOptions, "requestHeaders" | "expectedSha256"> & { freshness: CacheFreshness }
 ): Promise<CachedDownloadResult> {
   requireHttpUrl(url);
 
@@ -1541,14 +1561,13 @@ export async function downloadToCache(
         }
 
         const contentLength = statSync(tempPath).size;
+        const checksumMismatch = contentLength > 0 &&
+          opts.expectedSha256 !== undefined &&
+          (await digestFile(tempPath)).contentSha256 !== opts.expectedSha256;
 
-        // A 200 with no body is a failed transfer that happened to answer
-        // success. Renaming it onto `destinationPath` before this is known would
-        // overwrite any good bytes already cached there - the caller's
-        // stale-if-error fallback below only has bytes to fall back to if this
-        // leg never destroys them. Report it exactly like any other failed leg
-        // instead: no `path`, `ok: false`, temp file discarded.
-        if (contentLength === 0) {
+        // Preserve any existing cache entry when an empty body or a checksum
+        // mismatch makes the response unusable.
+        if (contentLength === 0 || checksumMismatch) {
           try {
             unlinkSync(tempPath);
           } catch {
@@ -1559,7 +1578,8 @@ export async function downloadToCache(
             statusCode: status,
             etag: response.headers.get("etag") ?? undefined,
             lastModified: response.headers.get("last-modified") ?? undefined,
-            contentLength: 0
+            contentLength,
+            ...(checksumMismatch ? { checksumMismatch: true } : {})
           };
         }
 

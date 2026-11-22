@@ -110,6 +110,45 @@ test("downloadToCache returns not-found metadata for 404", async () => {
   assert.equal(result.statusCode, 404);
 });
 
+test("downloadToCache publishes bytes matching the expected SHA-256", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "downloader-checksum-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = join(root, "checked.jar");
+  const bytes = "verified bytes";
+
+  const result = await downloadToCache("https://repo.example.com/checked.jar", destination, {
+    fetchFn: async () => new Response(bytes),
+    expectedSha256: sha256Of(bytes)
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.path, destination);
+  assert.equal(await readFile(destination, "utf8"), bytes);
+});
+
+test("downloadToCache discards a checksum mismatch without overwriting or retrying", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "downloader-invalid-checksum-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = join(root, "checked.jar");
+  await writeFile(destination, "prior bytes");
+  let requests = 0;
+
+  const result = await downloadToCache("https://repo.example.com/checked.jar", destination, {
+    fetchFn: async () => {
+      requests += 1;
+      return new Response("incorrect bytes");
+    },
+    expectedSha256: sha256Of("verified bytes")
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.checksumMismatch, true);
+  assert.equal(result.path, undefined);
+  assert.equal(requests, 1);
+  assert.equal(await readFile(destination, "utf8"), "prior bytes");
+  assert.deepEqual(await readdir(root), ["checked.jar"]);
+});
+
 test("defaultDownloadPath is deterministic for the same URL", () => {
   const left = defaultDownloadPath("/tmp/cache", "https://repo.example.com/a.jar");
   const right = defaultDownloadPath("/tmp/cache", "https://repo.example.com/a.jar");

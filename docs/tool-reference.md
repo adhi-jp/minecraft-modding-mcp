@@ -1397,6 +1397,10 @@ Whether a cached jar is re-checked depends on the coordinate's **version**, not 
 | `MCP_REMAP_MAX_MEMORY_MB` | `4096` | Maximum JVM heap for remap operations |
 | `MCP_DECOMPILE_MAX_MEMORY_MB` | `4096` | Maximum JVM heap for Vineflower decompile operations |
 
+The server verifies cached and newly downloaded JARs for the default Vineflower and Tiny Remapper versions against fixed SHA-256 digests. If a cached JAR fails verification, the server downloads a replacement and caches it only after verification succeeds. A downloaded JAR that fails verification is rejected before Java runs it. For a local JAR path override or a different version selected through `MCP_VINEFLOWER_VERSION` or `MCP_TINY_REMAPPER_VERSION`, verify the JAR independently.
+
+Certain invalid class files can exhaust the remap JVM heap in the ASM bytecode reader bundled with the default Tiny Remapper. `MCP_REMAP_MAX_MEMORY_MB` limits the heap and `MCP_REMAP_TIMEOUT_MS` limits each remap invocation. To use a patched bytecode reader, set `MCP_TINY_REMAPPER_JAR_PATH` to a trusted, compatible fat JAR with the relevant ASM fixes. [Tiny Remapper dependencies](https://maven.fabricmc.net/net/fabricmc/tiny-remapper/0.10.3/tiny-remapper-0.10.3.pom) · [ASM release notes](https://asm.ow2.io/versions.html)
+
 ### NBT Limits
 
 | Variable | Default | Description |
