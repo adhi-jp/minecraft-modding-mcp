@@ -123,6 +123,8 @@ test("analyzeModJar detects Forge mod from META-INF/mods.toml", async () => {
   const root = await mkdtemp(join(tmpdir(), "mod-forge-"));
   const jarPath = join(root, "forge-example.jar");
   const modsToml = `
+# Loader settings
+# A version range is required for the loader.
 modLoader = "javafml"
 loaderVersion = "[40,)"
 
@@ -139,7 +141,7 @@ versionRange = "[40,)"
 
 [[dependencies.forgemod]]
 modId = "optionallib"
-mandatory = false
+mandatory = false # The mod still loads without this library.
 versionRange = "[1.0,)"
 `;
   await createJar(jarPath, {
@@ -156,6 +158,7 @@ versionRange = "[1.0,)"
   assert.equal(result.modId, "forgemod");
   assert.equal(result.modName, "Forge Mod");
   assert.equal(result.modVersion, "3.0.0");
+  assert.equal(result.description, "A forge mod");
   assert.equal(result.classCount, 3);
   assert.deepEqual(result.accessTransformers, ["META-INF/accesstransformer.cfg"]);
 

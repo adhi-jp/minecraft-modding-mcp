@@ -62,6 +62,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `mod-inspect` and the 8.x tools that read mod metadata use an updated TOML parser. It avoids excessive parsing time in Forge and NeoForge metadata files with many keys and can read metadata after long runs of comments.
 - `class-find` resolves declared names containing literal dollar signs, including `com.google.gson.internal.$Gson$Types`, and nested classes in the default package. A local class with the same name as a member class no longer hides the member.
 - A `source-read` continuation keeps `withProvenance`. The vanilla-scope retry for `source-read` and `member-list` keeps the class namespace, and `member-list` also keeps the requested member filters, output detail and page size.
 - `class-diff` reports an error when a jar lists the class but its bytecode cannot be read. `symbol-trace` marks that version `unresolved` and leaves it out of `missingBetween`. `member-list` uses indexed source as a fallback or reports `unavailable` when the bytecode cannot be read. These checks also apply to the corresponding 8.x aliases.
