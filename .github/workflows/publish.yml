@@ -5,55 +5,112 @@ on:
     tags:
       - "v*"
 
-permissions:
-  id-token: write
-  contents: read
+permissions: {}
 
 jobs:
-  publish:
+  prepare:
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.package.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: pnpm/action-setup@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          version: 10.30.1
+          fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - name: Verify the tagged commit is on origin/main
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "The tagged commit must be reachable from origin/main" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
-          cache: pnpm
-          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
-      # A release section promoted verbatim from a work log must not reach npm. Fail-closed
-      # and dependency-free, so it runs before anything is installed, built or published.
+      - name: Verify the pushed tag matches the package version
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "v$PKG_VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $PKG_VERSION" >&2
+            exit 1
+          fi
+
       - name: Audit the released CHANGELOG section
         run: node scripts/check-changelog.mjs
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 10.34.9
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm test
       - run: pnpm build
 
-      - name: Verify the pushed tag matches the package version
+      - name: Pack the clean build
         run: |
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match package.json version $PKG_VERSION" >&2
-            exit 1
-          fi
+          pack_dir="$(mktemp -d "$RUNNER_TEMP/npm-pack.XXXXXX")"
+          npm pack --ignore-scripts --pack-destination "$pack_dir"
+          set -- "$pack_dir"/*.tgz
+          test "$#" -eq 1
+          mv -- "$1" "$RUNNER_TEMP/package.tgz"
 
-      - name: Resolve the npm dist-tag
-        id: disttag
+      - name: Upload the package tarball
+        id: package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package.tgz
+          path: ${{ runner.temp }}/package.tgz
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-26.04
+    permissions:
+      id-token: write
+    steps:
+      # This Node release bundles npm 11 with trusted publishing support.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download the prepared tarball
+        if: ${{ needs.prepare.outputs.artifact-id != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact-id }}
+          path: ${{ runner.temp }}/npm-release
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Verify the package artifact and resolve the npm dist-tag
+        id: artifact
+        shell: bash
         run: |
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          case "$PKG_VERSION" in
-            *-*) echo "tag=rc" >> "$GITHUB_OUTPUT" ;;
-            *)   echo "tag=latest" >> "$GITHUB_OUTPUT" ;;
-          esac
+          tar -xOzf "$RUNNER_TEMP/npm-release/package.tgz" package/package.json | node -e '
+            const { appendFileSync, readFileSync } = require("node:fs");
+            const { name, version, tag, publishConfig } = JSON.parse(readFileSync(0, "utf8"));
+            if (name !== "@adhisang/minecraft-modding-mcp" || typeof version !== "string" || `v${version}` !== process.env.GITHUB_REF_NAME) {
+              throw new Error("Package artifact identity or version does not match the release tag");
+            }
+            // npm can use manifest fields to override publishing options.
+            if (tag !== undefined || publishConfig?.access !== "public" || Object.keys(publishConfig).length !== 1) {
+              throw new Error("Package artifact has unexpected npm publishing options");
+            }
+            const distTag = version.split("+")[0].includes("-") ? "rc" : "latest";
+            appendFileSync(process.env.GITHUB_OUTPUT, `tag=${distTag}\n`);
+          '
 
-      # Node 22 bundles npm 10.x which lacks OIDC support for scoped packages.
-      # Use npm 11.x for publish only. Remove once the runner bundles npm 11+.
       - name: Publish to npm
-        run: npm exec --yes --package=npm@~11.5.1 -- npm publish --access public --tag ${{ steps.disttag.outputs.tag }}
+        env:
+          DIST_TAG: ${{ steps.artifact.outputs.tag }}
+        run: npm publish --ignore-scripts --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org "$RUNNER_TEMP/npm-release/package.tgz"
