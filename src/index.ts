@@ -6,6 +6,7 @@ import {
   type ServerContext
 } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import type { SkillCatalog } from "@modelcontextprotocol/server/ext/skills";
 import { makeStageEmitter, type StageEmitterExtra } from "./stage-emitter.js";
 import { ZodError, z } from "zod";
 import { RESOURCE_LISTS_CACHE_HINT } from "./cache-policy.js";
@@ -35,6 +36,7 @@ import {
 import { analyzeModJar } from "./mod-analyzer.js";
 import { remapModJar } from "./mod-remap-service.js";
 import { registerResources } from "./resources.js";
+import { hasSkills, loadBundledSkills, skillsInstructionsSentence } from "./skills.js";
 import { RuntimeMetrics } from "./observability.js";
 import { SourceService } from "./source-service.js";
 import { reportedResolveNamespace } from "./source/artifact-resolver.js";
@@ -174,6 +176,31 @@ const BATCH_DETAIL_TOOL_NAMES = new Set([...ALIAS_BATCH_TOOL_NAMES]);
 // gains meta.deprecated. They are registered only with MCP_DEPRECATED_TOOLS=on.
 
 const config = loadConfig();
+
+// The bundled agent skills: null until loadServerSkills() has run. Loading is
+// asynchronous and happens only when a caller asks for it — startServer()
+// awaits it before serving, so every stdio session's server gets the catalog —
+// never while this module is evaluated: the module stays free of top-level
+// await (a CommonJS consumer can still require() it), and the stdio
+// supervisor process, which imports this module but never serves, never
+// loads the skills.
+let bundledSkills: SkillCatalog | null = null;
+let bundledSkillsLoad: Promise<SkillCatalog | null> | undefined;
+
+/**
+ * Loads the bundled skills once per process and keeps the catalog for every
+ * server built afterwards; later calls return the same promise. Never
+ * rejects: without skills (null) the server serves its tools without the
+ * Skills extension.
+ */
+function loadServerSkills(): Promise<SkillCatalog | null> {
+  bundledSkillsLoad ??= loadBundledSkills().then((catalog) => {
+    bundledSkills = catalog ?? null;
+    return bundledSkills;
+  });
+  return bundledSkillsLoad;
+}
+
 const nbtLimits = {
   maxInputBytes: config.maxNbtInputBytes,
   maxInflatedBytes: config.maxNbtInflatedBytes,
@@ -683,9 +710,20 @@ const ALIAS_PRIMER =
   "The 8.x tools listed after them are deprecated aliases, removed in 10.0.0; " +
   "their replies name the catalog tools to use in `meta.deprecated.replacedBy`.";
 
-/** The primer text for a server that serves the 8.x aliases or leaves them out. */
-function serverInstructions(deprecatedToolsEnabled: boolean): string {
-  return deprecatedToolsEnabled ? `${CATALOG_PRIMER} ${ALIAS_PRIMER}` : CATALOG_PRIMER;
+/**
+ * The primer text for a server that serves the 8.x aliases or leaves them
+ * out. While skills are served, the catalog-tool primer ends with one
+ * sentence naming each skill's `SKILL.md` URI, ahead of the alias sentence.
+ * `skills` defaults to the skill catalog this process has loaded so far (see
+ * loadServerSkills); `null` means a server without skills.
+ */
+function serverInstructions(
+  deprecatedToolsEnabled: boolean,
+  skills: SkillCatalog | null = bundledSkills
+): string {
+  const skillsSentence = skillsInstructionsSentence(skills);
+  const catalogPrimer = skillsSentence === undefined ? CATALOG_PRIMER : `${CATALOG_PRIMER} ${skillsSentence}`;
+  return deprecatedToolsEnabled ? `${catalogPrimer} ${ALIAS_PRIMER}` : catalogPrimer;
 }
 
 /**
@@ -717,13 +755,22 @@ function serverInstructions(deprecatedToolsEnabled: boolean): string {
  * per-resource rows live in registerResources(); all hints ride the SDK's
  * never-serialized carrier, so 2025-era responses are unaffected.
  *
+ * Skills: `skills` (default: the catalog loadServerSkills() has loaded by the
+ * time of the call, else none; `null` for none) is attached to every instance that has at least one skill,
+ * after the app resources and before the instance connects. Attaching adds
+ * the `skill://{+path}` template (whose list callback puts one SKILL.md entry
+ * per skill into resources/list), the skills/list, skills/get and
+ * resources/directory/read handlers, and the extension capability. No
+ * resource under `skill://` is registered here by hand.
+ *
  * NOTE: the function body below intentionally keeps the original module-scope
  * indentation of the registration block to preserve a reviewable minimal diff.
  */
 // eslint-disable-next-line func-style
 function buildServer(
   ctx?: McpRequestContext,
-  catalogSpecs: readonly CatalogToolSpec[] = CATALOG_TOOL_SPECS
+  catalogSpecs: readonly CatalogToolSpec[] = CATALOG_TOOL_SPECS,
+  skills: SkillCatalog | null = bundledSkills
 ): McpServer {
 const server = new McpServer({
   name: SERVER_IDENTITY.name,
@@ -742,7 +789,8 @@ const server = new McpServer({
   // no client can subscribe to or ever receive.
   // KEY ORDER IS LOAD-BEARING: `resources` before `tools` reproduces the
   // frozen wire order of the legacy `initialize` and modern `server/discover`
-  // capability payloads. Pinned by
+  // capability payloads; attaching the skills catalog below appends
+  // `extensions` after them. Pinned by
   // tests/stdio/stdio-dependency-method-inventory.test.ts (legacy) and
   // tests/stdio/stdio-modern-discover-contents.test.ts (modern).
   capabilities: {
@@ -753,10 +801,13 @@ const server = new McpServer({
     "resources/list": RESOURCE_LISTS_CACHE_HINT,
     "resources/templates/list": RESOURCE_LISTS_CACHE_HINT
   },
-  instructions: serverInstructions(config.deprecatedToolsEnabled)
+  instructions: serverInstructions(config.deprecatedToolsEnabled, skills)
 });
 
 registerResources(server, sourceService, { deprecatedToolsEnabled: config.deprecatedToolsEnabled });
+if (hasSkills(skills)) {
+  skills.attach(server);
+}
 
 // Deferred tool-registration capture: the adapter import is RENAMED to
 // registerAliasToolDirect, and this local wrapper function takes the original
@@ -1472,7 +1523,9 @@ return server;
  * Module-scope singleton: populates the register-once tool-schema registry at
  * load time and serves in-process consumers (tests drive its request handlers
  * directly). The stdio wire path does NOT serve this instance — serveStdio's
- * factory builds a fresh one per pinned/probe instance (see buildServer).
+ * factory builds a fresh one per pinned/probe instance (see buildServer). It
+ * is built while the module is evaluated, before any skills load, so it
+ * serves no skills.
  */
 const server = buildServer();
 
@@ -1509,6 +1562,9 @@ function stageEmitterExtraFromCtx(ctx: ServerContext): StageEmitterExtra | undef
 }
 
 export async function startServer(): Promise<void> {
+  // Every server serveStdio builds below attaches the loaded skills, so the
+  // load completes before serving starts.
+  await loadServerSkills();
   if (serverStarted) {
     return;
   }
@@ -1544,4 +1600,4 @@ export async function startServer(): Promise<void> {
   serverStarted = true;
 }
 
-export { server, sourceService, config, SERVER_VERSION, buildServer, serverInstructions };
+export { server, sourceService, config, SERVER_VERSION, buildServer, serverInstructions, loadServerSkills };

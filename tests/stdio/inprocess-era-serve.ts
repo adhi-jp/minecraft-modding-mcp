@@ -14,6 +14,9 @@
  * session starts: src/index.ts is imported dynamically inside
  * startInProcessSession(), so module-top env assignments in the test file are
  * honored on first import.
+ *
+ * Like the production worker's startServer(), a session loads the bundled
+ * skills (once per process) before serving, so its servers carry them.
  */
 import { InMemoryTransport, type JSONRPCMessage } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -63,7 +66,8 @@ export async function startInProcessSession(
   clientEnd.onmessage = (message) => {
     frames.push(message as Frame);
   };
-  const { buildServer } = await import("../../src/index.ts");
+  const { buildServer, loadServerSkills } = await import("../../src/index.ts");
+  await loadServerSkills();
   const handle = serveStdio(buildServer, {
     transport: serverEnd,
     ...(options.maxSubscriptions !== undefined ? { maxSubscriptions: options.maxSubscriptions } : {})

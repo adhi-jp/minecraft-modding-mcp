@@ -15,7 +15,7 @@
 
 stdio で動作し、Claude Desktop、Claude Code、VS Code、Codex CLI、Gemini CLI などの MCP 対応クライアントから利用できます。
 
-**29 カタログツール** + **41 非推奨の 8.x ツール** | **9 リソース** | **4 マッピング名前空間** | **SQLite ベースのキャッシュ**
+**29 カタログツール** + **41 非推奨の 8.x ツール** | **9 種類の `mc://` リソース** + **2 つの同梱スキル** | **4 マッピング名前空間** | **SQLite ベースのキャッシュ**
 
 ## 特長
 
@@ -26,6 +26,7 @@ stdio で動作し、Claude Desktop、Claude Code、VS Code、Codex CLI、Gemini
 - **プロジェクト検証**: Mixin ソース、`.accesswidener` ファイル、Forge / NeoForge の Access Transformer ファイルを対象バージョンに対して検証
 - **NBT、レジストリ、キャッシュ、診断**: NBT ペイロードのパッチ適用、生成済みレジストリデータの確認、キャッシュや実行時状態の管理
 - **MCP リソース**: バージョン、クラスソース、アーティファクトメタデータ、マッピングを URI ベースのリソースとして公開
+- **エージェントスキル**: パッケージに同梱した 2 つのスキルを MCP Skills 拡張で提供(`minecraft-mod-development` はカタログツールを使った Fabric / NeoForge / Architectury Mod の開発・デバッグ・移植・調査、`minecraft-nbt-editing` は NBT のデコード・編集・再エンコード)。インストールしたサーバーのバージョンと常に一致します
 
 ## クイックスタート
 
@@ -66,7 +67,7 @@ codex mcp add minecraft-modding -- npx -y @adhisang/minecraft-modding-mcp
 
 stdio トランスポートは、改行区切り形式と `Content-Length` フレーミングの両方を自動判別します。そのため、Codex と標準的な MCP クライアントで同じサーバー起動コマンドを利用できます。
 
-サーバーは MCP プロトコルリビジョン `2026-07-28`(`server/discover` とリクエスト単位 `_meta` によるステートレス動作)と、従来の `initialize` ベースのレガシープロトコル(`2025-11-25`〜`2024-10-07`)の両方を同一バイナリでサポートします。1 プロセスはクライアントの最初のシグナルで選択された era を提供します。どちらの era でも、`initialize` と `server/discover` の結果に AI エージェント向けの短い入門文を MCP の `instructions` として含めます(カタログツール、`target`、`mapping`、`{ result, meta }` 形式の応答の説明と、8.x ツールを提供している場合（`MCP_DEPRECATED_TOOLS=on`）はそれらが非推奨エイリアスであること。詳細は [docs/tool-reference.md → Tool catalog](tool-reference.md#tool-catalog))。ワイヤレベルの詳細は [docs/tool-reference.md → MCP Protocol Support](tool-reference.md#mcp-protocol-support) を参照してください。
+サーバーは MCP プロトコルリビジョン `2026-07-28`(`server/discover` とリクエスト単位 `_meta` によるステートレス動作)と、従来の `initialize` ベースのレガシープロトコル(`2025-11-25`〜`2024-10-07`)の両方を同一バイナリでサポートします。1 プロセスはクライアントの最初のシグナルで選択された era を提供します。どちらの era でも、`initialize` と `server/discover` の結果に AI エージェント向けの短い入門文を MCP の `instructions` として含めます(カタログツール、`target`、`mapping`、`{ result, meta }` 形式の応答の説明と、8.x ツールを提供している場合（`MCP_DEPRECATED_TOOLS=on`）はそれらが非推奨エイリアスであること。詳細は [docs/tool-reference.md → Tool catalog](tool-reference.md#tool-catalog))。どちらの era でも Skills 拡張(`io.modelcontextprotocol/skills`)を `capabilities.extensions` で宣言し、`skills/list`、`skills/get`、`resources/directory/read` に対応します。入門文は 2 つの `SKILL.md` の URI(`skill://<スキル名>/SKILL.md`)を示し、これらは `resources/read` でも読めるため、拡張に対応しないホストでも読み取れます。スキルをいつ読み込むかはホストが決めます(詳細は [docs/tool-reference.md → Agent skills](tool-reference.md#agent-skills))。ワイヤレベルの詳細は [docs/tool-reference.md → MCP Protocol Support](tool-reference.md#mcp-protocol-support) を参照してください。
 
 #### Claude Desktop
 

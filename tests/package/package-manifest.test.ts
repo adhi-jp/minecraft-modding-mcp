@@ -29,7 +29,8 @@ test("package.json declares distribution entrypoints and include list", async ()
     "CHANGELOG.md",
     "docs/README-ja.md",
     "docs/examples.md",
-    "docs/tool-reference.md"
+    "docs/tool-reference.md",
+    "skills/**"
   ]);
   assert.deepEqual(packageJson.publishConfig, { access: "public" });
   assert.deepEqual(packageJson.engines, { node: ">=22.13.0" });
@@ -78,6 +79,16 @@ test("every literal path in the package `files` allowlist exists in the reposito
   }
 });
 
+test("the bundled skills folder the package `files` allowlist ships exists with both skills", () => {
+  // `skills/**` ships every file below the folder; the server reads it from the package root at run time.
+  for (const skill of ["minecraft-mod-development", "minecraft-nbt-editing"]) {
+    assert.ok(
+      existsSync(new URL(`../../skills/${skill}/SKILL.md`, import.meta.url)),
+      `skills/${skill}/SKILL.md must exist: the published package would serve no such skill`
+    );
+  }
+});
+
 test("package distribution smoke guards CLI startup when stdio pipes close immediately", async () => {
   const source = await readFile("tests/manual/package-distribution-smoke.manual.ts", "utf8");
 
@@ -85,8 +96,8 @@ test("package distribution smoke guards CLI startup when stdio pipes close immed
   assert.match(source, /package\/docs\/README-ja\.md/);
   assert.match(source, /package\/docs\/examples\.md/);
   assert.match(source, /package\/docs\/tool-reference\.md/);
-  assert.match(source, /async function stopCliChild/);
-  assert.match(source, /child\.stdin\.end\(\)/);
+  assert.match(source, /import \{ stopSupervisor \} from "\.\.\/helpers\/stdio-child-lifecycle\.ts"/);
+  assert.match(source, /await stopSupervisor\(/);
   assert.match(source, /async function canUseStdioPipeReliably\(\): Promise<boolean>/);
   assert.match(source, /Package distribution smoke: tarball contents validated; CLI startup skipped because stdin pipe closes immediately in this runtime\./);
 });

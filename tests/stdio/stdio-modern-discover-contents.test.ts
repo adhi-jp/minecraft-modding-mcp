@@ -17,8 +17,10 @@ import { MODERN_META, legacyHandshake, startInProcessSession, type InProcessSess
  *    matrix is intentionally NOT advertised here — it surfaces via
  *    initialize negotiation, see stdio-legacy-negotiation-matrix.test.ts);
  *  - capabilities reflect the advertised server capabilities: tools and
- *    resources — both with `listChanged: false` — and NOTHING else: no prompts
- *    capability while none are registered, no subscriptions, no logging. The
+ *    resources — both with `listChanged: false` — and the Skills extension
+ *    (`io.modelcontextprotocol/skills` with `directoryRead`) for the bundled
+ *    skills, and NOTHING else: no prompts capability while none are
+ *    registered, no subscriptions, no logging. The
  *    `false` is a deliberate suppression, not an SDK default (the SDK defaults
  *    both flags to `true` on first registration; buildServer() passes an
  *    explicit `capabilities` option to override it). The server never emits
@@ -30,9 +32,11 @@ import { MODERN_META, legacyHandshake, startInProcessSession, type InProcessSess
  *    tests/stdio/stdio-dependency-method-inventory.test.ts;
  *  - identity in result._meta[SERVER_INFO_META_KEY], never a body field;
  *  - `instructions`: the primer for AI agents, the same text the legacy
- *    `initialize` result carries; with the 8.x aliases served (the default)
- *    it ends with the sentence naming them as deprecated aliases (the
- *    switched-off text is pinned in tests/aliases/alias-toggle-off.test.ts);
+ *    `initialize` result carries; its catalog part ends with the sentence
+ *    naming the bundled skills' SKILL.md URIs, and with the 8.x aliases
+ *    served (as in this file) the sentence naming them as deprecated aliases
+ *    follows (the switched-off text is pinned in
+ *    tests/aliases/alias-toggle-off.test.ts);
  *  - resultType "complete";
  *  - adopted cache row: ttlMs 0, cacheScope "private".
  */
@@ -40,6 +44,10 @@ import { MODERN_META, legacyHandshake, startInProcessSession, type InProcessSess
 /** The primer's last sentence while the 8.x aliases are served. */
 const ALIAS_SENTENCE =
   /The 8\.x tools listed after them are deprecated aliases, removed in 10\.0\.0; their replies name the catalog tools to use in `meta\.deprecated\.replacedBy`\.$/;
+
+/** The sentence naming the bundled skills, right before the alias sentence. */
+const SKILLS_SENTENCE =
+  "Agent skills for working with these tools are served at `skill://minecraft-mod-development/SKILL.md` and `skill://minecraft-nbt-editing/SKILL.md`.";
 
 const root = mkdtempSync(join(tmpdir(), "p3-discover-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
@@ -74,13 +82,17 @@ test("server/discover advertises the complete approved contents (versions, capab
   assert.deepEqual(result.supportedVersions, ["2026-07-28"], "discover advertises EXACTLY the modern revision");
   assert.deepEqual(
     result.capabilities,
-    { resources: { listChanged: false }, tools: { listChanged: false } },
-    "capabilities must be exactly tools+resources with listChanged suppressed (no prompts while none registered, no subscriptions, no logging)"
+    {
+      resources: { listChanged: false },
+      tools: { listChanged: false },
+      extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } }
+    },
+    "capabilities must be exactly tools+resources with listChanged suppressed plus the skills extension (no prompts while none registered, no subscriptions, no logging)"
   );
   assert.deepEqual(
     Object.keys(result.capabilities as Record<string, unknown>),
-    ["resources", "tools"],
-    "the discover capability key order is frozen wire: resources before tools"
+    ["resources", "tools", "extensions"],
+    "the discover capability key order is frozen wire: resources before tools, the skills extension last"
   );
 
   const meta = result._meta as Record<string, unknown> | undefined;
@@ -95,7 +107,11 @@ test("server/discover advertises the complete approved contents (versions, capab
   const { serverInstructions } = await import("../../src/index.ts");
   assert.equal(result.instructions, serverInstructions(true), "discover carries the primer for a server that serves the 8.x aliases");
   assert.match(String(result.instructions), ALIAS_SENTENCE, "the primer ends with the deprecated-alias sentence");
-  assert.ok(String(result.instructions).length <= 700, "the primer stays short");
+  const parts = String(result.instructions).split(` ${SKILLS_SENTENCE} `);
+  assert.equal(parts.length, 2, "the skills sentence appears exactly once, inside the primer");
+  const [toolPrimer, afterSkills] = parts;
+  assert.ok(afterSkills !== undefined && ALIAS_SENTENCE.test(afterSkills), "the skills sentence comes right before the alias sentence");
+  assert.ok(`${toolPrimer!} ${afterSkills}`.length <= 700, "the tool vocabulary and alias sentences stay short");
   assert.match(
     String(result.instructions),
     /`version` before 26\.1 without `projectPath` [^.]*vanilla Minecraft in Mojang names\./,
@@ -119,6 +135,7 @@ test("the legacy initialize result carries the same instructions primer as serve
   const { serverInstructions } = await import("../../src/index.ts");
   assert.equal(init.result?.instructions, serverInstructions(true));
   assert.match(String(init.result?.instructions), ALIAS_SENTENCE);
+  assert.ok(String(init.result?.instructions).includes(` ${SKILLS_SENTENCE} `), "the legacy primer names the skills too");
   assert.deepEqual(
     Object.keys(init.result ?? {}),
     ["protocolVersion", "capabilities", "serverInfo", "instructions"],

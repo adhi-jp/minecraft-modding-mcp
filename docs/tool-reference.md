@@ -10,7 +10,7 @@ The catalog tools are a flat set of focused tools, listed in `tools/list` ahead 
 
 The 8.x tools are deprecated aliases, to be removed in 10.0.0 at the earliest. They take their 8.x requests and return their 8.x replies unchanged, except that every reply, success or error, adds `meta.deprecated: { replacedBy, removeIn: "10.0.0" }` naming the catalog tools to use instead (see [Meta fields](#meta-fields)). The server registers them only when its environment sets `MCP_DEPRECATED_TOOLS=on`; without it, `tools/list` shows only the catalog tools and a call to an 8.x tool fails as an unknown tool (see [Operational toggles](#operational-toggles)). When they are registered, `tools/list` shows each one after the catalog tools as a minimal entry: the description `Deprecated 8.x tool, removed in 10.0.0; use <catalog tools>.` (the five multiplexed tools add `(one per task)`), the input schema `{ "type": "object" }` instead of its 8.x input schema, its 8.x annotations, and `_meta.deprecated` with the same `replacedBy` and `removeIn`. The inputs an alias still accepts are its 8.x inputs: the "From 8.x" notes of the catalog entries name every one of them, and [Deprecated 8.x tools](#deprecated-8x-tools) describes many in more detail.
 
-The server also sends AI agents a short primer as its MCP `instructions`, in both protocol eras (the `initialize` result and the `server/discover` result, see [MCP Protocol Support](#mcp-protocol-support)). It sums up the conventions below in a few sentences: the catalog tools are listed first and reject unknown argument keys, `target` says where to look and a `version` target before 26.1 without `projectPath` defaults to vanilla Minecraft in Mojang names, `mapping` names the namespace of the names in a call, and replies are `{ result, meta }` or `{ error, meta }`, with follow-up calls in `meta.nextActions` and warnings in `meta.warnings`. When the 8.x tools are served (`MCP_DEPRECATED_TOOLS=on`), a last sentence says that they are deprecated aliases, removed in 10.0.0, whose replies name the catalog tools to use in `meta.deprecated.replacedBy`; otherwise that sentence is left out. Each tool's description stands on its own, so a client that does not show `instructions` misses nothing the tools need.
+The server also sends AI agents a short primer as its MCP `instructions`, in both protocol eras (the `initialize` result and the `server/discover` result, see [MCP Protocol Support](#mcp-protocol-support)). It sums up the conventions below in a few sentences: the catalog tools are listed first and reject unknown argument keys, `target` says where to look and a `version` target before 26.1 without `projectPath` defaults to vanilla Minecraft in Mojang names, `mapping` names the namespace of the names in a call, and replies are `{ result, meta }` or `{ error, meta }`, with follow-up calls in `meta.nextActions` and warnings in `meta.warnings`. When the 8.x tools are served (`MCP_DEPRECATED_TOOLS=on`), a last sentence says that they are deprecated aliases, removed in 10.0.0, whose replies name the catalog tools to use in `meta.deprecated.replacedBy`; otherwise that sentence is left out. While the bundled [agent skills](#agent-skills) are served, one more sentence comes right after the catalog part and ahead of the 8.x sentence: ``Agent skills for working with these tools are served at `skill://minecraft-mod-development/SKILL.md` and `skill://minecraft-nbt-editing/SKILL.md`.`` Each tool's description stands on its own, so a client that does not show `instructions` misses nothing the tools need.
 
 ### Shared conventions
 
@@ -1078,7 +1078,7 @@ These environment variables are process-level settings with no per-request overr
 
 ## Resources
 
-MCP resources provide URI-based access to Minecraft data for clients that support the resource protocol.
+MCP resources provide URI-based access to Minecraft data for clients that support the resource protocol. The agent skills bundled with the server are served as `skill://` resources too (see [Skill Resources](#skill-resources)).
 
 ### Fixed Resources
 
@@ -1098,10 +1098,15 @@ MCP resources provide URI-based access to Minecraft data for clients that suppor
 | `find-member-mapping` | `mc://mappings/{version}/{sourceMapping}/{targetMapping}/{kind}/{owner}/{name}` | Look up a **field or method** mapping, including the `owner` class the member belongs to. For exact method overload resolution use the `symbol-map` tool with the method's `descriptor` and `exact: true` (with `MCP_DEPRECATED_TOOLS=on`, the template description names the `find-mapping` tool with a `descriptor`). |
 | `class-members` | `mc://artifact/{artifactId}/members/{className}` | List constructors, methods, and fields for a class |
 | `artifact-metadata` | `mc://artifact/{artifactId}` | Metadata for a previously resolved artifact. Its `artifactSignature` field carries the artifact's identity signature: a bare 64-character sha256 hex digest of the identified jar's bytes, or that digest followed by `:decompile`. A client that pattern-matched the older `<mtimeMs>:<size>` shape no longer matches. |
+| `io.modelcontextprotocol/skills` | `skill://{+path}` | A file of a bundled agent skill, such as `skill://minecraft-mod-development/SKILL.md`. Listed by `resources/templates/list` only while skills are served; see [Skill Resources](#skill-resources). |
 
 `versions-list`, `runtime-metrics`, `find-mapping`, `find-member-mapping`, `class-source-json`, `class-members`, and `artifact-metadata` return structured JSON envelopes on success (`{ result, meta }`) and failure (`{ error, meta }`).
 
 `class-source` and `artifact-file` keep raw text responses on success, but still return structured JSON errors on failure.
+
+### Skill Resources
+
+While the bundled agent skills are served (see [Agent skills](#agent-skills)), `resources/list` lists one more entry per skill, its `SKILL.md` (`skill://minecraft-mod-development/SKILL.md` and `skill://minecraft-nbt-editing/SKILL.md`), next to `mc://versions/list` and `mc://metrics`, and `resources/templates/list` adds the `skill://{+path}` template to the seven `mc://` templates above. Any file of a skill is read with `resources/read` at `skill://<skill>/<path>`. The `mc://` resources are unchanged. Without skills, `resources/list` and `resources/templates/list` show only the `mc://` resources.
 
 ## Response Envelope
 
@@ -1145,8 +1150,8 @@ The legacy wire contract is byte-compatible with the pre-migration (SDK v1) serv
 - Legacy `tools/list` entries omit the v1-only `execution: {"taskSupport":"forbidden"}` field (SDK v2 does not emit it). With `MCP_DEPRECATED_TOOLS=on`, both eras list the 8.x tools as deprecated aliases with minimal entries and the input schema `{ "type": "object" }`, and their replies add `meta.deprecated` (see [Tool catalog](#tool-catalog)); the inputs they accept are the 8.x inputs described in this reference. The frozen pre-migration listing entries in `tests/fixtures/premigration/tool-contracts/` are a historical record of what the SDK v1 server advertised.
 - An unknown tool is answered immediately at the supervisor, before queueing: the reply bytes are identical to v1, but the reply consumes no queue slot and no worker round-trip, so reply ordering and queue-overflow outcomes can differ from v1 under concurrent load.
 - The unmatched-resource-URI error keeps the raw JSON-RPC `-32602` code, but its message changed from the pre-migration `MCP error -32602: Resource <uri> not found` to `Resource not found: <uri>`, and the error carries a `data.uri` field (SDK v2 wording).
-- The `initialize` result advertises `resources: { listChanged: false }` and `tools: { listChanged: false }`, where the pre-migration server advertised `true` for both. The suppression is deliberate and is NOT era-gated — both eras read one `getCapabilities()`, so gating it would leave one process advertising two different contracts; the reasoning is under the modern-era capability paragraph below.
-- The `initialize` result adds `instructions`, after `serverInfo`: the primer for AI agents described under [Tool catalog](#tool-catalog), the same text `server/discover` carries. Every other byte of the `initialize` result is unchanged.
+- The `initialize` result advertises `resources: { listChanged: false }` and `tools: { listChanged: false }`, where the pre-migration server advertised `true` for both, and, while skills are served, the Skills extension after them (see [Agent skills](#agent-skills)). The suppression is deliberate and is NOT era-gated — both eras read one `getCapabilities()`, so gating it would leave one process advertising two different contracts; the reasoning is under the modern-era capability paragraph below.
+- The `initialize` result adds `instructions` after `serverInfo`. This is the same primer for AI agents that `server/discover` carries. See [Tool catalog](#tool-catalog).
 
 ### Modern era (2026-07-28, stateless)
 
@@ -1174,7 +1179,7 @@ Recommended bootstrap probe (era-neutral — it never locks an era; per-state ou
 }
 ```
 
-The discover result carries `supportedVersions: ["2026-07-28"]` (the modern per-request set — the legacy matrix is advertised through `initialize` negotiation, not through discover), `capabilities`, `instructions` (the primer for AI agents described under [Tool catalog](#tool-catalog), the same text the legacy `initialize` result carries), the server identity in `result._meta["io.modelcontextprotocol/serverInfo"]`, `resultType`, and the cache fields. `capabilities` advertises `resources: { listChanged: false }` and `tools: { listChanged: false }`, in that key order, and the legacy `initialize` result advertises the same payload — the two eras never disagree. The `false` is a deliberate suppression, not an SDK default: the SDK advertises `listChanged: true` for any registered tool or resource surface unless the server overrides it, and this server never emits `notifications/tools/list_changed` or `notifications/resources/list_changed` — the tool and resource surface is fixed at process start by environment flags — and there is no way to subscribe to those notifications either (see `subscriptions/listen` below). Treat both lists as static for the lifetime of the process; re-read them only across a restart.
+The discover result carries `supportedVersions: ["2026-07-28"]` (the modern per-request set — the legacy matrix is advertised through `initialize` negotiation, not through discover), `capabilities`, `instructions` (the primer for AI agents described under [Tool catalog](#tool-catalog), the same text the legacy `initialize` result carries), the server identity in `result._meta["io.modelcontextprotocol/serverInfo"]`, `resultType`, and the cache fields. `capabilities` advertises `resources: { listChanged: false }` and `tools: { listChanged: false }`, in that key order, followed by `extensions` with the Skills extension while skills are served (see [Agent skills](#agent-skills)), and the legacy `initialize` result advertises the same payload — the two eras never disagree. The `false` is a deliberate suppression, not an SDK default: the SDK advertises `listChanged: true` for any registered tool or resource surface unless the server overrides it, and this server never emits `notifications/tools/list_changed` or `notifications/resources/list_changed` — the tool and resource surface is fixed at process start by environment flags — and there is no way to subscribe to those notifications either (see `subscriptions/listen` below). Treat both lists as static for the lifetime of the process; re-read them only across a restart.
 
 Probe fallback rule for clients: fall back to the legacy `initialize` handshake on ANY unrecognized probe error or on a probe timeout — never key the fallback to one specific error code. Back-to-back pipelining is safe: a modern-claim `server/discover` immediately followed by `initialize` in one stdin chunk is admitted atomically in stdin order — the discover is answered with a DiscoverResult, the initialize negotiates, and the process ends legacy-locked. One narrow exception: when the worker is down (restarting) as that pair arrives, the replayed `initialize` pins the replacement worker first and the queued discover is answered `-32601`; the any-error fallback rule covers this case.
 
@@ -1184,7 +1189,7 @@ Absent modern surfaces: `prompts/list` is not advertised and answers `-32601`. `
 
 ### Cache metadata (modern era only)
 
-Both `ttlMs` and `cacheScope` are returned by exactly these cacheable methods: `tools/list`, `resources/list`, `resources/read`, `resources/templates/list`, `server/discover`, and `prompts/list` were it exposed (it is not). This is the protocol's five-method cacheable list plus `server/discover` (SDK/schema default row). Values:
+Successful modern results for `tools/list`, `resources/list`, `resources/read`, `resources/templates/list`, and `server/discover` carry `ttlMs` and `cacheScope`. The Skills extension's `skills/list`, `skills/get`, and `resources/directory/read` also carry both fields.
 
 | Surface | `cacheScope` | `ttlMs` |
 | --- | --- | ---: |
@@ -1193,10 +1198,28 @@ Both `ttlMs` and `cacheScope` are returned by exactly these cacheable methods: `
 | `resources/list`, `resources/templates/list` | `private` | `3600000` |
 | `mc://versions/list` read | `private` | `300000` |
 | `mc://metrics` read | `private` | `0` |
+| `skills/list`, `skills/get`, `resources/directory/read`, and reads of `skill://` files | `private` | `3600000` |
 | class source, artifact, mapping, member, and artifact-metadata reads | `private` | `60000` |
 | any successful read whose content is a ProblemDetails failure envelope | `private` | `0` |
 
 The ProblemDetails row takes precedence over the resource-class rows; otherwise an exact-URI row beats a class row. Legacy responses carry no cache fields, no `resultType`, and no protocol `_meta` identity echo.
+
+### Agent skills
+
+The package bundles two agent skills and serves them over the MCP Skills extension, `io.modelcontextprotocol/skills`:
+
+| Skill | Purpose |
+| --- | --- |
+| `minecraft-mod-development` | Building, debugging, porting and inspecting Fabric, NeoForge and Architectury mods with the catalog tools. |
+| `minecraft-nbt-editing` | Decoding, editing and re-encoding Minecraft NBT with `nbt-decode`, `nbt-patch` and `nbt-encode`. |
+
+- The skill files ship inside the npm package, so they match the installed server version. The worker loads the bundled catalog at startup before serving requests. The host decides whether and when to use a skill in its agent, for example after the user approves it.
+- Both `initialize` (legacy `2025-11-25`) and `server/discover` (modern `2026-07-28`) declare the extension as `capabilities.extensions["io.modelcontextprotocol/skills"]: { directoryRead: true }`, after `resources` and `tools`.
+- The server implements `skills/list`, `skills/get` and `resources/directory/read`. `skills/list` returns one entry per skill with the `SKILL.md` frontmatter verbatim and a manifest of every file of the skill with its `size` and `sha256` digest; `skills/get` takes the skill's `SKILL.md` URI as `uri` and returns the same entry. `resources/directory/read` lists the direct children of a skill directory, such as `skill://minecraft-mod-development` or `skill://minecraft-mod-development/references`; a subdirectory carries the MIME type `inode/directory`.
+- Every file of a skill is a resource at `skill://<skill>/<path>`, read with `resources/read`. A client without the extension can read the two `SKILL.md` URIs the primer names (see [Tool catalog](#tool-catalog)) and the `resources/list` entries (see [Skill Resources](#skill-resources)).
+- Modern-era results of these methods carry `ttlMs: 3600000` and `cacheScope: "private"` (see [Cache metadata](#cache-metadata-modern-era-only)); legacy results carry no cache fields.
+- An unknown skill in `skills/get`, an unknown file in `resources/read` of a `skill://` URI, and a missing directory or a path that is not a directory in `resources/directory/read` are answered with JSON-RPC `-32602`.
+- If the bundled `skills/` folder is missing or holds no skill, the server logs one `skills.unavailable` warning on stderr and serves its tools without the extension: no `extensions` in the capabilities, no skills sentence in the primer, and no `SKILL.md` or `skill://{+path}` entries in the resource lists.
 
 ### Version negotiation
 

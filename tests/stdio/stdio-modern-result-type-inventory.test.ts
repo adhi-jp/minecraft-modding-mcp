@@ -13,6 +13,7 @@ import {
 } from "./inprocess-era-serve.ts";
 import { ALIAS_TOOL_NAMES, CATALOG_TOOL_NAMES } from "../../src/tools/inventory.ts";
 import { seedIndexedArtifact, stubExplorer } from "../helpers/seed-artifact.ts";
+import { skillsOracle } from "../helpers/bundled-skills-oracle.ts";
 
 /**
  * resultType enumeration (fixed set + live registry): every modern result
@@ -23,9 +24,11 @@ import { seedIndexedArtifact, stubExplorer } from "../helpers/seed-artifact.ts";
  *  - Registry-driven: every tool named in the LIVE tools/list answers a cheap
  *    tools/call with resultType "complete" (invalid input still returns a
  *    SUCCESSFUL CallToolResult carrying ProblemDetails — that is a result,
- *    so it must carry resultType), and every one of the nine registered
- *    resources answers resources/read with resultType "complete"
- *    (errorResource reads included — they are successful reads).
+ *    so it must carry resultType), and every listed resource (the 2 fixed
+ *    resources and one SKILL.md per bundled skill) plus one read per
+ *    registered template (the 7 app templates and the skills template)
+ *    answers resources/read with resultType "complete" (errorResource reads
+ *    included — they are successful reads).
  */
 
 const root = mkdtempSync(join(tmpdir(), "p3-result-type-"));
@@ -55,6 +58,13 @@ const NO_REQUIRED_OVERRIDES: Record<string, Record<string, unknown>> = {
   "version-list": { limit: false }
 };
 
+const FIXED_URIS = ["mc://metrics", "mc://versions/list"];
+const SKILL_MD_URIS = ["skill://minecraft-mod-development/SKILL.md", "skill://minecraft-nbt-editing/SKILL.md"];
+/** A bundled skill file that resources/list does not name, read through the skills template. */
+const SKILL_TEMPLATE_READ_URI = [...skillsOracle().files.keys()].find((uri) =>
+  uri.startsWith("skill://minecraft-mod-development/references/")
+)!;
+
 /** Concrete cheap read URI per registered resource template. */
 const TEMPLATE_URIS: Record<string, string> = {
   "mc://source/{artifactId}/{className}": `mc://source/${ARTIFACT_ID}/${CLASS_FQN}`,
@@ -65,7 +75,8 @@ const TEMPLATE_URIS: Record<string, string> = {
   "mc://mappings/{version}/{sourceMapping}/{targetMapping}/{kind}/{owner}/{name}":
     "mc://mappings/1.21.4/obfuscated/mojang/method/com.example.Probe/foo",
   "mc://artifact/{artifactId}/members/{className}": `mc://artifact/${ARTIFACT_ID}/members/${CLASS_FQN}`,
-  "mc://artifact/{artifactId}": `mc://artifact/${ARTIFACT_ID}`
+  "mc://artifact/{artifactId}": `mc://artifact/${ARTIFACT_ID}`,
+  "skill://{+path}": SKILL_TEMPLATE_READ_URI
 };
 
 let manifestServer: Server;
@@ -161,7 +172,7 @@ test("registry-driven: every advertised tool answers a cheap tools/call with res
   }
 });
 
-test("registry-driven: every one of the nine registered resources answers resources/read with resultType complete", async () => {
+test("registry-driven: every listed resource and every registered template answers resources/read with resultType complete", async () => {
   const fixed = await modern.request({ jsonrpc: "2.0", id: id(), method: "resources/list", params: { _meta: MODERN_META } });
   const resources = fixed.result?.resources as Array<{ uri: string }> | undefined;
   assert.ok(Array.isArray(resources), "resources/list must carry a resources array");
@@ -174,7 +185,16 @@ test("registry-driven: every one of the nine registered resources answers resour
   });
   const templates = templatesFrame.result?.resourceTemplates as Array<{ uriTemplate: string }> | undefined;
   assert.ok(Array.isArray(templates), "resources/templates/list must carry a resourceTemplates array");
-  assert.equal(resources.length + templates.length, 9, "the registry advertises exactly nine resources (2 fixed + 7 template)");
+  assert.deepEqual(
+    resources.map((resource) => resource.uri).sort(),
+    [...FIXED_URIS, ...SKILL_MD_URIS].sort(),
+    "resources/list advertises the 2 fixed resources and one SKILL.md per bundled skill"
+  );
+  assert.deepEqual(
+    templates.map((template) => template.uriTemplate).sort(),
+    Object.keys(TEMPLATE_URIS).sort(),
+    "resources/templates/list advertises the 7 app templates and the skills template"
+  );
 
   const uris: string[] = resources.map((resource) => resource.uri);
   for (const template of templates) {

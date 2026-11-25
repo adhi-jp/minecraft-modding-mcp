@@ -19,7 +19,8 @@ import {
  * `MCP_DEPRECATED_TOOLS=off`: the 8.x aliases are neither listed nor
  * callable in either era and stay out of the tool schema registry, while the
  * catalog is served as usual. The `instructions` primer of both eras leaves
- * out its sentence about the deprecated aliases. The supervisor treats a
+ * out its sentence about the deprecated aliases and ends with the sentence
+ * naming the bundled skills. The supervisor treats a
  * switched-off alias like any unknown name: its synthetic replies carry no
  * `meta.deprecated`, and it gets no long-running deadline. The server reads
  * the switch when it loads, so the environment is set here before the first
@@ -75,6 +76,12 @@ test("both eras send the instructions primer without the deprecated-alias senten
   for (const [era, instructions] of [["legacy", legacyInstructions], ["modern", discover.result?.instructions]] as const) {
     assert.equal(instructions, primer, `${era} instructions`);
     assert.doesNotMatch(String(instructions), /deprecated|8\.x/, `${era} instructions name no alias`);
+    assert.ok(
+      String(instructions).endsWith(
+        " Agent skills for working with these tools are served at `skill://minecraft-mod-development/SKILL.md` and `skill://minecraft-nbt-editing/SKILL.md`."
+      ),
+      `${era} instructions end with the skills sentence`
+    );
   }
 });
 

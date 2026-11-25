@@ -15,7 +15,7 @@
 
 It runs over stdio and works with Claude Desktop, Claude Code, VS Code, Codex CLI, Gemini CLI, and other MCP-capable clients.
 
-**29 catalog tools** + **41 deprecated 8.x tools** | **9 resources** | **4 namespace mappings** | **SQLite-backed cache**
+**29 catalog tools** + **41 deprecated 8.x tools** | **9 `mc://` resource definitions** + **2 bundled skills** | **4 namespace mappings** | **SQLite-backed cache**
 
 ## Features
 
@@ -26,6 +26,7 @@ It runs over stdio and works with Claude Desktop, Claude Code, VS Code, Codex CL
 - **Project validation**: validate Mixin source, `.accesswidener` files, and Forge/NeoForge Access Transformer files against the target version
 - **NBT, registry, cache, and diagnostics**: patch NBT payloads, inspect generated registry data, and manage cache/runtime state
 - **MCP resources**: expose versions, class source, artifact metadata, and mappings through URI-based resources
+- **Agent skills**: two skills ship inside the package and are served over the MCP Skills extension (`minecraft-mod-development` for building, debugging, porting, and inspecting Fabric, NeoForge, and Architectury mods with the catalog tools; `minecraft-nbt-editing` for decoding, editing, and re-encoding NBT), so they always match the installed server version
 
 ## Protocol Support
 
@@ -35,6 +36,7 @@ The server implements MCP protocol revision `2026-07-28` and keeps the legacy in
 - **Modern clients** (2026-07-28) skip `initialize`, probe with `server/discover`, and send per-request `io.modelcontextprotocol/*` `_meta`. Modern results carry `resultType` and the server identity echo; the cacheable methods additionally carry cache metadata (`ttlMs` / `cacheScope`).
 - One stdio process serves one era, selected by the client's first signal; the selection persists across the server's internal worker restarts.
 - Both eras receive the same short primer for AI agents as MCP `instructions` (in the `initialize` and `server/discover` results): how the catalog tools, `target`, `mapping` and the `{ result, meta }` replies work, and, when the 8.x tools are served (`MCP_DEPRECATED_TOOLS=on`), that they are deprecated aliases. See [docs/tool-reference.md → Tool catalog](docs/tool-reference.md#tool-catalog).
+- Both eras declare the Skills extension (`io.modelcontextprotocol/skills`) in `capabilities.extensions` and implement `skills/list`, `skills/get`, and `resources/directory/read`; the primer names the two `SKILL.md` URIs (`skill://<skill>/SKILL.md`), which `resources/read` also serves, so a host without the extension can still read them. The host decides when to load a skill. See [docs/tool-reference.md → Agent skills](docs/tool-reference.md#agent-skills).
 
 Wire-level details — era selection, the rejection and version-negotiation tables, cache values, and framing — are in [docs/tool-reference.md → MCP Protocol Support](docs/tool-reference.md#mcp-protocol-support).
 

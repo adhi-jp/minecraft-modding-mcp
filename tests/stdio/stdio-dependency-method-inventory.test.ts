@@ -40,8 +40,16 @@ process.env.MCP_DEPRECATED_TOOLS = "on";
  * explicit `capabilities` option, because the SDK otherwise defaults both
  * flags to `true` on first registration — and it is NOT era-gated, so the
  * modern pin in tests/stdio/stdio-modern-discover-contents.test.ts and this
- * legacy pin must agree. Key order is `resources` then `tools` on the wire.
+ * legacy pin must agree. The bundled skills add the Skills extension
+ * (`extensions`) in both eras. Key order is `resources`, `tools`, then
+ * `extensions` on the wire.
  */
+
+const EXPECTED_CAPABILITIES = {
+  resources: { listChanged: false },
+  tools: { listChanged: false },
+  extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } }
+};
 
 const PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
@@ -91,13 +99,13 @@ test("wire dependency-method inventory: legacy era (ping pong, setLevel/tasks/pr
   );
   assert.deepEqual(
     initResult.capabilities,
-    { resources: { listChanged: false }, tools: { listChanged: false } },
-    "legacy initialize advertises exactly tools+resources with listChanged suppressed: the server never emits the list_changed notifications and subscriptions/listen is -32601, so the flags must not promise a stream"
+    EXPECTED_CAPABILITIES,
+    "legacy initialize advertises exactly tools+resources with listChanged suppressed plus the skills extension: the server never emits the list_changed notifications and subscriptions/listen is -32601, so the flags must not promise a stream"
   );
   assert.deepEqual(
     Object.keys(initResult.capabilities),
-    ["resources", "tools"],
-    "the legacy capability key order is frozen wire: resources before tools"
+    ["resources", "tools", "extensions"],
+    "the legacy capability key order is frozen wire: resources before tools, the skills extension last"
   );
   session.send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
 
@@ -155,6 +163,8 @@ test("wire dependency-method inventory: modern era (ping/setLevel/tasks/prompts 
     false,
     "no prompts capability may be advertised in discover while no prompts are registered"
   );
+  assert.deepEqual(capabilities, EXPECTED_CAPABILITIES, "the modern discover advertises the same capabilities as the legacy initialize");
+  assert.deepEqual(Object.keys(capabilities), ["resources", "tools", "extensions"], "the modern capability key order");
 
   const notFoundRows: Array<[number, string, Record<string, unknown>]> = [
     [2, "ping", { _meta: MODERN_META }],

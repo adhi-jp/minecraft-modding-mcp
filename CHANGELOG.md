@@ -7,6 +7,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Added
+
+- Two agent skills now ship inside the package and are served over the MCP Skills extension: `minecraft-mod-development` (building, debugging, porting and inspecting Fabric, NeoForge and Architectury mods with the catalog tools) and `minecraft-nbt-editing` (decoding, editing and re-encoding NBT with `nbt-decode`, `nbt-patch` and `nbt-encode`). You do not need to change anything. The skills always match the installed server version, and the host decides whether and when to load one, for example after you approve it. A host that supports the Skills extension finds `io.modelcontextprotocol/skills` in the `capabilities.extensions` of the `initialize` and `server/discover` results and can use `skills/list`, `skills/get` and `resources/directory/read`; every skill file is also a resource at `skill://<skill>/<path>`. A host without the extension can read the two `SKILL.md` files with `resources/read`: the server's `instructions` now end the catalog part with a sentence naming their URIs, `resources/list` lists them next to `mc://versions/list` and `mc://metrics`, and `resources/templates/list` adds `skill://{+path}`. The `mc://` resources are unchanged. Modern-era (`2026-07-28`) skill results carry `ttlMs: 3600000` and `cacheScope: "private"`. If the bundled skills cannot be found, the server logs one `skills.unavailable` warning on stderr and serves its tools as before, without the extension, the primer sentence or the new resource entries. `docs/tool-reference.md` (section "Agent skills" under "MCP Protocol Support") describes the methods and their errors.
+
+### Documentation
+
+- `minecraft-nbt-editing` now covers exclusive access to world saves from backup through write and float32 rounding before exact round-trip verification. `minecraft-mod-development` explains when missing project inputs block validation and when to retry a missing class against the vanilla client jar.
+
 ## [9.0.0-rc.0] - 2026-11-23
 
 ### Added

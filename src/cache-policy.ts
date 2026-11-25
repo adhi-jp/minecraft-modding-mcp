@@ -13,9 +13,15 @@ import type { CacheHint } from "@modelcontextprotocol/server";
  *    configured. Caching would risk serving a stale tool set to a client
  *    after the server is upgraded or restarted with a different configuration.
  *  - resources/list and resources/templates/list: 1 hour. The resource
- *    registry is process-stable registration metadata (fixed 2+7 set); a
+ *    registry is process-stable registration metadata (the 2 fixed
+ *    resources and 7 templates, plus one SKILL.md entry per bundled skill
+ *    and the skill:// template while skills are served); a
  *    cached copy may briefly outlive a changed configuration, which is
  *    acceptable for pure discovery metadata.
+ *  - skills/list, skills/get, resources/directory/read and resources/read of
+ *    skill:// files: 1 hour. The bundled agent skills are files shipped
+ *    inside the package and loaded once at process start, so they change only
+ *    when the server is upgraded.
  *  - resources/read of mc://versions/list: 5 minutes — permits up to five
  *    minutes of staleness against the upstream Mojang version manifest.
  *  - resources/read of mc://metrics: 0 — live runtime counters, never cache
@@ -60,6 +66,12 @@ const PROBLEM_DETAILS_READ_TTL_MS = 0;
 
 /** Per-operation hints handed to the McpServer constructor (`cacheHints`). */
 export const RESOURCE_LISTS_CACHE_HINT: Readonly<CacheHint> = Object.freeze({
+  ttlMs: RESOURCE_LISTS_TTL_MS,
+  cacheScope: APP_CACHE_SCOPE
+});
+
+/** Skills extension hint (skills/list, skills/get, directory reads, skill:// file reads): 1 hour. */
+export const SKILLS_CACHE_HINT: Readonly<CacheHint> = Object.freeze({
   ttlMs: RESOURCE_LISTS_TTL_MS,
   cacheScope: APP_CACHE_SCOPE
 });

@@ -17,7 +17,8 @@
     "CHANGELOG.md",
     "docs/README-ja.md",
     "docs/examples.md",
-    "docs/tool-reference.md"
+    "docs/tool-reference.md",
+    "skills/**"
   ],
   "scripts": {
     "dev": "tsx src/cli.ts",
