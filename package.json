@@ -71,14 +71,14 @@
     "node": ">=22.13.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.3.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "fast-glob": "^3.3.3",
     "smol-toml": "^1.9.0",
     "yauzl": "^3.2.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.3.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^22.13.5",
     "@types/yauzl": "^2.10.3",
     "tsx": "^4.22.0",
