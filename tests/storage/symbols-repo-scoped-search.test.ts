@@ -211,6 +211,114 @@ test("findScopedSymbols treats LIKE wildcards in the query as literal characters
   );
 });
 
+test("findScopedSymbols seeks within the name index for an ASCII prefix", async (t) => {
+  const repos = await createRepos();
+  const artifactId = "artifact-scoped-prefix-seek";
+  seedArtifact(repos.artifacts, artifactId);
+  seedFiles(repos, artifactId, ["a/A.java"]);
+  repos.symbols.replaceSymbolsForArtifact(artifactId, [
+    { filePath: "a/A.java", symbolKind: "method", symbolName: "TiCK_Server", line: 1 },
+    { filePath: "a/A.java", symbolKind: "method", symbolName: "TICK_Server", line: 2 },
+    { filePath: "a/A.java", symbolKind: "method", symbolName: "tick_Server", line: 3 },
+    { filePath: "a/A.java", symbolKind: "method", symbolName: "TiCKXServer", line: 4 }
+  ]);
+
+  const prepare = repos.db.prepare.bind(repos.db);
+  const recorded = t.mock.method(repos.db, "prepare");
+  for (const symbolKind of [undefined, "method"]) {
+    const result = repos.symbols.findScopedSymbols({ artifactId, query: "TICK_", match: "prefix", symbolKind });
+    assert.deepEqual(result.items.map((row) => row.symbolName), ["TICK_Server", "TiCK_Server", "tick_Server"]);
+
+    const sql = recorded.mock.calls.at(-1)?.arguments[0];
+    assert.ok(sql);
+    const placeholders = Array.from(sql.matchAll(/\?/g), () => null);
+    const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...placeholders);
+    const nameKey = symbolKind ? "symbol_name" : "<expr>";
+    assert.ok(plan.some(({ detail }) => {
+      const search = String(detail);
+      return search.includes(`${nameKey}>?`) && search.includes(`${nameKey}<?`);
+    }), JSON.stringify(plan));
+  }
+});
+
+test("findScopedSymbols prefix keeps its ordering when a limit cuts through ties", async () => {
+  const repos = await createRepos();
+  const artifactId = "artifact-scoped-prefix-ties";
+  seedArtifact(repos.artifacts, artifactId);
+  seedFiles(repos, artifactId, ["a/A.java"]);
+  repos.symbols.replaceSymbolsForArtifact(artifactId, ["field", "method", "class"].map((symbolKind) => ({
+    filePath: "a/A.java",
+    symbolKind,
+    symbolName: "Tick_Name",
+    line: 1
+  })));
+
+  const expected = repos.db.prepare<{ symbol_kind: string }>(`
+    SELECT file_path, symbol_kind, symbol_name, qualified_name, line
+    FROM symbols
+    WHERE artifact_id = ? AND lower(symbol_name) LIKE ? ESCAPE '\\'
+    ORDER BY symbol_name ASC, file_path ASC, line ASC
+    LIMIT ?
+  `).all(artifactId, "tick\\_%", 2);
+  const result = repos.symbols.findScopedSymbols({ artifactId, query: "TICK_", match: "prefix", limit: 2 });
+  assert.deepEqual(result.items.map((row) => row.symbolKind), expected.map((row) => row.symbol_kind));
+});
+
+test("findScopedSymbols prefix preserves literal LIKE behavior at the ASCII boundary", async () => {
+  const repos = await createRepos();
+  const artifactId = "artifact-scoped-prefix-fallback";
+  seedArtifact(repos.artifacts, artifactId);
+  seedFiles(repos, artifactId, ["a/A.java"]);
+  const names = ["TiCk\0Trailing", "Tick\x7fNext", "Tick~Next", "Tick\\%_Server", "Tick\\XAOther", "Äpfel", "äpfel"];
+  repos.symbols.replaceSymbolsForArtifact(artifactId, names.map((symbolName, line) => ({
+    filePath: "a/A.java",
+    symbolKind: "method",
+    symbolName,
+    line
+  })));
+
+  const withNul = repos.symbols.findScopedSymbols({ artifactId, query: "Tick\0more", match: "prefix" });
+  assert.deepEqual(withNul.items.map((row) => row.line), [0]);
+  for (const [query, expected] of [
+    ["Tick\x7f", "Tick\x7fNext"],
+    ["Tick~", "Tick~Next"],
+    ["Tick\\%_", "Tick\\%_Server"],
+    ["Äpf", "äpfel"]
+  ]) {
+    const result = repos.symbols.findScopedSymbols({ artifactId, query, match: "prefix" });
+    assert.deepEqual(result.items.map((row) => row.symbolName), [expected]);
+  }
+});
+
+test("findScopedSymbols prefix preserves SQLite's size limit for escaped LIKE patterns", async () => {
+  const repos = await createRepos();
+  const artifactId = "artifact-scoped-prefix-like-limit";
+  seedArtifact(repos.artifacts, artifactId);
+  seedDupSymbols(repos, artifactId);
+
+  assert.deepEqual(repos.symbols.findScopedSymbols({ artifactId, query: "z".repeat(49_999), match: "prefix" }).items, []);
+  for (const query of ["z".repeat(50_000), "_".repeat(25_000)]) {
+    assert.throws(
+      () => repos.symbols.findScopedSymbols({ artifactId, query, match: "prefix" }),
+      /LIKE or GLOB pattern too complex/
+    );
+  }
+});
+
+test("findScopedSymbols prefix preserves SQLite's size limit for path filters", async () => {
+  const repos = await createRepos();
+  const artifactId = "artifact-scoped-path-like-limit";
+  seedArtifact(repos.artifacts, artifactId);
+  seedDupSymbols(repos, artifactId);
+
+  for (const scope of [{ filePathLike: "é".repeat(25_001) }, { packagePrefix: "_".repeat(25_000) }]) {
+    assert.throws(
+      () => repos.symbols.findScopedSymbols({ artifactId, query: "z", match: "prefix", ...scope }),
+      /LIKE or GLOB pattern too complex/
+    );
+  }
+});
+
 test("findScopedSymbols maps a missing qualified name to undefined in returned rows", async () => {
   const repos = await createRepos();
   const artifactId = "artifact-null-qualified";

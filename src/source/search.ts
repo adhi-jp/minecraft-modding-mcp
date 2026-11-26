@@ -1233,12 +1233,13 @@ function searchTextIntent(
   }
 
   // SLOW PATH: regex (cannot be pushed to SQL) or non-ASCII needles (SQLite LIKE
-  // would fold case differently than JS) scan the corpus page by page.
+  // would fold case differently than JS) scan the scoped content page by page.
   const pageSize = Math.max(1, svc.config.searchScanPageSize ?? 250);
+  const pathPrefix = indexedScopePathPrefix(scope);
   let cursor: string | undefined = undefined;
 
   outer: while (true) {
-    const page = svc.filesRepo.listFileRows(artifactId, { limit: pageSize, cursor });
+    const page = svc.filesRepo.listFileRows(artifactId, { limit: pageSize, cursor, prefix: pathPrefix });
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(page.items.length);
 

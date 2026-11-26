@@ -114,6 +114,27 @@ test("SourceService indexed search finds a scoped match behind >500 out-of-scope
   }
 });
 
+test("SourceService scoped text regex reads content only under the literal scope prefix", async () => {
+  const { service, resolved } = await getScopeFixture();
+  for (const { scope, filePath, maxRows } of [
+    { scope: { packagePrefix: "zzz.scope" }, filePath: TARGET, maxRows: 2 },
+    { scope: { fileGlob: "zzz/sc_pe/*.java" }, filePath: "zzz/sc_pe/ScopedNeedleUnderscore.java", maxRows: 1 }
+  ]) {
+    const before = readSearchCounters(service);
+    const result = await service.searchClassSource({
+      artifactId: resolved.artifactId,
+      query: "scoped[n]eedle",
+      intent: "text",
+      match: "regex",
+      scope,
+      limit: 20
+    });
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), [filePath]);
+    const rowsRead = counterDeltas(before, readSearchCounters(service)).search_rows_scanned!;
+    assert.ok(rowsRead > 0 && rowsRead <= maxRows, `read ${rowsRead} content rows for ${JSON.stringify(scope)}`);
+  }
+});
+
 test("SourceService scoped indexed search pages through every in-scope hit exactly once", async (t) => {
   const { service, resolved } = await getScopeFixture();
   for (const intent of ["text", "path"] as const) {

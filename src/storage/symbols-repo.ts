@@ -2,6 +2,7 @@ import Database from "./sqlite.js";
 import type { SymbolRow } from "../types.js";
 
 type SqliteDatabase = InstanceType<typeof Database>;
+const SQLITE_MAX_LIKE_PATTERN_LENGTH = 50_000;
 
 interface IndexedSymbol {
   filePath: string;
@@ -171,15 +172,18 @@ export class SymbolsRepo {
       params.push(...symbolKinds);
     }
 
+    let packagePathLike: string | undefined;
     if (options.packagePrefix?.trim()) {
       const normalizedPrefix = options.packagePrefix.replace(/\.+/g, "/").replace(/\/+$/, "");
+      packagePathLike = `${escapeLikeLiteral(normalizedPrefix)}/%`;
       where.push("file_path LIKE ? ESCAPE '\\'");
-      params.push(`${escapeLikeLiteral(normalizedPrefix)}/%`);
+      params.push(packagePathLike);
     }
 
-    if (options.filePathLike?.trim()) {
+    const filePathLike = options.filePathLike?.trim() ? options.filePathLike : undefined;
+    if (filePathLike !== undefined) {
       where.push("file_path LIKE ? ESCAPE '\\'");
-      params.push(options.filePathLike);
+      params.push(filePathLike);
     }
 
     if (options.match === "exact") {
@@ -192,8 +196,25 @@ export class SymbolsRepo {
       where.push("symbol_name = ?");
       params.push(normalizedQuery);
     } else if (options.match === "prefix") {
+      const likePattern = `${escapedLowerQuery}%`;
+      // Printable ASCII has a one-byte successor under SQLite's BINARY collation.
+      // With one kind, the raw name range covers every case variant and the
+      // symbol_name index can stop at LIMIT in order. Leave overlong patterns to
+      // SQLite so an empty name range cannot skip its LIKE error.
+      const canUseNameRange = !symbolKinds?.length
+        && /^[\x20-\x7E]+$/.test(normalizedQuery)
+        && [likePattern, packagePathLike, filePathLike].every((pattern) =>
+          pattern === undefined || Buffer.byteLength(pattern) <= SQLITE_MAX_LIKE_PATTERN_LENGTH
+        );
+      if (canUseNameRange) {
+        const last = normalizedLowerQuery.length - 1;
+        const upper = normalizedLowerQuery.slice(0, last) + String.fromCharCode(normalizedLowerQuery.charCodeAt(last) + 1);
+        const nameKey = options.symbolKind ? "symbol_name" : "lower(symbol_name)";
+        where.push(`${nameKey} >= ?`, `${nameKey} < ?`);
+        params.push(options.symbolKind ? normalizedLowerQuery.toUpperCase() : normalizedLowerQuery, upper);
+      }
       where.push("lower(symbol_name) LIKE ? ESCAPE '\\'");
-      params.push(`${escapedLowerQuery}%`);
+      params.push(likePattern);
     } else {
       where.push("lower(symbol_name) LIKE ? ESCAPE '\\'");
       params.push(`%${escapedLowerQuery}%`);
