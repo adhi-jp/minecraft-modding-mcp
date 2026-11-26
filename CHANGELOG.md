@@ -14,6 +14,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Performance
 
 - Scoped text searches read less source from the index when the package or file pattern has a literal prefix. Symbol prefix searches can use the existing name indexes to narrow their candidates.
+- Reading members from a large JAR now builds its entry index in batches, allowing other requests to run during the scan.
 
 ### Documentation
 

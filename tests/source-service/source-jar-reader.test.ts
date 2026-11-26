@@ -583,6 +583,60 @@ test("sourceJarReader: readJarEntryAsBuffer's streaming counter stops an entry t
   );
 });
 
+test("a jar entry reader yields while indexing a large central directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-yield-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  const entryCount = 2_048;
+  await createCraftedJar(jarPath, Array.from({ length: entryCount }, (_, index) => ({
+    name: `sources/Example${index}.java`,
+    data: `class Example${index} {}`
+  })));
+
+  let entriesAtFirstImmediate: number | undefined;
+  const readEntry = yauzl.ZipFile.prototype.readEntry;
+  t.mock.method(yauzl.ZipFile.prototype, "readEntry", function (this: yauzl.ZipFile) {
+    if (this.entriesRead === 0) {
+      this.once("entry", () => {
+        setImmediate(() => {
+          entriesAtFirstImmediate = this.entriesRead;
+        });
+      });
+    }
+    readEntry.call(this);
+  });
+
+  const reader = await createJarEntryReader(jarPath);
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.ok(
+      entriesAtFirstImmediate !== undefined && entriesAtFirstImmediate < entryCount,
+      `the immediate should run before all ${entryCount} entries are indexed, saw ${entriesAtFirstImmediate}`
+    );
+    const lastEntry = await reader.getEntryBuffer("sources/Example2047.java");
+    assert.equal(lastEntry.toString("utf8"), "class Example2047 {}");
+  } finally {
+    await reader.close();
+  }
+});
+
+test("a jar entry reader returns the first occurrence of a duplicate entry name", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-duplicate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  await createCraftedJar(jarPath, [
+    { name: "duplicate.txt", data: "first" },
+    { name: "duplicate.txt", data: "second" }
+  ]);
+
+  const reader = await createJarEntryReader(jarPath);
+  try {
+    assert.equal((await reader.getEntryBuffer("duplicate.txt")).toString("utf8"), "first");
+  } finally {
+    await reader.close();
+  }
+});
+
 test("a jar entry reader's close settles once the jar's file handle is closed", async () => {
   const root = await mkdtemp(join(tmpdir(), "reader-close-"));
   const jarPath = join(root, "sample.jar");

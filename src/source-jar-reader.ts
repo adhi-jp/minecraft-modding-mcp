@@ -675,6 +675,56 @@ function closeIndexedZipFile(zipFile: ZipFile): Promise<void> {
   });
 }
 
+const JAR_INDEX_ENTRIES_PER_TURN = 512;
+
+function readJarEntryIndex(zipFile: ZipFile): Promise<Map<string, ZipEntry>> {
+  return new Promise((resolve, reject) => {
+    const index = new Map<string, ZipEntry>();
+    let entriesRead = 0;
+    let scheduledRead: NodeJS.Immediate | undefined;
+
+    const cleanup = (): void => {
+      clearImmediate(scheduledRead);
+      zipFile.removeListener("entry", onEntry);
+      zipFile.removeListener("end", onEnd);
+      zipFile.removeListener("error", onError);
+    };
+    const onEnd = (): void => {
+      cleanup();
+      resolve(index);
+    };
+    const onError = (error: unknown): void => {
+      cleanup();
+      reject(error);
+    };
+    const readEntry = (): void => {
+      scheduledRead = undefined;
+      try {
+        zipFile.readEntry();
+      } catch (error) {
+        onError(error);
+      }
+    };
+    const onEntry = (entry: ZipEntry): void => {
+      if (isSecureJarEntryPath(entry.fileName) && !index.has(entry.fileName)) {
+        index.set(entry.fileName, entry);
+      }
+      entriesRead += 1;
+      // Buffered reads resolve on nextTick, so yield regularly to let I/O run.
+      if (entriesRead % JAR_INDEX_ENTRIES_PER_TURN === 0) {
+        scheduledRead = setImmediate(readEntry);
+      } else {
+        readEntry();
+      }
+    };
+
+    (zipFile as ZipFile & Pick<EventEmitter, "on">).on("entry", onEntry);
+    zipFile.once("end", onEnd);
+    zipFile.once("error", onError);
+    readEntry();
+  });
+}
+
 /**
  * Opens a jar ONCE, drains its central directory into a name->entry index, and
  * serves repeated entry reads via O(1) lookup + openReadStream. Use this when a
@@ -688,25 +738,11 @@ function closeIndexedZipFile(zipFile: ZipFile): Promise<void> {
  */
 export async function createJarEntryReader(jarPath: string): Promise<JarEntryReader> {
   const zipFile = await openZipFile(jarPath);
-  let closing: Promise<void> | undefined;
-  const index = new Map<string, ZipEntry>();
-  try {
-    while (true) {
-      const entry = await readNextEntry(zipFile);
-      if (!entry) {
-        break;
-      }
-      if (!isSecureJarEntryPath(entry.fileName)) {
-        continue;
-      }
-      if (!index.has(entry.fileName)) {
-        index.set(entry.fileName, entry);
-      }
-    }
-  } catch (error) {
+  const index = await readJarEntryIndex(zipFile).catch(async (error: unknown) => {
     await closeIndexedZipFile(zipFile).catch(() => undefined);
     throw error;
-  }
+  });
+  let closing: Promise<void> | undefined;
 
   return {
     async getEntryBuffer(entryPath: string): Promise<Buffer> {
