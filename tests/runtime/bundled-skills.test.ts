@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after, type TestContext } from "node:test";
 
-import { InMemoryTransport, type JSONRPCMessage, type McpRequestContext } from "@modelcontextprotocol/server";
+import { Client, ProtocolErrorCode } from "@modelcontextprotocol/client";
+import { InMemoryTransport, McpServer, type JSONRPCMessage, type McpRequestContext } from "@modelcontextprotocol/server";
 import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
 import type { SkillCatalog, SkillWarning } from "@modelcontextprotocol/server/ext/skills";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -19,9 +20,9 @@ import { CATALOG_FAMILY_PREFIXES, checkSkillContent, type SkillContentProblem } 
  *    frontmatter, limits) and passes the content checker;
  *  - the content checker catches each kind of problem on a small temporary
  *    fixture (one problem per fixture);
- *  - a failed load and an empty folder each log one warning and yield no
- *    catalog, and a server built without skills (or with an empty catalog)
- *    declares no extension and has no skills sentence in its primer.
+ *  - the loader reports rejected skills and read errors, and a server built
+ *    without skills declares no extension and has no skills sentence in its
+ *    primer.
  */
 
 /**
@@ -142,6 +143,11 @@ const NEGATIVE_FIXTURES: Array<{ kind: string; body: string; expected: SkillCont
     kind: "a link to a skill:// URI instead of a skill-relative path",
     body: "See [the guide](skill://bad-skill/references/missing.md).",
     expected: { kind: "broken-link", file: "bad-skill/SKILL.md", token: "skill://bad-skill/references/missing.md" }
+  },
+  {
+    kind: "an absolute link to a file in the skill",
+    body: "See [the skill](/SKILL.md).",
+    expected: { kind: "broken-link", file: "bad-skill/SKILL.md", token: "/SKILL.md" }
   }
 ];
 
@@ -152,6 +158,19 @@ for (const { kind, body, expected } of NEGATIVE_FIXTURES) {
     assert.deepEqual(checkSkillContent(dir), [expected]);
   });
 }
+
+test("the content checker requires a percent sign in a link target to be escaped", () => {
+  const dir = fixture({
+    "percent-skill/SKILL.md": skillMd(
+      "percent-skill",
+      "See [the malformed link](references/guide%2G.md) and [the encoded link](references/guide%252G.md)."
+    ),
+    "percent-skill/references/guide%2G.md": "# Guide\n"
+  });
+  assert.deepEqual(checkSkillContent(dir), [
+    { kind: "broken-link", file: "percent-skill/SKILL.md", token: "references/guide%2G.md" }
+  ]);
+});
 
 test("the content checker reports a link that leaves the skill folder", () => {
   const dir = fixture({
@@ -218,6 +237,84 @@ for (const [label, makeDir] of [
     assert.equal(events[0]!.root, dir);
   });
 }
+
+test("the bundled loader serves the valid skill and reports why it skipped the rejected skill", async (t) => {
+  const { loadBundledSkills } = await import("../../src/skills.ts");
+  const dir = fixture({
+    "valid-skill/SKILL.md": skillMd("valid-skill", "Body."),
+    "rejected-skill/SKILL.md": skillMd("different-name", "Body.")
+  });
+
+  let catalog: SkillCatalog | undefined;
+  const events = await skillLogEvents(t, async () => {
+    catalog = await loadBundledSkills(dir);
+  });
+
+  assert.deepEqual(catalog?.entries.map((skill) => skill.uri), ["skill://valid-skill/SKILL.md"]);
+  assert.equal(events.length, 1);
+  const [warning] = events;
+  assert.equal(warning!.event, "skills.warning");
+  assert.equal(warning!.level, "warn");
+  assert.equal(warning!.path, "rejected-skill/SKILL.md");
+  assert.match(String(warning!.message), /\bdifferent-name\b/);
+  assert.match(String(warning!.message), /\brejected-skill\b/);
+});
+
+test("the bundled loader includes the rejection reason when no skill can be served", async (t) => {
+  const { loadBundledSkills } = await import("../../src/skills.ts");
+  const dir = fixture({ "rejected-skill/SKILL.md": skillMd("different-name", "Body.") });
+
+  const events = await skillLogEvents(t, async () => {
+    assert.equal(await loadBundledSkills(dir), undefined);
+  });
+
+  assert.equal(events.length, 1);
+  const [warning] = events;
+  assert.equal(warning!.event, "skills.unavailable");
+  assert.equal(warning!.level, "warn");
+  assert.equal(warning!.root, dir);
+  assert.ok(Array.isArray(warning!.problems));
+  const rejected = warning!.problems.find((problem) => problem.path === "rejected-skill/SKILL.md");
+  assert.ok(rejected, "the warning names the rejected file");
+  assert.match(rejected.message, /\bdifferent-name\b/);
+  assert.match(rejected.message, /\brejected-skill\b/);
+});
+
+test("reading a bundled skill file changed after load warns with the file path and reload advice", async (t) => {
+  const { loadBundledSkills } = await import("../../src/skills.ts");
+  const file = "valid-skill/SKILL.md";
+  const uri = `skill://${file}`;
+  const markdown = skillMd("valid-skill", "Original body.");
+  const dir = fixture({ [file]: markdown });
+  const catalog = await loadBundledSkills(dir);
+  assert.ok(catalog);
+
+  const identity = { name: "bundled-skills-test", version: "0.0.0" };
+  const server = new McpServer(identity);
+  const client = new Client(identity);
+  const [clientEnd, serverEnd] = InMemoryTransport.createLinkedPair();
+  t.after(() => server.close());
+  t.after(() => client.close());
+  catalog.attach(server);
+  await server.connect(serverEnd);
+  await client.connect(clientEnd);
+  const { contents: [original] } = await client.readResource({ uri });
+  assert.ok(original && "text" in original);
+  assert.equal(original.text, markdown);
+
+  writeFileSync(join(dir, file), skillMd("valid-skill", "Modified body."));
+  const events = await skillLogEvents(t, async () => {
+    await assert.rejects(client.readResource({ uri }), { code: ProtocolErrorCode.InternalError });
+  });
+
+  assert.equal(events.length, 1);
+  const [warning] = events;
+  assert.equal(warning!.event, "skills.warning");
+  assert.equal(warning!.level, "warn");
+  assert.equal(warning!.path, file);
+  assert.match(String(warning!.message), /\bchanged\b/i);
+  assert.match(String(warning!.message), /\breload\b/i);
+});
 
 type Frame = { id?: unknown; result?: Record<string, unknown>; error?: { code?: number } };
 
