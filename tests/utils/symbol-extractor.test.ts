@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { extractSymbolsFromSource } from "../../src/symbols/symbol-extractor.ts";
+import { extractSymbolsFromCode, extractSymbolsFromSource } from "../../src/symbols/symbol-extractor.ts";
+
+test("a bounded declaration lookup completes a wrapped header but omits later declarations", () => {
+  const code = [
+    "record R(",
+    "    int component) {",
+    "  void run(",
+    "      int arg) {",
+    "  }",
+    "  void later() {}",
+    "}"
+  ];
+  const namesThrough = (line: number) => extractSymbolsFromCode("R.java", code, line).map((symbol) => symbol.symbolName);
+  assert.deepEqual(namesThrough(1), ["R"]);
+  assert.deepEqual(namesThrough(3), ["R", "component", "run"]);
+});
 
 test("extractSymbolsFromSource extracts class/method/field with line numbers", () => {
   const source = [

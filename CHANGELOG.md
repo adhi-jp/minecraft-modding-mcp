@@ -24,6 +24,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `member-list` now warns (`member-pattern-not-regex`) when a `memberPattern` alternative that contains a regular-expression character (`^ $ ( ) [ ] \ * + ? { }`) matches no member in the filtered listing. This warning requires a complete listing in the requested namespace and is omitted on paged or truncated replies. `memberPattern` is a case-insensitive substring match, so an alternative such as `^get$` matched nothing, and nothing said so.
 - The `ERR_INVALID_INPUT` error for a `regex` search query longer than 200 characters suggests shortening the expression or splitting alternatives across calls. For text searches it also explains when a modifier such as `public` narrows the results.
 
+### Performance
+
+- Text searches return faster when the reported matches are near the start of a Java file. `source-search` looks for enclosing declarations only through the last line it reports for that file, and reuses that analysis when another query hits the same lines in an unchanged small file.
+
 ### Documentation
 
 - The bundled `minecraft-mod-development` skill now covers what agents missed when they did not read it:

@@ -238,8 +238,12 @@ export function extractSymbolsFromSource(filePath: string, content: string): Arr
   return extractSymbolsFromCode(filePath, code);
 }
 
-/** Extract symbols from lines already processed by stripJavaNoise. */
-export function extractSymbolsFromCode(filePath: string, code: readonly string[]): Array<ExtractedSymbol> {
+/** Extract declarations through the given 1-based line. Wrapped headers can read ahead in the full lexed source. */
+export function extractSymbolsFromCode(
+  filePath: string,
+  code: readonly string[],
+  throughLine = code.length
+): Array<ExtractedSymbol> {
   const symbols: ExtractedSymbol[] = [];
   const qualifiedName = sourcePathToFqcn(filePath);
 
@@ -352,7 +356,8 @@ export function extractSymbolsFromCode(filePath: string, code: readonly string[]
     }
   };
 
-  for (let index = 0; index < code.length; index += 1) {
+  const lineCount = Math.min(throughLine, code.length);
+  for (let index = 0; index < lineCount; index += 1) {
     const text = code[index] ?? "";
     // Drop a single leading "}"/"{" so "} public void foo() {" still parses, but let the
     // scope state see it first.
@@ -385,6 +390,7 @@ export function extractSymbolsFromCode(filePath: string, code: readonly string[]
             new RegExp(`\\brecord\\s+${symbolName.replaceAll("$", "\\$")}(?![\\w$])`)
           );
           for (const component of recordComponents(code, index, column + Math.max(0, nameAt))) {
+            if (component.index >= lineCount) break;
             push("field", component.name, component.index);
           }
         }

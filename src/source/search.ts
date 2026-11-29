@@ -775,10 +775,10 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         continue;
       }
       if (matchesPerFile !== undefined) {
-        listMatchingLines(hit, content, query, match, linePattern, matchesPerFile);
+        listMatchingLines(hit, content, query, match, linePattern, matchesPerFile, svc.state.declarationLookups);
         continue;
       }
-      const enclosingSymbol = findEnclosingSymbol(hit.filePath, content, hit.line!);
+      const enclosingSymbol = findEnclosingSymbol(hit.filePath, content, hit.line!, svc.state.declarationLookups);
       if (enclosingSymbol) {
         hit.enclosingSymbol = enclosingSymbol;
       }
@@ -1043,7 +1043,8 @@ function listMatchingLines(
   query: string,
   match: SearchMatch,
   globalPattern: RegExp | undefined,
-  keep: number
+  keep: number,
+  declarationLookups: SourceService["state"]["declarationLookups"]
 ): void {
   const nextMatch = contentMatchScanner(content, query, match, globalPattern);
   const listed: Array<{ line: number; context: string }> = [];
@@ -1077,7 +1078,7 @@ function listMatchingLines(
     from = lineEnd + 1;
   }
 
-  const enclosingSymbolAt = enclosingSymbolFinder(hit.filePath, content);
+  const enclosingSymbolAt = enclosingSymbolFinder(hit.filePath, content, listed.at(-1)?.line, declarationLookups);
   hit.matchCount = count;
   hit.matches = listed.map(({ line, context }) => {
     const enclosingSymbol = enclosingSymbolAt(line);

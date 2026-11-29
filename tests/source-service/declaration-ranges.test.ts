@@ -1,7 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { findEnclosingSymbol } from "../../src/source/declaration-ranges.ts";
+import { LruList } from "../../src/lru-list.ts";
+import { enclosingSymbolFinder, findEnclosingSymbol, type CachedDeclarationLookup } from "../../src/source/declaration-ranges.ts";
+
+test("declaration lookups reuse a covered prefix and bound the source retained across searches", () => {
+  const cache = new LruList<CachedDeclarationLookup>();
+  const source = "class A {\n  int x;\n}";
+  const find = enclosingSymbolFinder("A.java", source, 3, cache);
+  assert.equal(enclosingSymbolFinder("A.java", source, 2, cache), find);
+  assert.equal(find(2)?.symbolName, "x");
+  const large = source + " ".repeat(64 * 1024);
+  assert.equal(enclosingSymbolFinder("Large.java", large, 2, cache)(2)?.symbolName, "x");
+  assert.equal(cache.size, 1);
+
+  for (let index = 0; index < 1000; index++) {
+    enclosingSymbolFinder(`Small${index}.java`, source, 2, cache);
+  }
+  assert.ok(cache.size < 1000);
+  assert.equal(cache.touch("A.java"), undefined);
+});
 
 // Every expected start and end line below is read off the numbered fixture text by hand.
 

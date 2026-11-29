@@ -1,4 +1,5 @@
 import type { SymbolKind } from "../source-service.js";
+import type { LruList } from "../lru-list.js";
 import { stripJavaNoise } from "../symbols/java-lexer.js";
 import { extractSymbolsFromCode } from "../symbols/symbol-extractor.js";
 
@@ -11,6 +12,17 @@ export type EnclosingSymbol = {
 };
 
 type ExtractedSymbol = ReturnType<typeof extractSymbolsFromCode>[number];
+type FindDeclaration = (line: number) => EnclosingSymbol | undefined;
+
+export interface CachedDeclarationLookup {
+  content: string;
+  throughLine: number;
+  find: FindDeclaration;
+}
+
+// Bound both the number and the size of source files whose parsed declarations survive a search.
+const MAX_CACHED_FILES = 256;
+const MAX_CACHED_FILE_CHARS = 4096;
 
 interface DeclarationScan {
   /** Index of the line the declaration's range ends on. */
@@ -93,19 +105,34 @@ function scanDeclaration(code: readonly string[], startIndex: number, kind: Symb
  * on its own symbol line, so annotation lines above it are outside. Undefined when no
  * declaration contains the line, e.g. on the package line, an import or a header comment.
  */
-export function findEnclosingSymbol(filePath: string, content: string, line: number): EnclosingSymbol | undefined {
-  return enclosingSymbolFinder(filePath, content)(line);
+export function findEnclosingSymbol(
+  filePath: string,
+  content: string,
+  line: number,
+  cache?: LruList<CachedDeclarationLookup>
+): EnclosingSymbol | undefined {
+  return enclosingSymbolFinder(filePath, content, line, cache)(line);
 }
 
 /**
- * `findEnclosingSymbol` for many lines of one file: the file is lexed and its declarations
- * extracted once, and each declaration's range is scanned at most once across all lines.
+ * Build a lookup for lines up to lastHitLine (inclusive), or the whole file when omitted.
+ * Range scans use the full lexed file to find closing braces beyond the last hit.
  */
-export function enclosingSymbolFinder(filePath: string, content: string): (line: number) => EnclosingSymbol | undefined {
+export function enclosingSymbolFinder(
+  filePath: string,
+  content: string,
+  lastHitLine = Infinity,
+  cache?: LruList<CachedDeclarationLookup>
+): FindDeclaration {
+  const smallFileCache = content.length <= MAX_CACHED_FILE_CHARS ? cache : undefined;
+  const cached = smallFileCache?.touch(filePath);
+  if (cached && cached.content === content && cached.throughLine >= lastHitLine) {
+    return cached.find;
+  }
   const code = stripJavaNoise(content.split(/\r?\n/));
   // Sorting by descending start line (stable, so extractor order breaks ties) puts inner
   // declarations first; filtering the sorted list keeps that order.
-  const symbols = extractSymbolsFromCode(filePath, code).sort((left, right) => right.line - left.line);
+  const symbols = extractSymbolsFromCode(filePath, code, lastHitLine).sort((left, right) => right.line - left.line);
   const scans = new Map<ExtractedSymbol, DeclarationScan>();
   const scanOf = (symbol: ExtractedSymbol): DeclarationScan => {
     let scan = scans.get(symbol);
@@ -131,7 +158,7 @@ export function enclosingSymbolFinder(filePath: string, content: string): (line:
     symbol.symbolKind === "field"
     && recordHeaders.some((header) => symbol.line >= header.start && symbol.line <= header.end);
 
-  return (line) => {
+  const find: FindDeclaration = (line) => {
     // Only a declaration starting at or above the line can contain it.
     let best: { symbol: ExtractedSymbol; endLine: number } | undefined;
     for (const symbol of symbols) {
@@ -156,4 +183,11 @@ export function enclosingSymbolFinder(filePath: string, content: string): (line:
       endLine: best.endLine
     };
   };
+  if (smallFileCache) {
+    smallFileCache.upsert(filePath, { content, throughLine: lastHitLine, find });
+    if (smallFileCache.size > MAX_CACHED_FILES) {
+      smallFileCache.remove(smallFileCache.peekOldest()!.key);
+    }
+  }
+  return find;
 }

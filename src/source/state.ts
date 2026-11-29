@@ -6,8 +6,10 @@
  */
 
 import { LruList } from "../lru-list.js";
+import type { CachedDeclarationLookup } from "./declaration-ranges.js";
 
 export class SourceServiceState {
+  readonly declarationLookups = new LruList<CachedDeclarationLookup>();
   cacheTotalContentBytes = 0;
   readonly remappedJarBytes = new Map<string, number>();
   /**

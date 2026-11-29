@@ -42,6 +42,25 @@ async function hitOf(request: Omit<SearchClassSourceRequest, "artifactId">, file
   return hit as typeof hit & { matchCount?: number; matches?: Array<{ line: number; context: string; enclosingSymbol?: unknown }> };
 }
 
+test("repeated text lookups on the same path use the current file and cover later matches", async () => {
+  const path = "pkg/Mutable.java";
+  const source = ["class Mutable {", "  int first;", "  int second;", "}"].join("\n");
+  const { service, resolved } = await createResolvedSearchFixture({
+    rootPrefix: "search-declarations-", jarBaseName: "mutable", sourceEntries: { [path]: source }
+  });
+  const lookup = async (query: string) => {
+    const { hits } = await service.searchClassSource({ artifactId: resolved.artifactId, intent: "text", query });
+    return hits[0]?.enclosingSymbol?.symbolName;
+  };
+  assert.equal(await lookup("first"), "first");
+  assert.equal(await lookup("second"), "second");
+  const edited = source.replace("int second;", "int renamed; // second");
+  service.filesRepo.replaceFilesForArtifact(resolved.artifactId, [{
+    filePath: path, content: edited, contentBytes: Buffer.byteLength(edited), contentHash: ""
+  }]);
+  assert.equal(await lookup("second"), "renamed");
+});
+
 test("without matchesPerFile a content hit keeps its first-match shape and carries no matches", async () => {
   for (const queryMode of ["auto", "literal"] as const) {
     const hit = await hitOf({ query: "needleToken", queryMode });
