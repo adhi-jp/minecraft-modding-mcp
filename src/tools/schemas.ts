@@ -110,6 +110,11 @@ type TargetFieldsOf = (kind: TargetKind) => {
 /** Each shared `target` schema with the kinds it takes and the fields of each kind. */
 const sharedTargetSchemas = new WeakMap<object, { kinds: readonly TargetKind[]; fieldsOf: TargetFieldsOf }>();
 
+/**
+ * The `target` description: `kind:fields` per kind, `?` marking an optional
+ * field. Every tool that takes a `target` repeats it, so it is kept terse to
+ * leave each tool's advertisement under its size cap.
+ */
 function describeTargetKinds(
   kinds: readonly TargetKind[],
   fieldsOf: TargetFieldsOf
@@ -117,13 +122,17 @@ function describeTargetKinds(
   const parts = kinds.map((kind) => {
     const { required, optional } = fieldsOf(kind);
     if (kind === "dependency") {
-      // One of dependencyVersion and projectPath is required.
+      // One of dependencyVersion and projectPath is required. The Fabric API
+      // umbrella artifact is named because agents otherwise unpack its jars by
+      // hand; class-find, source-read and member-list on it reach the nested
+      // module jars.
       const rest = optional.filter((field) => field !== "dependencyVersion" && field !== "projectPath");
-      return `dependency: ${[...required, "dependencyVersion|projectPath", ...rest.map((field) => `${field}?`)].join(",")}`;
+      const fields = [...required, "dependencyVersion|projectPath", ...rest.map((field) => `${field}?`)].join(",");
+      return `dependency:${fields} (Fabric API: net.fabricmc.fabric-api,fabric-api)`;
     }
-    return `${kind}: ${[...required, ...optional.map((field) => `${field}?`)].join(",")}`;
+    return `${kind}:${[...required, ...optional.map((field) => `${field}?`)].join(",")}`;
   });
-  return `Fields per kind (?=optional): ${parts.join("; ")}. Other fields rejected.`;
+  return `${parts.join("; ")}. No others.`;
 }
 
 /**

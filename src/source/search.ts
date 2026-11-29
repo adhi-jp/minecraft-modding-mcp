@@ -36,7 +36,7 @@ interface IndexedSymbolHit {
 }
 
 const SYMBOL_KINDS: SymbolKind[] = ["class", "interface", "enum", "record", "method", "field"];
-const MAX_REGEX_QUERY_LENGTH = 200;
+export const MAX_REGEX_QUERY_LENGTH = 200;
 const MAX_REGEX_RESULT_LIMIT = 100;
 const GLOB_REGEX_CACHE = new Map<string, RegExp>();
 const GLOB_EXPANSIONS_REGEX_CACHE = new Map<string, RegExp>();
@@ -620,7 +620,12 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         message: `Regex query exceeds max length of ${MAX_REGEX_QUERY_LENGTH} characters.`,
         details: {
           queryLength: query.length,
-          maxLength: MAX_REGEX_QUERY_LENGTH
+          maxLength: MAX_REGEX_QUERY_LENGTH,
+          nextAction:
+            `Shorten the regular expression to at most ${MAX_REGEX_QUERY_LENGTH} characters. ` +
+            "If it contains alternatives, split them across several search-class-source calls. " +
+            "Regular expressions ignore case and have no implicit anchors." +
+            (intent === "text" ? " Include a declaration modifier such as `public` only when filtering by it." : "")
         }
       });
     }

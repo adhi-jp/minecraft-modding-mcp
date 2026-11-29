@@ -117,6 +117,7 @@ test("resolveArtifact accepts mapping mojang on a jar proven to be a Minecraft 2
 });
 
 test("resolveArtifact honors disabled decompilation for proven modern runtime targets", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
   for (const kind of ["jar", "version"] as const) {
     await t.test(kind, async () => {
       const root = await mkdtemp(join(tmpdir(), "unobf-runtime-no-decompile-"));
@@ -126,9 +127,7 @@ test("resolveArtifact honors disabled decompilation for proven modern runtime ta
         [SHARED_CONSTANTS]: CLASS_BYTES
       });
       await withVersionManifestStub({ version: "26.2", clientJarBytes: await readFile(jarPath) }, async () => {
-        const service = await makeService(root);
-        let ingested = false;
-        service.ingestIfNeeded = async () => { ingested = true; };
+        const service = new SourceService(buildTestConfig(root));
         await assert.rejects(
           () => service.resolveArtifact({
             target: { kind, value: kind === "jar" ? jarPath : "26.2" },
@@ -137,7 +136,7 @@ test("resolveArtifact honors disabled decompilation for proven modern runtime ta
           }),
           expectAppErrorCode(ERROR_CODES.SOURCE_NOT_FOUND)
         );
-        assert.equal(ingested, false, "disabled decompilation must reject before ingestion");
+        assert.equal(service.artifactsRepo.countArtifacts(), 0, "the refused target must leave no indexed artifact");
       });
     });
   }

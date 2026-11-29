@@ -1122,8 +1122,8 @@ export class SourceService {
     return indexer.getArtifact(this, artifactId);
   }
 
-  async ingestIfNeeded(resolved: ResolvedSourceArtifact): Promise<void> {
-    return indexer.ingestIfNeeded(this, resolved);
+  async ingestIfNeeded(resolved: ResolvedSourceArtifact, decompileDeclined?: () => Error): Promise<void> {
+    return indexer.ingestIfNeeded(this, resolved, decompileDeclined);
   }
 
   private refreshCacheMetrics(): void {

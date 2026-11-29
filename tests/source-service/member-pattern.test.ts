@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { matchesMemberPattern } from "../../src/source/member-pattern.ts";
+import { matchesMemberPattern, regexLikeMemberAlternatives } from "../../src/source/member-pattern.ts";
 
 test("matchesMemberPattern: pipe pattern matches any alternative", () => {
   const pattern = "getStateForPlacement|canSurvive|setPlacedBy";
@@ -33,4 +33,9 @@ test("matchesMemberPattern: empty and whitespace alternatives are ignored", () =
 test("matchesMemberPattern: no usable alternative matches nothing", () => {
   assert.equal(matchesMemberPattern("anything", "|||"), false);
   assert.equal(matchesMemberPattern("anything", "   "), false);
+});
+
+test("regexLikeMemberAlternatives keeps distinct regex-like alternatives in input order and spelling", () => {
+  assert.deepEqual(regexLikeMemberAlternatives("^Get$| put$ |get|^Get$"), ["^Get$", "put$"]);
+  assert.deepEqual(regexLikeMemberAlternatives("get|put| "), []);
 });

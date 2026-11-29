@@ -642,6 +642,31 @@ function normalizeAccessTransformerNamespace(
   return undefined;
 }
 
+/**
+ * The recovery calls of a refusal that resolve again, with the caller's
+ * `allowDecompile: false` kept: each such call defaults to `true`, so a replay
+ * without the flag would start the decompile the caller declined.
+ */
+function keepDecompileDeclined(
+  details: Record<string, unknown>,
+  allowDecompile: boolean | undefined
+): Record<string, unknown> {
+  if (allowDecompile !== false) {
+    return details;
+  }
+  const declined = (call: unknown): unknown => {
+    if (typeof call !== "object" || call === null) return call;
+    const { tool, params } = call as { tool?: unknown; params?: unknown };
+    if (tool !== "resolve-artifact" || typeof params !== "object" || params === null) return call;
+    return { ...call, params: { ...params, allowDecompile: false } };
+  };
+  return {
+    ...details,
+    ...(details.suggestedCall !== undefined ? { suggestedCall: declined(details.suggestedCall) } : {}),
+    ...(Array.isArray(details.exampleCalls) ? { exampleCalls: details.exampleCalls.map(declined) } : {})
+  };
+}
+
 function buildResolveArtifactParams(
   target: SourceTargetInput,
   extra: Record<string, unknown> = {}
@@ -1950,6 +1975,40 @@ function buildLegacyMappingFallback(args: {
   };
 }
 
+/**
+ * The refusal of a target whose source only a decompile this call declined
+ * would produce. A Minecraft version or runtime jar is named by its version,
+ * not by the cache path of its downloaded jar, and its hint says why no other
+ * source exists.
+ */
+function decompileDeclinedError(input: {
+  value: string;
+  minecraftVersion: string | undefined;
+  jarPath: string | undefined;
+  adjacentSourceCandidates: string[] | undefined;
+}) {
+  const details = { jarPath: input.jarPath, adjacentSourceCandidates: input.adjacentSourceCandidates };
+  if (input.minecraftVersion === undefined) {
+    return createError({
+      code: ERROR_CODES.SOURCE_NOT_FOUND,
+      message: `No source jar was found for "${input.value}" and decompile is disabled.`,
+      details
+    });
+  }
+  const version = input.minecraftVersion;
+  return createError({
+    code: ERROR_CODES.SOURCE_NOT_FOUND,
+    message: `No source jar was found for Minecraft ${version}, its decompiled source is not cached, and decompile is disabled.`,
+    details: {
+      ...details,
+      version,
+      nextAction:
+        `Minecraft versions publish no sources jar, so Minecraft ${version} is readable only from its decompilation, ` +
+        "which allowDecompile: false does not start."
+    }
+  });
+}
+
 export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput): Promise<ResolveArtifactOutput> {
   let workspaceProvenance: WorkspaceResolutionProvenance | undefined;
   let dependencyProvenance: DependencyResolutionProvenance | undefined;
@@ -2130,7 +2189,15 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
     const resolved = await resolveSourceTargetInternal(
       resolvedTarget,
       {
-        allowDecompile: effectiveMapping === "mojang" ? true : input.allowDecompile ?? true,
+        // Resolving a jar or version target runs no decompiler: it only names
+        // the artifact decompilation would produce, so `allowDecompile: false`
+        // is applied below, where an artifact already decompiled and indexed
+        // is told apart from one that would need a decompile. A coordinate
+        // keeps the refusal at the resolver, before a binary is downloaded:
+        // the legacy Mojang remap is the only decompile the flag does not
+        // decline, and its gate never opens for a coordinate.
+        allowDecompile:
+          kind !== "coordinate" || binaryRemapGate.allowBinaryRemap ? true : input.allowDecompile ?? true,
         mappingVariant: binaryRemapGate.mappingVariant,
         ...(proveRuntimeJar
           ? {
@@ -2169,17 +2236,6 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
     }
     resolved.version = resolvedVersion;
 
-    if (runtimeNamesUnobfuscated && input.allowDecompile === false && resolved.isDecompiled) {
-      throw createError({
-        code: ERROR_CODES.SOURCE_NOT_FOUND,
-        message: `No source jar was found for "${value}" and decompile is disabled.`,
-        details: {
-          jarPath: resolved.binaryJarPath,
-          adjacentSourceCandidates: resolved.adjacentSourceCandidates
-        }
-      });
-    }
-
     let mappingDecision: ReturnType<typeof applyMappingPipeline>;
     try {
       mappingDecision = applyMappingPipeline({
@@ -2215,7 +2271,7 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
         throw createError({
           code: ERROR_CODES.MAPPING_NOT_APPLIED,
           message: caughtError.message,
-          details: {
+          details: keepDecompileDeclined({
             ...(caughtError.details ?? {}),
             artifactOrigin: resolved.origin,
             searchedPaths: versionSourceDiscovery?.searchedPaths ?? [],
@@ -2224,7 +2280,7 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
             recommendedCommand: buildVersionSourceRecoveryCommand(input.projectPath),
             nextAction,
             ...fallbackGated
-          }
+          }, input.allowDecompile)
         });
       } else {
         throw caughtError;
@@ -2236,7 +2292,7 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
         throw createError({
           code: ERROR_CODES.MAPPING_NOT_APPLIED,
           message: `Requested ${effectiveMapping} mapping cannot be guaranteed because artifact version is unknown.`,
-          details: {
+          details: keepDecompileDeclined({
             mapping: effectiveMapping,
             target: { kind, value },
             nextAction:
@@ -2260,7 +2316,7 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
                 }
               ]
             })
-          }
+          }, input.allowDecompile)
         });
       }
 
@@ -2389,7 +2445,17 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
       coordinate: resolved.coordinate
     });
     resolved.artifactAlias = artifactAlias;
-    await svc.ingestIfNeeded(resolved);
+    // Only a gated Mojang remap of an obfuscated release can start a decompile
+    // under false. The indexer can still serve a current index without rebuilding.
+    const decompileDeclined = input.allowDecompile === false && resolved.isDecompiled && !binaryRemapGate.allowBinaryRemap
+      ? () => decompileDeclinedError({
+          value,
+          minecraftVersion,
+          jarPath: resolved.binaryJarPath,
+          adjacentSourceCandidates: resolved.adjacentSourceCandidates
+        })
+      : undefined;
+    await svc.ingestIfNeeded(resolved, decompileDeclined);
 
     let sampleEntries: string[] | undefined;
     if (input.includeSampleEntries && resolved.sourceJarPath) {

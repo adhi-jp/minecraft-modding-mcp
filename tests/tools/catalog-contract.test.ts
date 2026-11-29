@@ -271,6 +271,19 @@ function assertFindings(findings: string[], expected: RegExp[]): void {
   }
 }
 
+test("the shared target description lists each kind's fields and names the Fabric API artifact only with the dependency kind", () => {
+  const withDependency = targetSchema(["version", "jar", "dependency"]).description ?? "";
+  assert.match(withDependency, /^version:version,projectPath\?,scope\?; jar:jarPath; dependency:/, "kinds in order, ? marks an optional field");
+  assert.match(
+    withDependency,
+    /dependency:group,name,dependencyVersion\|projectPath \(Fabric API: net\.fabricmc\.fabric-api,fabric-api\)/,
+    "the dependency kind names the Fabric API umbrella artifact"
+  );
+  assert.match(withDependency, /\. No others\.$/, "the description says no other field is taken");
+  const withoutDependency = targetSchema(["version", "workspace"], { version: [] }).description ?? "";
+  assert.equal(withoutDependency, "version:version; workspace:projectPath,scope?. No others.");
+});
+
 test("the shape lint reports combinators, open control objects and deep nesting", () => {
   const listed = listedFixture("class-probe-shape");
   assertFindings(lintSchemaShape("class-probe-shape", listed.inputSchema), [

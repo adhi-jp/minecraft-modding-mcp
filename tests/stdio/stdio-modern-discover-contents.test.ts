@@ -7,6 +7,7 @@ import test, { after, before } from "node:test";
 import { SERVER_INFO_META_KEY } from "@modelcontextprotocol/server";
 
 import { SERVER_IDENTITY } from "../../src/server-identity.ts";
+import { withEnv } from "../helpers/env.ts";
 import { MODERN_META, legacyHandshake, startInProcessSession, type InProcessSession } from "./inprocess-era-serve.ts";
 
 /**
@@ -32,10 +33,12 @@ import { MODERN_META, legacyHandshake, startInProcessSession, type InProcessSess
  *    tests/stdio/stdio-dependency-method-inventory.test.ts;
  *  - identity in result._meta[SERVER_INFO_META_KEY], never a body field;
  *  - `instructions`: the primer for AI agents, the same text the legacy
- *    `initialize` result carries; its catalog part ends with the sentence
- *    naming the bundled skills' SKILL.md URIs, and with the 8.x aliases
- *    served (as in this file) the sentence naming them as deprecated aliases
- *    follows (the switched-off text is pinned in
+ *    `initialize` result carries; it opens with the sentence naming the
+ *    bundled skills' SKILL.md URIs and the targets for Minecraft and for
+ *    loader and library classes, all inside its first 240 characters (a
+ *    client may show only the opening), and with the 8.x aliases served (as
+ *    in this file) it ends with the sentence naming them as deprecated
+ *    aliases (the switched-off text is pinned in
  *    tests/aliases/alias-toggle-off.test.ts);
  *  - resultType "complete";
  *  - adopted cache row: ttlMs 0, cacheScope "private".
@@ -43,11 +46,14 @@ import { MODERN_META, legacyHandshake, startInProcessSession, type InProcessSess
 
 /** The primer's last sentence while the 8.x aliases are served. */
 const ALIAS_SENTENCE =
-  /The 8\.x tools listed after them are deprecated aliases, removed in 10\.0\.0; their replies name the catalog tools to use in `meta\.deprecated\.replacedBy`\.$/;
+  /The 8\.x tools listed last are deprecated aliases, removed in 10\.0\.0; their replies name the catalog tools to use in `meta\.deprecated\.replacedBy`\.$/;
 
-/** The sentence naming the bundled skills, right before the alias sentence. */
+/** The sentence naming the bundled skills, which opens the primer. */
 const SKILLS_SENTENCE =
-  "Agent skills for working with these tools are served at `skill://minecraft-mod-development/SKILL.md` and `skill://minecraft-nbt-editing/SKILL.md`.";
+  "Agent skills: `skill://minecraft-mod-development/SKILL.md`, `skill://minecraft-nbt-editing/SKILL.md`.";
+
+/** How much of the primer a client that shows only its opening is assumed to show. */
+const OPENING_LENGTH = 240;
 
 const root = mkdtempSync(join(tmpdir(), "p3-discover-"));
 process.env.MCP_CACHE_DIR = join(root, "cache");
@@ -106,15 +112,24 @@ test("server/discover advertises the complete approved contents (versions, capab
 
   const { serverInstructions } = await import("../../src/index.ts");
   assert.equal(result.instructions, serverInstructions(true), "discover carries the primer for a server that serves the 8.x aliases");
-  assert.match(String(result.instructions), ALIAS_SENTENCE, "the primer ends with the deprecated-alias sentence");
-  const parts = String(result.instructions).split(` ${SKILLS_SENTENCE} `);
-  assert.equal(parts.length, 2, "the skills sentence appears exactly once, inside the primer");
-  const [toolPrimer, afterSkills] = parts;
-  assert.ok(afterSkills !== undefined && ALIAS_SENTENCE.test(afterSkills), "the skills sentence comes right before the alias sentence");
-  assert.ok(`${toolPrimer!} ${afterSkills}`.length <= 700, "the tool vocabulary and alias sentences stay short");
+  const instructions = String(result.instructions);
+  assert.match(instructions, ALIAS_SENTENCE, "the primer ends with the deprecated-alias sentence");
+  assert.ok(instructions.startsWith(`${SKILLS_SENTENCE} `), "the skills sentence opens the primer");
+  assert.equal(instructions.split(SKILLS_SENTENCE).length, 2, "the skills sentence appears exactly once");
+  const opening = instructions.slice(0, OPENING_LENGTH);
+  assert.match(opening, /Minecraft classes: `version` target \(26\.1\+ ship Mojang names\)/, "the opening names the target for Minecraft classes");
   assert.match(
-    String(result.instructions),
-    /`version` before 26\.1 without `projectPath` [^.]*vanilla Minecraft in Mojang names\./,
+    opening,
+    /Fabric API, loader and library classes: `dependency` with `projectPath`\./,
+    "the opening names the target for loader and library classes"
+  );
+  assert.ok(
+    instructions.length - SKILLS_SENTENCE.length - instructions.match(ALIAS_SENTENCE)![0].length <= 600,
+    "the tool vocabulary stays short"
+  );
+  assert.match(
+    instructions,
+    /Before 26\.1, a `version` target without `projectPath` defaults to vanilla in Mojang names\./,
     "the primer says what a version target means"
   );
 
@@ -129,13 +144,27 @@ test("server/discover advertises the complete approved contents (versions, capab
   );
 });
 
+test("the primer names the coordinate target when dependency targets are disabled", async () => {
+  await withEnv({ DEPENDENCY_TARGET_OFF: "1" }, async () => {
+    const session = await startInProcessSession();
+    try {
+      const frame = await session.request({
+        jsonrpc: "2.0", id: "coordinate-primer", method: "server/discover", params: { _meta: MODERN_META }
+      });
+      assert.match(String(frame.result?.instructions).slice(0, OPENING_LENGTH), /library classes: `coordinate`/);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
 test("the legacy initialize result carries the same instructions primer as server/discover", async () => {
   const init = await legacyHandshake(legacy, "2025-06-18", "discover-contents-legacy-init");
   assert.equal(init.error, undefined, "the legacy initialize must be served");
   const { serverInstructions } = await import("../../src/index.ts");
   assert.equal(init.result?.instructions, serverInstructions(true));
   assert.match(String(init.result?.instructions), ALIAS_SENTENCE);
-  assert.ok(String(init.result?.instructions).includes(` ${SKILLS_SENTENCE} `), "the legacy primer names the skills too");
+  assert.ok(String(init.result?.instructions).startsWith(`${SKILLS_SENTENCE} `), "the legacy primer opens with the skills too");
   assert.deepEqual(
     Object.keys(init.result ?? {}),
     ["protocolVersion", "capabilities", "serverInfo", "instructions"],

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
+import { javaRunner, type JavaProcessOptions } from "../../src/java-process.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
+import { withGlobalFetch } from "../helpers/env.ts";
 import { createJar } from "../helpers/zip.ts";
 import {
   type SourceServiceFixture,
@@ -656,3 +658,146 @@ test(
     );
   }
 );
+
+test("mapping mojang does not let allowDecompile false download or decompile a binary-only coordinate or dependency", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const remoteBinaryFixture = join(await mkdtemp(join(tmpdir(), "service-mojang-no-decompile-remote-")), "binary.jar");
+  await createJar(remoteBinaryFixture, {
+    "com/example/BinaryOnly.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe])
+  });
+  const remoteBinaryBytes = await readFile(remoteBinaryFixture);
+
+  const targets: Array<[string, Record<string, unknown>]> = [
+    ["coordinate", { kind: "coordinate", value: "com.example:binary-only:1.0.0" }],
+    ["dependency", { kind: "dependency", group: "com.example", name: "binary-only", version: "1.0.0" }]
+  ];
+  for (const [label, target] of targets) {
+    await t.test(label, async () => {
+      const root = await mkdtemp(join(tmpdir(), "service-mojang-no-decompile-"));
+      let binaryFetches = 0;
+      const fetchStub: typeof fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith(".jar") && !url.endsWith("-sources.jar")) {
+          binaryFetches += 1;
+          return new Response(remoteBinaryBytes, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      const service = new SourceService(buildTestConfig(root, { sourceRepos: ["https://repo.example.test"] }));
+      let ingests = 0;
+      (service as unknown as { ingestIfNeeded: (resolved: unknown) => Promise<void> }).ingestIfNeeded =
+        async () => {
+          ingests += 1;
+        };
+
+      await withGlobalFetch(fetchStub, async () => {
+        await assert.rejects(
+          service.resolveArtifact({ target, mapping: "mojang", allowDecompile: false } as any),
+          (error: unknown) => {
+            assert.equal((error as { code?: string }).code, ERROR_CODES.SOURCE_NOT_FOUND, String(error));
+            const nextAction = String((error as { details?: Record<string, unknown> }).details?.nextAction);
+            assert.match(nextAction, /readable only from its decompilation, which allowDecompile: false does not start/);
+            assert.match(nextAction, /only this server's own cache/);
+            return true;
+          }
+        );
+        assert.equal(binaryFetches, 0, `${label}: the refusal downloads no binary`);
+        assert.equal(ingests, 0, `${label}: the refusal decompiles nothing`);
+
+        // Positive control: the same target without the flag does fetch the binary.
+        await service.resolveArtifact({ target, mapping: "mojang" } as any).catch(() => undefined);
+        assert.equal(binaryFetches, 1, `${label}: positive control: the default call downloads the binary`);
+      });
+    });
+  }
+});
+
+test("allowDecompile false refuses to rebuild when a current index is evicted before ingestion", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-decompile-eviction-"));
+  const version = "26.3";
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, { "net/minecraft/server/Main.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe]) });
+  const vineflowerJarPath = join(root, "vineflower.jar");
+  await writeFile(vineflowerJarPath, "stub");
+
+  const decompiledDirs: string[] = [];
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  t.mock.method(javaRunner, "run", async (options: JavaProcessOptions) => {
+    const outputDir = options.args.at(-1)!;
+    decompiledDirs.push(outputDir);
+    await mkdir(join(outputDir, "net", "minecraft", "server"), { recursive: true });
+    await writeFile(join(outputDir, "net", "minecraft", "server", "Main.java"), "package net.minecraft.server; public class Main {}\n");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+
+  await withVersionManifestStub({ version, clientJarBytes: await readFile(jarPath) }, async () => {
+    const service = new SourceService(buildTestConfig(root, { vineflowerJarPath }));
+    const options = { target: { kind: "version", value: version }, mapping: "mojang" } as const;
+    const { artifactId } = await service.resolveArtifact(options);
+    assert.equal((await service.resolveArtifact({ ...options, allowDecompile: false })).artifactId, artifactId);
+    assert.equal(decompiledDirs.length, 1);
+
+    const ingestIfNeeded = service.ingestIfNeeded.bind(service);
+    t.mock.method(service, "ingestIfNeeded", async (...args: Parameters<typeof ingestIfNeeded>) => {
+      await rm(decompiledDirs[0]!, { recursive: true, force: true });
+      service.artifactsRepo.deleteArtifact(artifactId);
+      return ingestIfNeeded(...args);
+    });
+
+    await assert.rejects(service.resolveArtifact({ ...options, allowDecompile: false }), (error: unknown) => {
+      const { code, message, details } = error as { code?: string; message: string; details?: Record<string, unknown> };
+      assert.equal(code, ERROR_CODES.SOURCE_NOT_FOUND);
+      assert.match(message, /Minecraft 26\.3/);
+      assert.equal(details?.version, version);
+      assert.match(String(details?.nextAction), /allowDecompile: false does not start/);
+      return true;
+    });
+    assert.equal(decompiledDirs.length, 1, "the refused rebuild starts no further decompilation");
+    assert.equal(service.artifactsRepo.getArtifact(artifactId), undefined);
+  });
+});
+
+test("allowDecompile false still remaps a release before 26.1 to Mojang names", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-legacy-remap-no-decompile-"));
+  const version = "1.21.10";
+  const versionJarPath = join(root, "client-1.21.10.jar");
+  await createJar(versionJarPath, {
+    "net/minecraft/world/item/Item.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe])
+  });
+  const tinyRemapperJarPath = join(root, "tiny-remapper.jar");
+  await writeFile(tinyRemapperJarPath, "stub");
+  // A cached merged Mojang tiny file keeps the gate from fetching mappings.
+  await mkdir(join(root, "cache", "mappings"), { recursive: true });
+  await writeFile(join(root, "cache", "mappings", `${version}-mojang-merged.tiny`), "tiny\t2\t0\tofficial\tnamed\n");
+
+  const service = new SourceService(buildTestConfig(root, { tinyRemapperJarPath }));
+  (service as unknown as { versionService: unknown }).versionService = {
+    async resolveVersionJar(requested: string) {
+      return { version: requested, jarPath: versionJarPath, source: "downloaded" as const, clientJarUrl: `https://example.test/${requested}.jar` };
+    }
+  };
+  const existingMappingService = (service as unknown as { mappingService: Record<string, unknown> }).mappingService;
+  (service as unknown as { mappingService: Record<string, unknown> }).mappingService = {
+    ...existingMappingService,
+    async checkMappingHealth() {
+      return { mojangMappingsAvailable: true, tinyMappingsAvailable: true, memberRemapAvailable: true, degradations: [] };
+    }
+  };
+  let ingests = 0;
+  (service as unknown as { ingestIfNeeded: (resolved: unknown) => Promise<void> }).ingestIfNeeded = async () => {
+    ingests += 1;
+  };
+
+  const resolved = await service.resolveArtifact({
+    target: { kind: "version", value: version },
+    mapping: "mojang",
+    scope: "vanilla",
+    allowDecompile: false
+  });
+
+  assert.equal(resolved.mappingApplied, "mojang");
+  assert.ok(resolved.qualityFlags.includes("binary-remapped"), JSON.stringify(resolved.qualityFlags));
+  assert.equal(ingests, 1, "the legacy Mojang remap runs its decompile whatever the flag says");
+});

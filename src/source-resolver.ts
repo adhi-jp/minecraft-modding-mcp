@@ -1193,7 +1193,17 @@ export async function resolveSourceTarget(
       message: sawRemoteRepoFailure
         ? `No source jar was found for "${coordinate}" and repository fetches were unstable.`
         : `No source jar was found for "${coordinate}" and decompile is disabled.`,
-      details: terminalDetails(coordinate)
+      // Callers pass false to keep a session read-only, so the hint says what a
+      // decompile would and would not touch. A repair from a repository failure
+      // still outranks it.
+      details: sawRemoteRepoFailure
+        ? terminalDetails(coordinate)
+        : {
+            nextAction:
+              "No sources jar for this artifact was found in the configured repositories, so it is readable only from its decompilation, " +
+              "which allowDecompile: false does not start. Decompiling writes only this server's own cache, never the project.",
+            ...terminalDetails(coordinate)
+          }
     });
   }
 

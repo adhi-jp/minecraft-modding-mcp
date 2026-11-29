@@ -51,6 +51,8 @@ export type ResolvedCatalogTarget = {
   artifact: ArtifactBlock;
   /** The resolver output; absent for `kind: "artifact"`, which reads the stored artifact instead. */
   resolved?: ResolveArtifactOutput;
+  /** The row read for `kind: "artifact"`, available to callers that need further artifact details. */
+  stored?: ArtifactRow;
   warnings: Array<string | CatalogWarning>;
 };
 
@@ -375,7 +377,7 @@ export async function resolveCatalogTarget(
   if (requestedTarget.kind === "artifact") {
     const row = services.getArtifact(requestedTarget.artifactId!);
     const artifact = describeStoredArtifact(row, services.reportedArtifactNamespace(row));
-    return { artifactId: row.artifactId, target: requestedTarget, artifact, warnings: [] };
+    return { artifactId: row.artifactId, target: requestedTarget, artifact, stored: row, warnings: [] };
   }
   const { target, mapping, defaulted } = withVersionTargetDefaults(requestedTarget, tuning.mapping);
   const resolved = await withCatalogFieldPaths(target, () =>

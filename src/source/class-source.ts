@@ -122,6 +122,11 @@ function normalizeMemberAccess(access: MemberAccess | undefined): MemberAccess {
   });
 }
 
+/** A package-qualified name outside Minecraft's packages. Outer.Inner alone may be a nested type. */
+export function isQualifiedNonVanillaClassName(className: string): boolean {
+  return /^[a-z_][\w$]*\./.test(className) && !className.startsWith("net.minecraft.") && !className.startsWith("com.mojang.");
+}
+
 function looksLikeDeobfuscatedClassName(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -1240,10 +1245,11 @@ function finishFindClass(
   }
 ): FindClassOutput {
   const { artifact, artifactId, className, warnings } = input;
+  const mayNameVanilla = !isQualifiedNonVanillaClassName(className);
   const partialVanillaLookup =
-    hasPartialNetMinecraftCoverage(artifact.qualityFlags) && looksLikeDeobfuscatedClassName(className);
+    mayNameVanilla && hasPartialNetMinecraftCoverage(artifact.qualityFlags) && looksLikeDeobfuscatedClassName(className);
   const matches =
-    partialVanillaLookup && input.matches.every((match) =>
+    partialVanillaLookup && !className.includes(".") && input.matches.every((match) =>
       !match.qualifiedName.startsWith("net.minecraft.") && !match.qualifiedName.startsWith("com.mojang.")
     )
       ? []
@@ -1268,17 +1274,19 @@ function finishFindClass(
       version: hintInput.minecraftVersion,
       nativeDependency: hintInput.nativeDependency
     });
-    if (isObfuscatedNamespaceHintTrue(hintInput)) {
+    if (mayNameVanilla && isObfuscatedNamespaceHintTrue(hintInput)) {
       warnings.push(`No exact class symbol matched "${className}". ${obfuscatedNamespaceHint(className)}`);
     } else if (unobfuscatedVersion && isObfuscatedLabelMiss(hintInput)) {
       const nearest = collectDidYouMeanCandidates(svc, artifactId, className)
         .slice(0, 3)
         .map((candidate) => `"${candidate.className}"`);
-      warnings.push(
-        `No exact class symbol matched "${className}".` +
-          (nearest.length > 0 ? ` Did you mean ${nearest.join(", ")}?` : "") +
-          ` ${unobfuscatedRuntimeNamesNote(unobfuscatedVersion)}`
-      );
+      if (mayNameVanilla || nearest.length > 0) {
+        warnings.push(
+          `No exact class symbol matched "${className}".` +
+            (nearest.length > 0 ? ` Did you mean ${nearest.join(", ")}?` : "") +
+            (mayNameVanilla ? ` ${unobfuscatedRuntimeNamesNote(unobfuscatedVersion)}` : "")
+        );
+      }
     }
   }
   return {
@@ -1349,10 +1357,22 @@ async function throwIfDecompileDeclined(
   if (!inBinaryJar) {
     return;
   }
-  throw createError({
+  throw buildClassDecompileDeclinedError(input);
+}
+
+function buildClassDecompileDeclinedError(input: {
+  artifactId: string;
+  className: string;
+  lookupClassName: string;
+  mode: SourceMode;
+  mapping?: SourceMapping;
+  nestedJarEntry?: string;
+}): AppError {
+  const location = input.nestedJarEntry === undefined ? "the artifact's binary jar" : `nested jar "${input.nestedJarEntry}"`;
+  return createError({
     code: ERROR_CODES.DECOMPILE_DISABLED,
     message:
-      `Source for class "${input.className}" exists only as bytecode in the artifact's binary jar, and ` +
+      `Source for class "${input.className}" exists only as bytecode in ${location}, and ` +
       "decompilation was declined on this call (allowDecompile: false).",
     details: {
       artifactId: input.artifactId,
@@ -1525,6 +1545,20 @@ export async function getClassSource(
       allowDecompile: input.allowDecompile,
       projectPath: input.projectPath,
       gradleUserHome: input.gradleUserHome
+    }).catch((caught: unknown) => {
+      // The nested lookup already proved the class is present. A direct jar
+      // resolve under false reports a missing sources jar when decompilation is declined.
+      if (input.allowDecompile === false && isAppError(caught) && caught.code === ERROR_CODES.SOURCE_NOT_FOUND) {
+        throw buildClassDecompileDeclinedError({
+          artifactId: shellArtifactId,
+          className,
+          lookupClassName,
+          mode,
+          mapping: input.mapping,
+          nestedJarEntry: match.entryName
+        });
+      }
+      throw caught;
     });
     activeArtifactId = redirectResolved.artifactId;
     activeOrigin = redirectResolved.origin;

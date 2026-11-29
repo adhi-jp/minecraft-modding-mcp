@@ -152,8 +152,11 @@ entries instead of repeated single calls.
   repeat that work many times over.
 - **A `workspace` target is the project's Minecraft artifact**, not its
   dependencies. `class-find` there does not find a Fabric API or library class,
-  and its `not_found` warning may point at the mapping; switch to a
-  `dependency` target instead of changing `mapping`.
+  so follow `meta.nextActions` to the library's own artifact. For Fabric API,
+  a `dependency` target with `projectPath` can resolve the umbrella. If a
+  source read or export sets `allowDecompile: false`, use the module that
+  supplies the class and its sources jar. The template needs the module's
+  name and version from the installed Fabric API.
 - **Fabric API ships its modules as jars nested in the `fabric-api` umbrella
   jar.** A per-module `dependency` target (`name: "fabric-menu-api-v1"`) that
   gives only `projectPath` resolves only when that module's version is found
@@ -230,7 +233,9 @@ heavy-call limits: [tool routing](references/tool-routing.md).
    `mod-remap` and `cache-manage` `action: "delete"` write only with
    `apply: true`; run the preview first. `artifact-index` rebuilds a cached
    index. Use none of them in read-only work, and keep them serial with calls
-   that read the same artifact, jar, or cache.
+   that read the same artifact, jar, or cache. Reading needs no
+   `allowDecompile: false` in read-only work: a decompile writes only this
+   server's cache, never the project.
 6. **No invention.** Do not invent mapping names, descriptors, event names,
    registration order, or registry IDs. Verify them, or mark them
    `Unverified` and offer the closest verified alternative.
@@ -250,9 +255,15 @@ When a prompt hands Minecraft work to another agent:
 - Give the project profile, the Minecraft `artifactId` with its served
   version and `mappingApplied`, and every dependency `artifactId` already
   resolved, and tell the agent to load this skill.
+- A subagent that cannot read MCP resources (Claude Code subagents cannot)
+  never sees this skill: paste the rules it needs into the prompt instead,
+  such as which target reads vanilla classes and which reads loader or
+  library classes, `mapping: "mojang"` on 26.1 and later, and the search
+  limits.
 - When the originating task allows this server's tools, say in the prompt that
   a no-network rule does not exclude them, and name them as the way to check
-  vanilla, loader, and dependency facts. They can reach the network
+  vanilla, loader, and dependency facts (Fabric API and other loader or
+  library classes through a `dependency` target). They can reach the network
   themselves: resolving an artifact not yet cached downloads it, and a cached
   `-SNAPSHOT` coordinate is re-checked against its repositories. When the
   originating task does not allow that traffic, say so, and have the agent

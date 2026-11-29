@@ -5,10 +5,13 @@ import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, 
 import { z } from "zod";
 
 import { mapWithConcurrencyLimit } from "../../concurrency.js";
+import { dependencyTargetsDisabled } from "../../config.js";
 import { problemClassification } from "../../error-mapping.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizePathForHost } from "../../path-converter.js";
-import type { FindClassRequest } from "../../source/class-source.js";
+import { inferVersionFromContext, isDependencyLikeArtifact } from "../../source/artifact-resolver.js";
+import { isQualifiedNonVanillaClassName, type FindClassRequest } from "../../source/class-source.js";
+import { regexLikeMemberAlternatives } from "../../source/member-pattern.js";
 import type { FindClassOutput, GetClassMembersOutput, GetClassSourceOutput, SourceMode } from "../../source-service.js";
 import type { SourceMapping } from "../../types.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget, type ResolvedCatalogTarget } from "../artifact-target.js";
@@ -52,6 +55,11 @@ const classesSchema = z
   .describe('1-50 fully qualified class names, e.g. ["net.minecraft.world.item.Item"].');
 
 const sourceModeSchema = z.enum(["metadata", "snippet", "full"]);
+
+const ALLOW_DECOMPILE_DESCRIPTION =
+  "Allow source decompilation on this call; default true. false starts none (Mojang remaps before 26.1 excepted) " +
+  "and reads an available sources jar or an already indexed decompilation of a version or local jar. " +
+  "Decompiling writes only this server's cache, never the project, so it fits read-only work.";
 
 /**
  * Fields that address a position inside one class (a line range or a page
@@ -243,22 +251,139 @@ const VANILLA_SCOPE_REASON =
 /**
  * Offers the same call on the `vanilla` scope of a version target when a
  * class is missing from that target's artifact: a merged or loader index can
- * leave out client-only classes, which the vanilla client jar holds.
+ * leave out client-only classes, which the vanilla client jar holds. Only a
+ * resolution that took a Loom cache sources jar read something other than
+ * the client jar; any other resolution of a version target already read the
+ * artifact the vanilla scope reads, and offering it again repeats the miss.
  */
 function offerVanillaScope(
   caught: unknown,
-  target: CatalogTarget,
+  shared: ResolvedCatalogTarget,
   followUps: FollowUps,
   tool: string,
   params: Record<string, unknown>
 ): void {
   if (!isAppError(caught) || caught.code !== ERROR_CODES.CLASS_NOT_FOUND) return;
+  const target = shared.target;
   if (target.kind !== "version" || target.scope === "vanilla") return;
+  if (shared.resolved?.qualityFlags.includes("source-jar-validated") !== true) return;
   followUps.add({
     tool,
     params: { target: { kind: "version", version: target.version, scope: "vanilla" }, ...params },
     reason: VANILLA_SCOPE_REASON
   });
+}
+
+/**
+ * The Java platform's packages. Their classes come with the JDK, not with a
+ * Maven artifact, so no dependency target reads them. `javax.` and `com.sun.`
+ * are left out: Maven libraries such as JSR-305 (`javax.annotation`) and JNA
+ * (`com.sun.jna`) publish classes there.
+ */
+const PLATFORM_PACKAGES = ["java.", "jdk.", "sun."] as const;
+
+/** Fabric API's package, and the umbrella dependency whose nested modules hold its classes. */
+const FABRIC_API_PACKAGE = "net.fabricmc.fabric.";
+const FABRIC_API_DEPENDENCY = { group: "net.fabricmc.fabric-api", name: "fabric-api" } as const;
+
+/**
+ * Routes a qualified library class missing from a Minecraft artifact to the
+ * artifact that supplies it. The binary Fabric API umbrella can redirect into
+ * its modules, but a source read that declined decompilation needs the owning
+ * module's sources jar. Where dependency targets are disabled, use a coordinate.
+ */
+export function libraryClassRoute(
+  shared: ResolvedCatalogTarget,
+  className: string,
+  allowDecompile?: boolean
+): { hint: string; target: Record<string, string>; template: boolean; reason: string } | undefined {
+  if (!isQualifiedNonVanillaClassName(className) || PLATFORM_PACKAGES.some((prefix) => className.startsWith(prefix))) {
+    return undefined;
+  }
+  const facts = shared.resolved ?? shared.stored;
+  if (!facts || isDependencyLikeArtifact(facts) || inferVersionFromContext(facts) === undefined) return undefined;
+
+  const fabric = className.startsWith(FABRIC_API_PACKAGE);
+  const dependencyDisabled = dependencyTargetsDisabled();
+  const projectPath = shared.target.projectPath;
+  const artifactHint = `Look up "${className}" in the loader or library artifact that supplies it. `;
+  if (fabric && allowDecompile === false) {
+    const { group, name: umbrella } = FABRIC_API_DEPENDENCY;
+    return {
+      hint: artifactHint +
+        `Use mod-inspect on the installed ${umbrella} jar to list its bundled modules and versions. ` +
+        `Fill in the owning module and its version in the ${dependencyDisabled ? "coordinate" : "dependency"} target ` +
+        "to read its sources jar with allowDecompile: false.",
+      target: dependencyDisabled
+        ? { kind: "coordinate", coordinate: `${group}:<fabric-module>:<module-version>` }
+        : { kind: "dependency", group, name: "<fabric-module>", dependencyVersion: "<module-version>" },
+      template: true,
+      reason: "Replace <fabric-module> and <module-version> with the module that supplies the class and its bundled version."
+    };
+  }
+  if (dependencyDisabled) {
+    const { group, name } = FABRIC_API_DEPENDENCY;
+    return {
+      hint: artifactHint + 'Use target.kind: "coordinate" with the Maven group, artifact name and version.',
+      target: { kind: "coordinate", coordinate: fabric ? `${group}:${name}:<fabric-api-version>` : "<group>:<name>:<version>" },
+      template: true,
+      reason: fabric
+        ? "Replace <fabric-api-version> with the project's Fabric API version."
+        : "Replace <group>, <name> and <version> with the Maven coordinates of the artifact that supplies the class."
+    };
+  }
+  const target = {
+    kind: "dependency",
+    ...(fabric ? FABRIC_API_DEPENDENCY : { group: "<group>", name: "<name>" }),
+    projectPath: projectPath ?? "<project-path>"
+  };
+  const placeholders = [
+    ...(fabric ? [] : ["<group> and <name> with the Maven group and name of the library that holds it"]),
+    ...(projectPath === undefined ? ["<project-path> with the mod project directory"] : [])
+  ];
+  return {
+    hint: artifactHint + 'Use target { kind: "dependency", group, name, projectPath }' +
+      (fabric
+        ? `; for Fabric API that is group "${FABRIC_API_DEPENDENCY.group}" and name "${FABRIC_API_DEPENDENCY.name}", which also searches its modules.`
+        : "."),
+    target,
+    template: placeholders.length > 0,
+    reason:
+      `Read ${className} from the ${fabric ? "Fabric API" : "library"} dependency that holds it` +
+      (placeholders.length > 0 ? `; replace ${placeholders.join(", and ")}.` : ".")
+  };
+}
+
+/**
+ * The item for a loader or library class missing from a Minecraft artifact
+ * (see `libraryClassRoute`): its hint names the dependency target, and its
+ * one follow-up is `params` on that target. The service's class-find
+ * suggestion is dropped, since it searches the same artifact again.
+ */
+function libraryClassItem(
+  className: string,
+  caught: unknown,
+  call: CatalogCall,
+  followUps: FollowUps,
+  shared: ResolvedCatalogTarget,
+  params: Record<string, unknown> & { allowDecompile?: boolean }
+): FailedItem | undefined {
+  if (!isAppError(caught) || caught.code !== ERROR_CODES.CLASS_NOT_FOUND) return undefined;
+  const route = libraryClassRoute(shared, className, params.allowDecompile);
+  if (route === undefined) return undefined;
+  followUps.add({
+    tool: call.tool,
+    params: { target: route.target, ...params },
+    reason: route.reason,
+    ...(route.template ? { template: true as const } : {})
+  });
+  const { suggestedCall: _suggested, exampleCalls: _examples, nextAction: _next, ...details } = caught.details ?? {};
+  return failedItem(
+    className,
+    createError({ code: caught.code, message: caught.message, details: { ...details, nextAction: route.hint } }),
+    call,
+    followUps
+  );
 }
 
 async function resolveSourceTarget(
@@ -293,7 +418,7 @@ const sourceReadInput = z
     target: targetSchema(ALL_TARGET_KINDS),
     classes: classesSchema,
     mapping: mappingSchema.optional().describe("Namespace of the class names; default the artifact's."),
-    allowDecompile: z.boolean().optional().describe("Allow source decompilation on this call; default true."),
+    allowDecompile: z.boolean().optional().describe(ALLOW_DECOMPILE_DESCRIPTION),
     mode: sourceModeSchema
       .optional()
       .describe(
@@ -417,11 +542,16 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
           };
           const declined = declinedDecompileItem(className, caught, call, followUps, retry, input);
           if (declined !== undefined) return declined;
+          const { target: _target, mapping: _mapping, ...sameRead } = retry;
+          // A library's classes are named as it ships them, so the dependency read takes no mapping.
+          const library = libraryClassItem(className, caught, call, followUps, shared, {
+            ...sameRead, ...defined({ allowDecompile: input.allowDecompile })
+          });
+          if (library !== undefined) return library;
           const failed = failedItem(className, sourceRecoveryError(caught, input.allowDecompile), call, followUps);
           // The vanilla scope decompiles the client jar, which a call that declined decompilation cannot do.
           if (input.allowDecompile !== false) {
-            const { target: _target, ...sameRead } = retry;
-            offerVanillaScope(caught, resolvedTarget, followUps, call.tool, { ...sameRead, ...defined({ mapping }) });
+            offerVanillaScope(caught, shared, followUps, call.tool, { ...sameRead, ...defined({ mapping }) });
           }
           return failed;
         }
@@ -504,7 +634,7 @@ const sourceExportInput = z.strictObject({
     "Directory to write into; relative paths resolve against the server's working directory."
   ),
   mapping: mappingSchema.optional().describe("Namespace of the class names; default the artifact's."),
-  allowDecompile: z.boolean().optional().describe("Allow source decompilation on this call; default true."),
+  allowDecompile: z.boolean().optional().describe(ALLOW_DECOMPILE_DESCRIPTION),
   mode: sourceModeSchema.default("full").describe("What to write: full source (default), snippet or metadata outline.")
 });
 
@@ -586,8 +716,12 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
             ...defined({ mapping: input.mapping }),
             mode: input.mode
           };
+          const { target: _target, mapping: _mapping, ...sameExport } = retry;
           return (
             declinedDecompileItem(className, caught, call, followUps, retry, input) ??
+            libraryClassItem(className, caught, call, followUps, shared, {
+              ...sameExport, ...defined({ allowDecompile: input.allowDecompile })
+            }) ??
             failedItem(className, sourceRecoveryError(caught, input.allowDecompile), call, followUps)
           );
         }
@@ -773,6 +907,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
 
     // The index names classes in the artifact's own namespace.
     const indexNamespace = input.mapping === undefined || input.mapping === shared.artifact.mappingApplied;
+    const regexAlternatives = regexLikeMemberAlternatives(input.memberPattern);
     // Each follow-up selects its own artifact, class and page. Keep the rest of the listing as requested.
     const { target: _target, classes: _classes, cursor: _cursor, ...listing } = input;
     const outcomes = await mapWithConcurrencyLimit(
@@ -809,8 +944,13 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
               failure = retryCaught;
             }
           }
+          const { mapping: _mapping, ...sameListing } = listing;
+          const library = libraryClassItem(className, failure, call, followUps, shared, {
+            ...sameListing, classes: [className]
+          });
+          if (library !== undefined) return library;
           const failed = failedItem(className, failure, call, followUps);
-          offerVanillaScope(failure, shared.target, followUps, call.tool, {
+          offerVanillaScope(failure, shared, followUps, call.tool, {
             ...listing, classes: [className], ...defined({ mapping })
           });
           return failed;
@@ -833,7 +973,8 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
         });
       }
       followUps.addServiceCall(output.suggestedCall);
-      if (fallbackCapped(output)) {
+      const fallbackWasCapped = fallbackCapped(output);
+      if (fallbackWasCapped) {
         truncation.push({ field: `items[${index}].decompiledFallback`, limitedBy: "limit" });
       }
       if (output.nextCursor !== undefined) {
@@ -857,6 +998,42 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
         };
       }
       const members = output.members as MembersBlock;
+      // Only a listing complete in this reply proves a miss: a page that ends at a
+      // cursor may hold the match on a later page, a page read from a cursor may
+      // have shown it on an earlier one, a capped decompiled fallback omits names,
+      // and unavailable bytecode lists none.
+      if (
+        regexAlternatives.length > 0 &&
+        input.cursor === undefined &&
+        output.nextCursor === undefined &&
+        !fallbackWasCapped &&
+        (output.decompiledFallback === undefined || output.mappingApplied === output.returnedNamespace) &&
+        output.status !== "members_unavailable"
+      ) {
+        const shown = [
+          ...members.constructors,
+          ...members.fields,
+          ...members.methods,
+          ...(output.decompiledFallback?.constructors ?? []),
+          ...(output.decompiledFallback?.fields ?? []),
+          ...(output.decompiledFallback?.methods ?? [])
+        ].map((member) => String(member.name).toLowerCase());
+        const unmatched = regexAlternatives.filter((alternative) => {
+          const needle = alternative.toLowerCase();
+          return !shown.some((name) => name.includes(needle));
+        });
+        if (unmatched.length > 0) {
+          warnings.push({
+            code: "member-pattern-not-regex",
+            severity: "warning",
+            message:
+              "memberPattern is not a regular expression: it is a case-insensitive substring of member names, split at \"|\" into alternatives, " +
+              "and characters such as ^ $ ( ) [ ] \\ * + ? { } are compared as written. " +
+              `No member in this listing of ${outcome.className} contains ${unmatched.map((alternative) => `"${alternative}"`).join(", ")}. ` +
+              'If you meant a regex, use plain name text (for example "get" for "^get$").'
+          });
+        }
+      }
       return {
         className: outcome.className,
         status: memberStatus(output),

@@ -11,7 +11,8 @@
  *    without a version, one for a version without client mappings, one of an
  *    unobfuscated Minecraft runtime (26.2, stored as obfuscated, reported as
  *    mojang), two Jar-in-Jar shells, one with generic type names in its
- *    source, one whose literal scan exceeds the scan byte budget, and one
+ *    source, one whose source holds a literal "|", one whose literal scan
+ *    exceeds the scan byte budget, and one
  *    whose index candidates overflow the indexed search's window;
  *  - a second source service with indexed search switched off, for the
  *    follow-up a server without the index offers;
@@ -213,6 +214,20 @@ const GENERIC_ARTIFACT: ArtifactSeed = {
   symbols: []
 };
 
+/** One file whose text holds a literal "|", for a pipe query that has hits. */
+const PIPE_ARTIFACT: ArtifactSeed = {
+  artifactId: "search-pipe",
+  origin: "local-jar",
+  requestedMapping: "mojang",
+  mappingApplied: "mojang",
+  qualityFlags: [],
+  files: [{
+    filePath: "net/minecraft/world/Either.java",
+    content: "package net.minecraft.world;\n\npublic class Either {\n  boolean either = left||right;\n}\n"
+  }],
+  symbols: []
+};
+
 const SHELL_ARTIFACT: ArtifactSeed = {
   artifactId: "search-shell",
   origin: "local-jar",
@@ -408,6 +423,7 @@ before(async () => {
     UNMAPPED_VERSION_ARTIFACT,
     UNOBFUSCATED_ARTIFACT,
     GENERIC_ARTIFACT,
+    PIPE_ARTIFACT,
     SHELL_ARTIFACT,
     SHELL_WITH_OWN_CLASS,
     BUDGET_ARTIFACT,
@@ -1423,4 +1439,129 @@ test("a text hit lists its matches without context at detail summary and adds ra
   assert.equal(typeof hit!.score, "number");
   assert.ok(Array.isArray(hit!.reasonCodes));
   assert.deepEqual(hit!.matches, Object.values(MANY_MATCHES));
+});
+
+test("a search without hits for a query with | outside regex mode says | is literal and offers the regex call", async () => {
+  const base = { target: artifactTarget(MOJANG_ARTIFACT.artifactId), query: "getCount|nosuchtoken(", intent: "text", match: "contains" };
+  const { envelope } = await search(base);
+  assert.equal(envelope.result!.status, "not_found");
+  const warning = envelope.meta.warnings?.find((entry) => entry.code === "query-pipe-literal");
+  assert.ok(warning, `a pipe warning: ${JSON.stringify(envelope.meta.warnings)}`);
+  assert.match(warning.message, /matched as a literal character unless match is "regex"/);
+  assert.deepEqual(envelope.meta.nextActions, [
+    {
+      tool: "source-search",
+      params: {
+        target: { kind: "artifact", artifactId: MOJANG_ARTIFACT.artifactId },
+        query: "getCount|nosuchtoken\\(",
+        intent: "text",
+        match: "regex",
+        queryMode: "auto",
+        limit: 20,
+        detail: "standard"
+      },
+      reason: 'Only match "regex" reads "|" as alternatives; this call searches each part as written and matches any of them.'
+    }
+  ]);
+
+  // The offered call finds the part that exists, which the literal search could not.
+  const retry = await search(envelope.meta.nextActions![0]!.params);
+  assert.equal(retry.envelope.result!.status, "ok");
+  assert.deepEqual(retry.envelope.result!.hits!.map((hit) => hit.filePath).sort(), ["net/minecraft/world/item/Item.java", "net/minecraft/world/item/ItemStack.java"]);
+  assert.equal(retry.envelope.meta.warnings, undefined, "a regex search carries no pipe warning");
+
+  const literal = await search({ ...base, queryMode: "literal" });
+  assert.ok(literal.envelope.meta.warnings?.some((entry) => entry.code === "query-pipe-literal"), "queryMode literal also reads | literally");
+  assert.equal(literal.envelope.meta.nextActions?.[0]?.params.queryMode, "literal");
+
+  const tooLong = await search({ ...base, query: `${"a".repeat(120)}|${"b".repeat(120)}` });
+  assert.ok(tooLong.envelope.meta.warnings?.some((entry) => entry.code === "query-pipe-literal"));
+  assert.equal(tooLong.envelope.meta.nextActions, undefined, "no regex call is offered past the 200 character limit");
+});
+
+test("a query with | that has hits, or no |, carries no pipe warning", async () => {
+  const withHits = await search({ target: artifactTarget(PIPE_ARTIFACT.artifactId), query: "left||right", intent: "text", match: "contains" });
+  assert.equal(withHits.envelope.result!.status, "ok", JSON.stringify(withHits.envelope));
+  assert.deepEqual(withHits.envelope.result!.hits!.map((hit) => hit.filePath), ["net/minecraft/world/Either.java"]);
+  assert.equal(withHits.envelope.meta.warnings, undefined);
+  assert.equal(withHits.envelope.meta.nextActions, undefined);
+  const target = artifactTarget(MOJANG_ARTIFACT.artifactId);
+  const noPipe = await search({ target, query: "nosuchtoken", intent: "text", match: "contains" });
+  assert.equal(noPipe.envelope.result!.status, "not_found");
+  assert.equal(noPipe.envelope.meta.warnings?.some((entry) => entry.code === "query-pipe-literal") ?? false, false);
+  const regex = await search({ target, query: "nosuch|alsonot", intent: "text", match: "regex" });
+  assert.equal(regex.envelope.result!.status, "not_found");
+  assert.equal(regex.envelope.meta.warnings?.some((entry) => entry.code === "query-pipe-literal") ?? false, false);
+});
+
+test("a qualified symbol alternative calls for separate searches to preserve its package", async () => {
+  const base = { target: artifactTarget(MOJANG_ARTIFACT.artifactId), match: "exact", mapping: "mojang" };
+  const qualified = "net.minecraft.world.item.Item";
+  for (const other of ["net.minecraft.world.item.ItemStack", "ItemStack"]) {
+    const { envelope } = await search({ ...base, query: `${qualified}|${other}` });
+    assert.equal(envelope.result!.status, "not_found");
+    assert.equal(envelope.meta.nextActions, undefined, "a combined regex cannot search a qualified symbol by package");
+    const warning = envelope.meta.warnings?.find((entry) => entry.code === "query-pipe-literal");
+    assert.match(warning?.message ?? "", /Search each alternative in its own call/);
+    assert.doesNotMatch(warning?.message ?? "", /Use match "regex"/);
+  }
+
+  const item = await search({ ...base, query: qualified });
+  assert.deepEqual(item.envelope.result!.hits!.map((hit) => hit.filePath), ["net/minecraft/world/item/Item.java"]);
+});
+
+test("the regex call offered for a pipe query encodes angle brackets, so it is not taken for a placeholder", async () => {
+  const target = artifactTarget(GENERIC_ARTIFACT.artifactId);
+  const { envelope } = await search({ target, query: "List<ItemStack>|getCount()", intent: "text", match: "contains" });
+  assert.equal(envelope.result!.status, "not_found");
+  const [action] = envelope.meta.nextActions ?? [];
+  assert.ok(action, `a regex call is offered: ${JSON.stringify(envelope.meta)}`);
+  assert.equal(action.params.match, "regex");
+  assert.equal(action.params.query, "List\\x3cItemStack\\x3e|getCount\\(\\)");
+
+  const retry = await search(action.params);
+  assert.equal(retry.envelope.result!.status, "ok", JSON.stringify(retry.envelope));
+  assert.deepEqual(
+    retry.envelope.result!.hits!.map((hit) => hit.filePath).sort(),
+    ["net/minecraft/world/Container.java", "net/minecraft/world/Inventory.java"],
+    "the encoded part still matches the literal List<ItemStack>"
+  );
+});
+
+test("a pipe query on a Jar-in-Jar shell keeps the pipe warning but offers no regex call", async () => {
+  const { envelope } = await search({ target: artifactTarget(SHELL_ARTIFACT.artifactId), query: "Level|Missing", intent: "text", match: "contains" });
+  assert.equal(envelope.result!.status, "unavailable");
+  assert.ok(envelope.meta.warnings?.some((entry) => entry.code === "query-pipe-literal"), JSON.stringify(envelope.meta.warnings));
+  assert.equal(
+    (envelope.meta.nextActions ?? []).some((action) => action.params.match === "regex"), false,
+    `a shell's own index holds no bundled class in any mode: ${JSON.stringify(envelope.meta.nextActions)}`
+  );
+
+  // Positive control: the same query on an artifact that is no shell gets the regex call.
+  const plain = await search({ target: artifactTarget(OBFUSCATED_ARTIFACT.artifactId), query: "Level|Missing", intent: "text", match: "contains" });
+  assert.equal(plain.envelope.meta.nextActions?.[0]?.params.match, "regex");
+});
+
+test("a search without hits on a Jar-in-Jar shell offers no literal-scan retry either", async () => {
+  for (const query of ["net.minecraft.Level|Missing", "net.minecraft.Missing"]) {
+    const { envelope } = await search({ target: artifactTarget(SHELL_ARTIFACT.artifactId), query, intent: "text", match: "contains" });
+    assert.equal(envelope.result!.status, "unavailable", query);
+    assert.equal(envelope.meta.nextActions, undefined, `${query}: ${JSON.stringify(envelope.meta.nextActions)}`);
+  }
+  // Positive control: the same dotted query on an artifact that is no shell gets the literal scan.
+  const plain = await search({ target: artifactTarget(OBFUSCATED_ARTIFACT.artifactId), query: "net.minecraft.Missing", intent: "text", match: "contains" });
+  assert.equal(plain.envelope.meta.nextActions?.[0]?.params.queryMode, "literal", JSON.stringify(plain.envelope.meta));
+});
+
+test("a regex query over the length limit gives advice that also works for one pattern", async () => {
+  const target = artifactTarget(MOJANG_ARTIFACT.artifactId);
+  const { envelope, isError } = await search({ target, query: "a".repeat(201), match: "regex" });
+  assert.equal(isError, true);
+  assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
+  assert.equal(envelope.error?.hints?.length, 1);
+  assert.match(envelope.error!.hints![0]!, /Shorten the regular expression to at most 200 characters/);
+  assert.match(envelope.error!.hints![0]!, /If it contains alternatives, split them across several source-search calls/);
+
+  const atLimit = await search({ target, query: "a".repeat(200), match: "regex" });
+  assert.equal(atLimit.envelope.error, undefined);
 });

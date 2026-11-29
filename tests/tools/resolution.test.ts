@@ -20,8 +20,11 @@ import { join } from "node:path";
 import test, { after, before } from "node:test";
 
 import { buildClassFile } from "../helpers/classfile.ts";
+import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
+import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 import { createError, ERROR_CODES } from "../../src/errors.ts";
+import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
@@ -872,7 +875,16 @@ function injectedRuntime(services: CatalogServices): CatalogRuntime {
 
 test("class-find confirms a vanilla class in the binary jar for every target whose sources omit net.minecraft", async () => {
   const calls = { checkSymbolExists: 0 };
-  const runtime = injectedRuntime(partialWorkspaceServices(calls));
+  const services = partialWorkspaceServices(calls);
+  const readArtifact = services.getArtifact;
+  let targetReads = 0;
+  const runtime = injectedRuntime({
+    ...services,
+    getArtifact: (artifactId) => {
+      targetReads += 1;
+      return readArtifact(artifactId);
+    }
+  });
   const targets = [
     { kind: "workspace", projectPath: "/workspace/demo-mod" },
     { kind: "version", version: "1.21.10" },
@@ -889,6 +901,7 @@ test("class-find confirms a vanilla class in the binary jar for every target who
     assert.equal(envelope.meta.nextActions, undefined, `${label}: the source suggestion is dropped once the class is confirmed`);
   }
   assert.equal(calls.checkSymbolExists, targets.length);
+  assert.equal(targetReads, 1);
 });
 
 test("class-find offers no source-read follow-up that names a class by its simple name", async () => {
@@ -924,6 +937,171 @@ test("class-find offers no source-read follow-up that names a class by its simpl
       assert.deepEqual(reads, [], `no follow-up with the simple name: ${JSON.stringify(envelope.meta.nextActions)}`);
     }
   }
+});
+
+test("class-find points a qualified loader or library class missing from a Minecraft artifact to its dependency target", async () => {
+  const runtime = injectedRuntime({
+    resolveArtifact: async (input: any) => ({
+      artifactId: "artifact-26-3", origin: "decompiled", isDecompiled: true, requestedMapping: "obfuscated",
+      mappingApplied: "obfuscated", version: "26.3",
+      provenance: {
+        target: input.target, resolvedAt: "", resolvedFrom: { origin: "decompiled", version: "26.3" }, transformChain: [],
+        unobfuscatedRuntime: true
+      },
+      qualityFlags: ["decompiled"],
+      artifactContents: { sourceKind: "decompiled", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+      warnings: []
+    }),
+    findClassIncludingNested: async () => ({ matches: [], total: 0, warnings: [] })
+  } as unknown as CatalogServices);
+  const find = async (className: string, projectPath?: string) => (await runCatalogTool(specOf("class-find"), {
+    target: { kind: "version", version: "26.3", ...(projectPath !== undefined ? { projectPath } : {}) }, className
+  }, runtime)).structuredContent as Envelope;
+  const fabricClass = "net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents";
+
+  for (const projectPath of ["/ws", undefined]) {
+    const envelope = await find(fabricClass, projectPath);
+    assert.equal(envelope.result!.status, "not_found");
+    const warning = envelope.meta.warnings?.find((entry) => entry.code === "library-class");
+    assert.match(warning?.message ?? "", /group "net\.fabricmc\.fabric-api" and name "fabric-api"/, JSON.stringify(envelope.meta));
+    const action = { tool: "class-find", params: {
+      target: { kind: "dependency", group: "net.fabricmc.fabric-api", name: "fabric-api", projectPath: projectPath ?? "<project-path>" },
+      className: fabricClass,
+      limit: 20
+    } };
+    assert.deepEqual(envelope.meta.nextActions!.map(({ tool, params, template }) => ({ tool, params, ...(template ? { template } : {}) })), [
+      projectPath === undefined ? { ...action, template: true } : action
+    ]);
+    if (projectPath !== undefined) assert.deepEqual(finalizeNextActions(envelope.meta.nextActions!), envelope.meta.nextActions);
+  }
+
+  // javax.annotation (JSR-305) and com.sun.jna (JNA) are Maven libraries, not the Java platform.
+  for (const className of ["org.example.lib.Widget", "javax.annotation.Nullable", "com.sun.jna.Native"]) {
+    const library = await find(className, "/ws");
+    assert.equal(library.meta.nextActions?.[0]?.template, true, `${className}: ${JSON.stringify(library.meta)}`);
+    assert.deepEqual(library.meta.nextActions![0]!.params.target, { kind: "dependency", group: "<group>", name: "<name>", projectPath: "/ws" }, className);
+  }
+
+  // A simple name, which could be any package's, Minecraft's own packages and
+  // the Java platform's packages, which no Maven dependency holds, keep today's reply.
+  for (const className of [
+    "ServerChunkEvents", "net.minecraft.world.level.storage.Missing", "com.mojang.Missing",
+    "java.lang.String", "jdk.internal.misc.Unsafe", "sun.misc.Unsafe"
+  ]) {
+    const envelope = await find(className, "/ws");
+    assert.equal(envelope.result!.status, "not_found", className);
+    assert.equal(envelope.meta.warnings?.some((entry) => entry.code === "library-class") ?? false, false, className);
+    assert.equal(envelope.meta.nextActions, undefined, className);
+  }
+});
+
+test("class-find routes a library class to its dependency with the caller's limit and drops the service's read of the same artifact", async () => {
+  const runtime = injectedRuntime({
+    resolveArtifact: async (input: any) => ({
+      artifactId: "artifact-26-3", origin: "decompiled", isDecompiled: true, requestedMapping: "obfuscated",
+      mappingApplied: "obfuscated", version: "26.3",
+      provenance: {
+        target: input.target, resolvedAt: "", resolvedFrom: { origin: "decompiled", version: "26.3" }, transformChain: [],
+        unobfuscatedRuntime: true
+      },
+      qualityFlags: ["decompiled"],
+      artifactContents: { sourceKind: "decompiled", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+      warnings: []
+    }),
+    // The service's own advice for a miss: read the class from the same artifact.
+    findClassIncludingNested: async (input: any) => ({
+      matches: [], total: 0, warnings: [],
+      suggestedCall: {
+        tool: "get-class-source",
+        params: { className: input.className, target: { kind: "artifact", artifactId: "artifact-26-3" }, mode: "metadata" }
+      }
+    })
+  } as unknown as CatalogServices);
+  const find = async (className: string) => (await runCatalogTool(specOf("class-find"), {
+    target: { kind: "version", version: "26.3", projectPath: "/ws" }, className, limit: 5
+  }, runtime)).structuredContent as Envelope;
+
+  const fabricClass = "net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents";
+  const routed = await find(fabricClass);
+  assert.deepEqual(routed.meta.nextActions!.map(({ tool, params }) => ({ tool, params })), [{
+    tool: "class-find",
+    params: {
+      target: { kind: "dependency", group: "net.fabricmc.fabric-api", name: "fabric-api", projectPath: "/ws" },
+      className: fabricClass,
+      limit: 5
+    }
+  }], `only the dependency call, keeping limit: ${JSON.stringify(routed.meta.nextActions)}`);
+  assert.deepEqual(finalizeNextActions(routed.meta.nextActions!), routed.meta.nextActions);
+
+  // Positive control: a miss with no library route keeps the service's suggestion.
+  const minecraft = await find("net.minecraft.world.level.storage.Missing");
+  assert.deepEqual(minecraft.meta.nextActions!.map((action) => action.tool), ["source-read"], JSON.stringify(minecraft.meta.nextActions));
+});
+
+test("class-find keeps qualified loader matches in partial Loom indexes and skips vanilla advice on a miss", async () => {
+  const service = new SourceService(buildTestConfig(mkdtempSync(join(root, "class-find-library-"))));
+  const artifactId = "partial-loom";
+  const indexedClass = "net.neoforged.neoforge.items.Item";
+  const filePath = "net/neoforged/neoforge/items/Item.java";
+  seedIndexedArtifact(service, {
+    artifactId, origin: "local-jar", requestedMapping: "obfuscated", mappingApplied: "obfuscated",
+    version: "1.21.10", qualityFlags: ["source-backed", "partial-source-no-net-minecraft"],
+    files: [{ filePath, content: "package net.neoforged.neoforge.items;\npublic class Item {}\n" }],
+    symbols: [{ filePath, symbolKind: "class", symbolName: "Item", qualifiedName: indexedClass, line: 2 }]
+  });
+  let binaryLookups = 0;
+  service.checkSymbolExists = async (input) => {
+    binaryLookups += 1;
+    return {
+      resolved: false, status: "not_found", querySymbol: { kind: "class", name: input.name, symbol: input.name },
+      candidates: [], candidateCount: 0, warnings: []
+    };
+  };
+  const runtime = injectedRuntime(service);
+  const find = async (className: string) => (await runCatalogTool(specOf("class-find"), {
+    target: { kind: "artifact", artifactId }, className
+  }, runtime)).structuredContent as Envelope;
+  const indexed = await find(indexedClass);
+  assert.equal(indexed.result?.status, "ok", JSON.stringify(indexed));
+  assert.deepEqual(indexed.result?.classes?.map((match: { className: string }) => match.className), [indexedClass]);
+
+  const missing = await find("net.fabricmc.fabric.api.event.Event");
+  assert.equal(missing.result?.status, "not_found");
+  assert.equal(binaryLookups, 0);
+  assert.ok(missing.meta.warnings?.some((warning) => warning.code === "library-class"));
+  assert.ok(missing.meta.warnings?.every((warning) => !["partial_coverage", "namespace_fallback"].includes(warning.code)));
+
+  const nested = await find("Entity.RemovalReason");
+  assert.equal(nested.result?.status, "not_found");
+  assert.equal(nested.meta.warnings?.some((warning) => warning.code === "library-class"), false);
+  assert.equal(binaryLookups, 1, "a dotted nested name alone does not establish a library package");
+});
+
+test("a mapping refusal under allowDecompile false offers recovery calls that keep allowDecompile false", async () => {
+  const jarDir = mkdtempSync(join(root, "mapping-recovery-no-decompile-"));
+  const binaryOnly = join(jarDir, "binary-only.jar");
+  await createJar(binaryOnly, { "com/example/Main.class": buildClassFile({ internalName: "com/example/Main" }) });
+  for (const mapping of ["yarn", "intermediary"]) {
+    const { envelope } = await catalog("artifact-resolve", {
+      target: { kind: "jar", jarPath: binaryOnly }, mapping, allowDecompile: false
+    });
+    assert.equal(envelope.error?.code, "ERR_MAPPING_NOT_APPLIED", `${mapping}: ${JSON.stringify(envelope)}`);
+    const recoveries = (envelope.meta.nextActions ?? []).filter((action) => action.tool === "artifact-resolve");
+    assert.ok(recoveries.length > 0, `${mapping}: a recovery call is offered: ${JSON.stringify(envelope.meta)}`);
+    for (const action of recoveries) {
+      assert.equal(action.params.allowDecompile, false, `${mapping}: replaying it must not decompile: ${JSON.stringify(action)}`);
+    }
+
+    // The 8.x alias, served by the same service, keeps the flag in its suggestion too.
+    const legacy = (await eightX("resolve-artifact", { target: { kind: "jar", value: binaryOnly }, mapping, allowDecompile: false })).envelope;
+    const suggested = (legacy.error as { suggestedCall?: { params: Record<string, unknown> } } | undefined)?.suggestedCall;
+    assert.equal(suggested?.params.allowDecompile, false, `${mapping}: ${JSON.stringify(legacy.error)}`);
+  }
+
+  // Positive control: without the flag the recovery call carries none.
+  const { envelope } = await catalog("artifact-resolve", { target: { kind: "jar", jarPath: binaryOnly }, mapping: "yarn" });
+  assert.equal(envelope.error?.code, "ERR_MAPPING_NOT_APPLIED");
+  assert.ok((envelope.meta.nextActions ?? []).every((action) => !("allowDecompile" in action.params)), JSON.stringify(envelope.meta));
 });
 
 /** Services that record every resolver request and serve one artifact in the namespace asked for. */

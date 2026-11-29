@@ -94,7 +94,7 @@ for (const era of ["legacy", "modern"] as const) {
   test(`${era} era: MCP_DEPRECATED_TOOLS=on lists the catalog tools followed by the 8.x aliases`, { timeout: 150_000 }, async (t) => {
     if (await skipWithoutCapability(t, "native-stdio-pipes")) return;
     const session = await startServer(t, { MCP_DEPRECATED_TOOLS: "on" });
-    assert.match(await openEra(session, era), /The 8\.x tools listed after them are deprecated aliases/);
+    assert.match(await openEra(session, era), /The 8\.x tools listed last are deprecated aliases/);
 
     assert.deepEqual(await listedNames(session, era), [...catalogListing, ...aliasListing]);
 

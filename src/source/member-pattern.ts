@@ -24,3 +24,13 @@ export function matchesMemberPattern(name: string, pattern: string): boolean {
   const lowerName = name.toLowerCase();
   return alternatives.some((alt) => lowerName.includes(alt));
 }
+
+/** Characters of a regular expression that `memberPattern` never interprets: they are compared as written. */
+const REGEX_METACHARACTERS = /[\^$()[\]\\*+?{}]/;
+
+/** Alternatives that may have been intended as regexes, in their original spelling for the warning. */
+export function regexLikeMemberAlternatives(pattern: string | undefined): string[] {
+  if (!pattern || !REGEX_METACHARACTERS.test(pattern)) return [];
+  const alternatives = pattern.split("|").map((part) => part.trim());
+  return [...new Set(alternatives.filter((part) => REGEX_METACHARACTERS.test(part)))];
+}

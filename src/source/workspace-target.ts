@@ -1,6 +1,7 @@
 import { resolve as resolvePath } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
+import { dependencyTargetsDisabled } from "../config.js";
 import { ERROR_CODES, createError } from "../errors.js";
 import { normalizeOptionalProjectPath } from "../gradle-paths.js";
 import type { SourceService } from "../source-service.js";
@@ -248,7 +249,7 @@ export async function synthesizeDependencyTarget(
   requestedMapping?: SourceMapping;
   warnings: string[];
 }> {
-  if (process.env.DEPENDENCY_TARGET_OFF === "1") {
+  if (dependencyTargetsDisabled()) {
     throw createError({
       code: ERROR_CODES.INVALID_INPUT,
       message: 'target.kind="dependency" is disabled by DEPENDENCY_TARGET_OFF=1.',

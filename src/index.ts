@@ -22,7 +22,7 @@ import {
   type ResponseDetailLevel
 } from "./response-utils.js";
 
-import { loadConfig } from "./config.js";
+import { dependencyTargetsDisabled, loadConfig } from "./config.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { convertRuntimeSqliteCorruption } from "./storage/db.js";
 import { log } from "./logger.js";
@@ -694,26 +694,28 @@ async function runTool<TInput, TResult extends Record<string, unknown>>(
  * catalog tools in a few sentences. The SDK sends it in the legacy
  * `initialize` result and in the modern `server/discover` result. Tool
  * descriptions stay self-sufficient for clients that do not show it.
+ *
+ * Order matters: a client may show only the opening of the text (Codex lists
+ * a deferred server with about its first 246 characters), so the skill URIs
+ * and the target to read Minecraft and library classes through come first.
  */
 const CATALOG_PRIMER = [
-  "The catalog tools are listed first.",
-  "Each rejects an unknown argument key with `ERR_INVALID_INPUT` naming it.",
-  "`target` says where to look; a `version` before 26.1 without `projectPath` defaults to vanilla Minecraft in Mojang names.",
-  "`mapping` names the namespace of a call's names; tools that would otherwise assume one require it.",
-  "Replies are `{ result, meta }` or `{ error, meta }`.",
-  "`meta.nextActions` holds ready follow-up calls; one with `template: true` has `<placeholder>` values to fill in first.",
-  "`meta.warnings` says what you should know."
+  "Before 26.1, a `version` target without `projectPath` defaults to vanilla in Mojang names.",
+  "`mapping` names the namespace of a call's names; tools that assume none require it.",
+  "Catalog tools reject an unknown argument key with `ERR_INVALID_INPUT` naming it.",
+  "Replies are `{ result, meta }` or `{ error, meta }`; read `meta.warnings`.",
+  "`meta.nextActions` holds ready follow-up calls; one with `template: true` has `<placeholder>` values to fill in first."
 ].join(" ");
 
 /** The primer's last sentence, sent only while the 8.x aliases are served. */
 const ALIAS_PRIMER =
-  "The 8.x tools listed after them are deprecated aliases, removed in 10.0.0; " +
+  "The 8.x tools listed last are deprecated aliases, removed in 10.0.0; " +
   "their replies name the catalog tools to use in `meta.deprecated.replacedBy`.";
 
 /**
  * The primer text for a server that serves the 8.x aliases or leaves them
- * out. While skills are served, the catalog-tool primer ends with one
- * sentence naming each skill's `SKILL.md` URI, ahead of the alias sentence.
+ * out. While skills are served, it opens with one sentence naming each
+ * skill's `SKILL.md` URI; the alias sentence, when sent, comes last.
  * `skills` defaults to the skill catalog this process has loaded so far (see
  * loadServerSkills); `null` means a server without skills.
  */
@@ -722,8 +724,14 @@ function serverInstructions(
   skills: SkillCatalog | null = bundledSkills
 ): string {
   const skillsSentence = skillsInstructionsSentence(skills);
-  const catalogPrimer = skillsSentence === undefined ? CATALOG_PRIMER : `${CATALOG_PRIMER} ${skillsSentence}`;
-  return deprecatedToolsEnabled ? `${catalogPrimer} ${ALIAS_PRIMER}` : catalogPrimer;
+  const libraryTarget = dependencyTargetsDisabled() ? "`coordinate`" : "`dependency` with `projectPath`";
+  const sentences = [
+    ...(skillsSentence ? [skillsSentence] : []),
+    `Minecraft classes: \`version\` target (26.1+ ship Mojang names); Fabric API, loader and library classes: ${libraryTarget}.`,
+    CATALOG_PRIMER
+  ];
+  if (deprecatedToolsEnabled) sentences.push(ALIAS_PRIMER);
+  return sentences.join(" ");
 }
 
 /**

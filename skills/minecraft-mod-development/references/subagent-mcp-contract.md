@@ -30,11 +30,13 @@ Tell the subagent:
   answers each fact, preferring a read-only one.
 - Only when the originating task allows this server's tools: a no-network rule
   in the prompt does not exclude them, and they are the way to check vanilla,
-  loader, and dependency facts instead of answering from memory. They can
-  reach the network themselves (an artifact not yet cached is downloaded, and
-  a cached `-SNAPSHOT` coordinate is re-checked against its repositories).
-  When the originating task does not allow that traffic, say so, and have
-  such facts labelled `Unverified`.
+  loader, and dependency facts instead of answering from memory. Write that
+  exception into any "no network" or "stay in the repository" rule you give;
+  without it, reviewers decompile cached jars with `javap` or leave vanilla
+  claims unverified. They can reach the network themselves (an artifact not
+  yet cached is downloaded, and a cached `-SNAPSHOT` coordinate is re-checked
+  against its repositories). When the originating task does not allow that
+  traffic, say so, and have such facts labelled `Unverified`.
 - Reuse the given `artifactId` as `target: { "kind": "artifact", "artifactId": ... }`
   on the tools that take an `artifact` target, such as `source-read`,
   `member-list`, `source-search`, `class-find` (no `mapping` with that
@@ -54,7 +56,9 @@ targets for Minecraft and dependency facts, not jar paths. Do not prescribe
 `javap`, `jar tf`, unzipping jars, or reading Gradle caches as the way to
 verify a fact the tools can answer; name a local jar only for a fact the tools
 could not answer, under `references/failure-handling.md`. Never point the
-subagent at the server's own cache directories.
+subagent at the server's own cache directories. The tools read the user's
+Gradle cache, so do not send the subagent to a repository-local `.gradle`
+either: it can hold another version's modules.
 
 Pass on only facts with a source. A claim an earlier agent made from memory
 goes into the next prompt as `Unverified`, or is checked with a tool first.

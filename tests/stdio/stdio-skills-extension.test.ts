@@ -34,9 +34,9 @@ const EXPECTED_CAPABILITIES = {
   extensions: { [SKILLS_EXTENSION]: { directoryRead: true } }
 };
 const SKILLS_SENTENCE =
-  "Agent skills for working with these tools are served at `skill://minecraft-mod-development/SKILL.md` and `skill://minecraft-nbt-editing/SKILL.md`.";
+  "Agent skills: `skill://minecraft-mod-development/SKILL.md`, `skill://minecraft-nbt-editing/SKILL.md`.";
 const ALIAS_SENTENCE =
-  "The 8.x tools listed after them are deprecated aliases, removed in 10.0.0; their replies name the catalog tools to use in `meta.deprecated.replacedBy`.";
+  "The 8.x tools listed last are deprecated aliases, removed in 10.0.0; their replies name the catalog tools to use in `meta.deprecated.replacedBy`.";
 const SKILLS_TTL_MS = 3_600_000;
 
 const PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
@@ -225,8 +225,8 @@ for (const era of ["legacy", "modern"] as const) {
     assertSkillsCapability(handshake, `${era} handshake`);
     assert.equal(typeof handshake.instructions, "string");
     assert.ok(
-      String(handshake.instructions).endsWith(` ${SKILLS_SENTENCE}`),
-      `${era} instructions end the catalog primer with the skills sentence: ${String(handshake.instructions)}`
+      String(handshake.instructions).startsWith(`${SKILLS_SENTENCE} `),
+      `${era} instructions open with the skills sentence: ${String(handshake.instructions)}`
     );
     await assertSkillsServed(client, era);
 
@@ -236,14 +236,15 @@ for (const era of ["legacy", "modern"] as const) {
     assert.deepEqual(listed, ["mc://metrics", "mc://versions/list", ...SKILL_URIS].sort(), `${era} resources/list`);
   });
 
-  test(`${era} era with the 8.x aliases served: the skills sentence comes right before the alias sentence`, { timeout: 150_000 }, async (t) => {
+  test(`${era} era with the 8.x aliases served: the skills sentence opens the primer and the alias sentence ends it`, { timeout: 150_000 }, async (t) => {
     if (await skipWithoutCapability(t, "native-stdio-pipes")) return;
     const client = await startClient(t, era, { MCP_DEPRECATED_TOOLS: "on" });
     const handshake = await openEra(client, era);
     assertSkillsCapability(handshake, `${era} handshake with aliases`);
+    const instructions = String(handshake.instructions);
     assert.ok(
-      String(handshake.instructions).endsWith(` ${SKILLS_SENTENCE} ${ALIAS_SENTENCE}`),
-      `${era} instructions with aliases: ${String(handshake.instructions)}`
+      instructions.startsWith(`${SKILLS_SENTENCE} `) && instructions.endsWith(` ${ALIAS_SENTENCE}`),
+      `${era} instructions with aliases: ${instructions}`
     );
   });
 }
@@ -261,7 +262,7 @@ test("a modern probe followed by a legacy initialize on one connection still dec
   const handshake = await openEra(client, "legacy");
   assert.equal(handshake.protocolVersion, LEGACY_VERSION, "the legacy initialize negotiates after the probe");
   assertSkillsCapability(handshake, "legacy initialize after a modern probe");
-  assert.ok(String(handshake.instructions).endsWith(` ${SKILLS_SENTENCE}`));
+  assert.ok(String(handshake.instructions).startsWith(`${SKILLS_SENTENCE} `));
 
   const listResult = resultOf(await client.request("skills/list"), "legacy skills/list after a probe");
   assertEraFields(listResult, "legacy", "legacy skills/list after a probe");

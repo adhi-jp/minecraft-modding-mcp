@@ -56,6 +56,10 @@ const SEARCH_SCAN_MAX_BYTES_UPPER_BOUND = 4_294_967_296;
 const CACHE_ENTRIES_LOWER_BOUND = 1;
 const CACHE_ENTRIES_UPPER_BOUND = 100_000;
 
+export function dependencyTargetsDisabled(): boolean {
+  return process.env.DEPENDENCY_TARGET_OFF === "1";
+}
+
 function expandHome(pathValue: string): string {
   if (!pathValue.startsWith("~")) {
     return pathValue;

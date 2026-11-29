@@ -7,7 +7,7 @@ import {
   resolveBinaryBackedClass,
   type InspectMinecraftDeps
 } from "../../entry-tools/inspect-minecraft/internal.js";
-import type { FindClassRequest } from "../../source/class-source.js";
+import { isQualifiedNonVanillaClassName, type FindClassRequest } from "../../source/class-source.js";
 import {
   defaultNamespaceFailure,
   describeResolvedArtifact,
@@ -23,6 +23,7 @@ import {
 import type { SourceMapping } from "../../types.js";
 import { defined } from "../items.js";
 import { detailSchema, mappingSchema, nonEmptyString, numericInput, targetSchema } from "../schemas.js";
+import { libraryClassRoute } from "./source.js";
 import type {
   CatalogNextAction,
   CatalogServices,
@@ -429,7 +430,6 @@ function binaryLookupDeps(services: CatalogServices): InspectMinecraftDeps {
  * artifact for an `artifact` target. Undefined for full coverage.
  */
 function partialCoverageArtifact(
-  services: CatalogServices,
   target: ResolvedCatalogTarget
 ): { version?: string; mappingApplied?: SourceMapping } | undefined {
   if (target.resolved !== undefined) {
@@ -437,8 +437,8 @@ function partialCoverageArtifact(
       ? defined({ version: target.resolved.version, mappingApplied: target.resolved.mappingApplied })
       : undefined;
   }
-  const stored = services.getArtifact(target.artifactId);
-  return stored.qualityFlags.includes(PARTIAL_VANILLA_COVERAGE_FLAG)
+  const stored = target.stored;
+  return stored?.qualityFlags.includes(PARTIAL_VANILLA_COVERAGE_FLAG)
     ? defined({ version: stored.version, mappingApplied: stored.mappingApplied })
     : undefined;
 }
@@ -448,6 +448,12 @@ const PARTIAL_VANILLA_COVERAGE_FLAG = "partial-source-no-net-minecraft";
 
 /** The most matches one class lookup returns. */
 const FIND_CLASS_SERVICE_CAP = 200;
+
+/** True when a service suggestion reads the artifact `artifactId`, by an artifact target or an `artifactId` input. */
+function readsArtifact(suggestion: ServiceSuggestedCall, artifactId: string): boolean {
+  const params = suggestion.params as { artifactId?: unknown; target?: { kind?: unknown; artifactId?: unknown } };
+  return params.artifactId === artifactId || (params.target?.kind === "artifact" && params.target.artifactId === artifactId);
+}
 
 /** `count` counts every candidate seen, including those beyond `limit`. */
 function classStatus(count: number): CatalogStatus {
@@ -503,8 +509,10 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
     // An artifact whose sources omit net.minecraft cannot answer a vanilla
     // class from its index, whichever target named it; the class is then
     // confirmed in the binary jar.
-    const coverage = partialCoverageArtifact(call.services, target);
-    if (output.total === 0 && coverage !== undefined) {
+    const coverage = output.total === 0 && !isQualifiedNonVanillaClassName(input.className)
+      ? partialCoverageArtifact(target)
+      : undefined;
+    if (coverage !== undefined) {
       const fallback = await resolveBinaryBackedClass(binaryLookupDeps(call.services), input.className, {
         ...defined({ version: coverage.version, mapping: coverage.mappingApplied })
       });
@@ -524,6 +532,24 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
       suggestion.tool !== "get-class-source" || String(suggestion.params.className ?? "").includes(".")
     );
 
+    // A qualified loader or library class is not in a Minecraft artifact; its own dependency is searched instead.
+    const nextActions: CatalogNextAction[] = [];
+    const library = classes.length === 0 && candidateCount === 0
+      ? libraryClassRoute(target, input.className)
+      : undefined;
+    if (library !== undefined) {
+      warnings.push({ code: "library-class", severity: "info", message: library.hint });
+      // A library is read in its own names, so `mapping` does not carry over.
+      nextActions.push({
+        tool: "class-find",
+        params: { target: library.target, className: input.className, limit: input.limit },
+        reason: library.reason,
+        ...(library.template ? { template: true as const } : {})
+      });
+      // The class is not in this artifact, so the service's advice to read it there is a dead end.
+      serviceSuggestedCalls = serviceSuggestedCalls.filter((suggestion) => !readsArtifact(suggestion, target.artifactId));
+    }
+
     const truncation: CatalogTruncation[] = cut ? [{ field: "classes", limitedBy: "limit" }] : [];
     return {
       result: {
@@ -532,6 +558,7 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
         artifact: target.artifact
       },
       warnings,
+      nextActions,
       serviceSuggestedCalls,
       truncation
     };

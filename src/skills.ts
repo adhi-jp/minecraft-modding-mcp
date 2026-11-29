@@ -78,11 +78,11 @@ export function hasSkills(catalog: SkillCatalog | null | undefined): catalog is 
 
 /**
  * The `instructions` sentence that points agents at the served skills by
- * their `SKILL.md` URIs, or `undefined` when no skill is served.
+ * their `SKILL.md` URIs, or `undefined` when no skill is served. It is kept
+ * short because it opens the primer, whose first characters are all some
+ * clients show.
  */
 export function skillsInstructionsSentence(catalog: SkillCatalog | null | undefined): string | undefined {
   if (!hasSkills(catalog)) return undefined;
-  const uris = catalog.entries.map((skill) => `\`${skill.uri}\``);
-  const listed = uris.length === 1 ? uris[0] : `${uris.slice(0, -1).join(", ")} and ${uris[uris.length - 1]}`;
-  return `Agent skills for working with these tools are served at ${listed}.`;
+  return `Agent skills: ${catalog.entries.map((skill) => `\`${skill.uri}\``).join(", ")}.`;
 }

@@ -5,7 +5,7 @@ import {
   hitTargetsVanillaNamespace,
   looksLikeClassQuery
 } from "../../entry-tools/inspect-minecraft/internal.js";
-import type { SearchClassSourceRequest, SearchHitWithMatches } from "../../source/search.js";
+import { MAX_REGEX_QUERY_LENGTH, type SearchClassSourceRequest, type SearchHitWithMatches } from "../../source/search.js";
 import type { SearchClassSourceOutput, SearchScope } from "../../source-service.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget } from "../artifact-target.js";
 import { defined } from "../items.js";
@@ -39,7 +39,9 @@ const MAX_MATCHES_PER_FILE = 50;
 const sourceSearchInput = z
   .strictObject({
     target: targetSchema(ALL_TARGET_KINDS),
-    query: nonEmptyString,
+    query: nonEmptyString.describe(
+      `Regex: max ${MAX_REGEX_QUERY_LENGTH} chars. Search member names: decompiled declarations add final and annotations.`
+    ),
     intent: z
       .enum(["symbol", "text", "path"])
       .default("symbol")
@@ -242,16 +244,51 @@ function matchesCut(hits: readonly ServiceHit[]): boolean {
   return hits.some((hit) => hit.matchCount !== undefined && hit.matches !== undefined && hit.matchCount > hit.matches.length);
 }
 
+/**
+ * True for a search that treated "|" as a character: any `match` but `regex`
+ * compares the query as one string, so an agent that wrote alternatives
+ * ("a|b") searched for text that holds a literal "|".
+ */
+function pipeSearchedLiterally(input: SourceSearchInput): boolean {
+  return input.match !== "regex" && input.query.includes("|");
+}
+
+/** A combined regex searches simple symbol names and cannot preserve package scope or mapping for a qualified alternative. */
+function hasQualifiedSymbolAlternative(input: SourceSearchInput): boolean {
+  return input.intent === "symbol" && /[\w$]\.[\w$]/.test(input.query);
+}
+
+/**
+ * The same alternatives as a regular expression: each "|"-separated part is
+ * matched as written (its regex characters escaped) and the parts are joined
+ * as alternatives. "<" and ">" are written as `\x3c` and `\x3e`, which match
+ * the same characters: a part such as `List<ItemStack>` would otherwise read
+ * as a `<placeholder>`, and the follow-up holding it would be dropped.
+ * Undefined when the result is not a usable expression: an empty part would
+ * match everything, and the service rejects a longer query.
+ */
+function pipeQueryAsRegex(query: string): string | undefined {
+  if (query.length > MAX_REGEX_QUERY_LENGTH) return undefined;
+  const parts = query.split("|");
+  if (parts.some((part) => part.length === 0)) return undefined;
+  const expression = parts
+    .map((part) =>
+      part
+        .replace(/[.*+?^${}()[\]\\]/g, "\\$&")
+        .replace(/</g, "\\x3c")
+        .replace(/>/g, "\\x3e")
+    )
+    .join("|");
+  return expression.length <= MAX_REGEX_QUERY_LENGTH ? expression : undefined;
+}
+
 /** The search service's warning for a scope that matches no indexed path: no file was searched. */
 const UNMATCHED_SCOPE_SENTENCE = / matches no indexed file path, so no file was searched\./;
 
 /**
  * The one follow-up call of a reply: the next page while one exists;
- * otherwise, for an indexed text search without hits whose query holds a
- * separator character, the same search as a literal scan. A regular
- * expression, or a server with indexed search switched off, already scans
- * every file, so the literal scan would repeat the same search; and a scope
- * that matches no indexed path searches no file in any mode.
+ * otherwise, on a miss, try usable pipe alternatives as a regular expression
+ * or retry an indexed text query with separators as a literal scan.
  */
 function followUp(
   input: SourceSearchInput,
@@ -282,14 +319,35 @@ function followUp(
       reason: "Read the next page of hits."
     };
   }
+  // A scope that matches no indexed path searches no file in any mode, and a
+  // shell's own index holds none of its bundled classes, so neither retry below
+  // can find a hit.
+  if (output.hits.length > 0 || (output.warnings ?? []).some(
+    (warning) => UNMATCHED_SCOPE_SENTENCE.test(warning) || SHELL_JAR_SENTENCE.test(warning)
+  )) return undefined;
+  const regexQuery = pipeSearchedLiterally(input) && !hasQualifiedSymbolAlternative(input)
+    ? pipeQueryAsRegex(input.query)
+    : undefined;
+  if (regexQuery !== undefined) {
+    return {
+      tool: "source-search",
+      params: {
+        ...sameSearch,
+        query: regexQuery,
+        match: "regex",
+        // A token search runs no regular expression, and a regex page is smaller.
+        queryMode: input.queryMode === "token" ? "auto" : input.queryMode,
+        limit: Math.min(input.limit, MAX_REGEX_HITS)
+      },
+      reason: 'Only match "regex" reads "|" as alternatives; this call searches each part as written and matches any of them.'
+    };
+  }
   if (
-    output.hits.length === 0 &&
     input.intent === "text" &&
     input.queryMode === "auto" &&
     input.match !== "regex" &&
     indexedSearchEnabled &&
-    SEPARATOR_CHARACTERS.test(input.query) &&
-    !(output.warnings ?? []).some((warning) => UNMATCHED_SCOPE_SENTENCE.test(warning))
+    SEPARATOR_CHARACTERS.test(input.query)
   ) {
     return {
       tool: "source-search",
@@ -304,9 +362,8 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
   name: "source-search",
   description:
     "Search one artifact's indexed source: declarations by name (intent symbol, default), file text (text) or " +
-    "file paths (path). status: ok, not_found, partial (search incomplete) or unavailable (no hit and query not " +
-    "translated from mapping, or a Jar-in-Jar shell). Pages with cursor. " +
-    'Example: {"target":{"kind":"version","version":"1.21.10"},"query":"BlockPos"}',
+    "file paths (path). status: ok, not_found, partial (incomplete) or unavailable (no hit and query not " +
+    "translated from mapping, or a Jar-in-Jar shell). Pages with cursor.",
   annotations: { readOnlyHint: true },
   inputSchema: sourceSearchInput,
   examples: [
@@ -375,6 +432,18 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
         message:
           "The workspace sources omit net.minecraft, so this search cannot find Minecraft classes; " +
           "class-find confirms a Minecraft class in the binary jar."
+      });
+    }
+    if (output.hits.length === 0 && pipeSearchedLiterally(input)) {
+      const advice = hasQualifiedSymbolAlternative(input)
+        ? 'Search each alternative in its own call, with "mapping" set to the namespace of each qualified name.'
+        : 'Use match "regex" to search for any of them, or search each alternative in its own call.';
+      warnings.push({
+        code: "query-pipe-literal",
+        severity: "warning",
+        message:
+          'The query contains "|", which is matched as a literal character unless match is "regex"; ' +
+          `it is not an OR between alternatives. ${advice}`
       });
     }
     const nextAction = followUp(input, shared.artifactId, output, call.config.indexedSearchEnabled !== false);

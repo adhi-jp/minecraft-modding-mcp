@@ -23,6 +23,7 @@ import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { withEnv } from "../helpers/env.ts";
+import { withVersionManifestStub } from "../helpers/source-service-fixtures.ts";
 import { seedIndexedArtifact, stubExplorer } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
@@ -31,6 +32,7 @@ import { createJar } from "../helpers/zip.ts";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
 import { exportPathFor, SOURCE_TOOL_SPECS } from "../../src/tools/families/source.ts";
+import { defined } from "../../src/tools/items.ts";
 import { finalizeNextActions } from "../../src/tools/next-actions.ts";
 import { runCatalogTool } from "../../src/tools/runner.ts";
 import { DETAIL_LEVELS } from "../../src/tools/schemas.ts";
@@ -519,9 +521,86 @@ test("source-read and source-export honor per-call decompilation policy for part
       } else {
         assert.equal(initial.result!.items![0]!.status, "ok", JSON.stringify(initial));
         assert.equal(runs.calls.length, initialRuns + 1);
+        // false declines running a decompile, not reading the one this call just cached.
+        const cached = await injected(name, { ...args, allowDecompile: false, target: { kind: "jar", jarPath: binaryOnly } }, service);
+        assert.equal(cached.result?.items?.[0]?.status, "ok", JSON.stringify(cached));
+        assert.equal(runs.calls.length, initialRuns + 1, "reading the cached decompilation runs no decompiler");
       }
     }
   }
+});
+
+test("false reads a Minecraft version's cached decompiled source and refuses an uncached one without decompiling", async (t) => {
+  const version = "26.3";
+  const className = "net.minecraft.world.item.Item";
+  const runs: JavaProcessOptions[] = [];
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  t.mock.method(javaRunner, "run", async (options: JavaProcessOptions) => {
+    runs.push(options);
+    const outputDir = options.args.at(-1)!;
+    mkdirSync(join(outputDir, "net/minecraft/world/item"), { recursive: true });
+    writeFileSync(
+      join(outputDir, "net/minecraft/world/item/Item.java"),
+      "package net.minecraft.world.item;\npublic class Item {\n  public int decompiledMarker;\n}\n"
+    );
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const runtimeJar = join(mkdtempSync(join(root, "runtime-jar-")), "client.jar");
+  // A 26.1+ runtime jar as it ships: version.json, SharedConstants and no .java entries.
+  await createJar(runtimeJar, {
+    "version.json": JSON.stringify({ id: version }),
+    "net/minecraft/SharedConstants.class": buildClassFile({ internalName: "net/minecraft/SharedConstants" }),
+    "net/minecraft/world/item/Item.class": buildClassFile({ internalName: "net/minecraft/world/item/Item" })
+  });
+  const projectPath = mkdtempSync(join(root, "runtime-project-"));
+  const sourceNotFound = createError({ code: ERROR_CODES.SOURCE_NOT_FOUND, message: "x" });
+  const expectedRetryClass = (await injected("source-read", { target: jarTarget(), classes: ["a.B"] },
+    stubServices({ resolveArtifact: async () => { throw sourceNotFound; } }))).error!.retryClass;
+  assert.ok(expectedRetryClass, "positive control: the code's own retryClass is known");
+
+  const targets: Array<[string, Record<string, unknown>]> = [
+    ["version", { kind: "version", version }],
+    ["version with projectPath", { kind: "version", version, projectPath }],
+    ["runtime jar", { kind: "jar", jarPath: runtimeJar }]
+  ];
+  await withEnv({ MCP_VINEFLOWER_JAR_PATH: vineflowerJarPath }, () =>
+    withVersionManifestStub({ version, clientJarBytes: readFileSync(runtimeJar) }, async () => {
+      for (const [label, target] of targets) {
+        for (const mapping of [undefined, "mojang"] as const) {
+          const caseLabel = `${label}, mapping ${mapping ?? "omitted"}`;
+          const fixtureRoot = mkdtempSync(join(root, "version-no-decompile-"));
+          const service = new SourceService(buildTestConfig(fixtureRoot, { vineflowerJarPath }));
+          const request = { target, classes: [className], mode: "full", ...defined({ mapping }) };
+
+          const before = runs.length;
+          const cold = await injected("source-read", { ...request, allowDecompile: false }, service);
+          assert.equal(cold.error?.code, "ERR_SOURCE_NOT_FOUND", `${caseLabel}: ${JSON.stringify(cold)}`);
+          assert.equal(cold.error!.retryClass, expectedRetryClass, `${caseLabel}: the code's retryClass is kept`);
+          assert.match(cold.error!.detail, new RegExp(`Minecraft ${version.replace(".", "\\.")}\\b`), caseLabel);
+          assert.doesNotMatch(cold.error!.detail, /\.jar|downloads/, `${caseLabel}: no cache path in the message`);
+          assert.deepEqual(cold.error!.hints, [
+            `Minecraft versions publish no sources jar, so Minecraft ${version} is readable only from its decompilation, ` +
+              "which allowDecompile: false does not start."
+          ], caseLabel);
+          assert.equal(
+            (cold.meta.nextActions ?? []).some((action) => action.params.allowDecompile !== false), false,
+            `${caseLabel}: no follow-up turns the declined decompile back on: ${JSON.stringify(cold.meta.nextActions)}`
+          );
+          assert.equal(runs.length, before, `${caseLabel}: the refusal runs no decompiler`);
+
+          const warmed = await injected("source-read", request, service);
+          assert.equal(warmed.result?.items?.[0]?.status, "ok", `${caseLabel}: ${JSON.stringify(warmed)}`);
+          assert.equal(runs.length, before + 1, `${caseLabel}: positive control: the default call decompiles once`);
+
+          const warm = await injected("source-read", { ...request, allowDecompile: false }, service);
+          assert.equal(warm.error, undefined, `${caseLabel}: ${JSON.stringify(warm)}`);
+          assert.deepEqual(warm.result, warmed.result, `${caseLabel}: false serves what the default call serves`);
+          assert.match(warm.result!.items![0]!.sourceText, /decompiledMarker/);
+          assert.equal(runs.length, before + 1, `${caseLabel}: reading the cached decompilation runs no decompiler`);
+        }
+      }
+    })
+  );
 });
 
 test("a class missing from a version target offers the vanilla scope, which holds the client-only classes", async () => {
@@ -539,11 +618,14 @@ test("a class missing from a version target offers the vanilla scope, which hold
     provenance
   });
   stubExplorer(service, { throwError: createError({ code: ERROR_CODES.CLASS_NOT_FOUND, message: "Class not found." }) });
+  // The flags a resolution that took a Loom cache sources jar reports.
+  const loomSources = ["source-backed", "source-jar-found", "source-jar-validated"];
+  let resolvedFlags = loomSources;
   // Resolution is stubbed to the seeded artifact; no jar is downloaded.
   (service as unknown as { resolveArtifact: unknown }).resolveArtifact = async () => ({
     artifactId: "merged-artifact", origin: "local-jar", isDecompiled: false, requestedMapping: "mojang",
     mappingApplied: "mojang", version: "1.21.10", binaryJarPath: join(fixtureRoot, "merged.jar"), provenance,
-    qualityFlags: ["source-backed"],
+    qualityFlags: [...resolvedFlags],
     artifactContents: { sourceKind: "source-jar", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
     warnings: []
   });
@@ -574,6 +656,22 @@ test("a class missing from a version target offers the vanilla scope, which hold
       assert.deepEqual(finalizeNextActions([retry!]), [retry]);
       assert.ok(reply.meta.nextActions!.some((action) => action.tool === "class-find"), "the existing recovery stays");
     }
+    // A merged-scope request whose resolution took no Loom sources jar (no candidate, or a 26.1+ release, which
+    // skips the search) read the client jar, which is what the vanilla scope reads.
+    resolvedFlags = ["decompiled"];
+    for (const projectPath of ["/ws", undefined]) {
+      const reply = await injected(name, {
+        target: { kind: "version", version: "1.21.10", scope: "merged", ...(projectPath !== undefined ? { projectPath } : {}) },
+        classes: [missing], mapping: "mojang", ...options
+      }, service);
+      assert.equal(reply.result!.items![0]!.status, "not_found", JSON.stringify(reply));
+      assert.ok(reply.meta.nextActions!.some((action) => action.tool === "class-find"), "positive control: recovery is offered");
+      assert.equal(
+        reply.meta.nextActions!.some((action) => action.params.target?.scope === "vanilla"), false,
+        `${name} with projectPath ${projectPath}: the client jar is not offered again: ${JSON.stringify(reply.meta.nextActions)}`
+      );
+    }
+    resolvedFlags = loomSources;
     // Without scope or projectPath a version target before 26.1 already reads the vanilla client jar.
     for (const target of [{ kind: "version", version: "1.21.10", scope: "vanilla" }, { kind: "version", version: "1.21.10" }]) {
       const vanilla = await injected(name, { target, classes: [missing], mapping: "mojang" }, service);
@@ -585,6 +683,200 @@ test("a class missing from a version target offers the vanilla scope, which hold
       );
     }
   }
+});
+
+/**
+ * Services whose target resolves to a Minecraft 26.3 artifact (or, with
+ * `dependency`, to a library artifact) that holds none of the requested
+ * classes; each read fails as the source service fails a missing class, with
+ * a find-class suggestion on the same artifact.
+ */
+function missingClassServices(options: { dependency?: boolean } = {}): CatalogServices {
+  const missing = (className: string) => createError({
+    code: ERROR_CODES.CLASS_NOT_FOUND,
+    message: `Source for class "${className}" was not found.`,
+    details: {
+      className,
+      nextAction: `Use find-class to resolve the correct fully-qualified name for "${className.split(".").at(-1)}".`,
+      ...buildSuggestedCall({ tool: "find-class", params: { className: className.split(".").at(-1), artifactId: "artifact-stub" } })
+    }
+  });
+  return stubServices({
+    resolveArtifact: async (input: any) => ({
+      artifactId: "artifact-stub", origin: "decompiled", isDecompiled: true, requestedMapping: "obfuscated",
+      mappingApplied: "obfuscated",
+      version: options.dependency ? "0.161.0+26.3" : "26.3",
+      ...(options.dependency ? { coordinate: "net.fabricmc.fabric-api:fabric-api:0.161.0+26.3" } : {}),
+      provenance: {
+        target: input.target, resolvedAt: "", resolvedFrom: { origin: "decompiled", version: "26.3" }, transformChain: [],
+        ...(options.dependency
+          ? { dependencyResolution: { group: "net.fabricmc.fabric-api", name: "fabric-api", resolvedVersion: "0.161.0+26.3", source: "explicit", cacheHit: false } }
+          : { unobfuscatedRuntime: true })
+      },
+      qualityFlags: ["decompiled"],
+      artifactContents: { sourceKind: "decompiled", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+      warnings: []
+    }),
+    getClassSource: async (input: any) => { throw missing(input.className); },
+    getClassMembers: async (input: any) => { throw missing(input.className); },
+    findClassIncludingNested: async () => ({ matches: [], total: 0, warnings: [] })
+  });
+}
+
+test("a loader or library class missing from a Minecraft artifact points to its dependency target", async () => {
+  const fabricClass = "net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents";
+  const libraryClass = "org.example.lib.Widget";
+  const fabricHint =
+    `Look up "${fabricClass}" in the loader or library artifact that supplies it. ` +
+    'Use target { kind: "dependency", group, name, projectPath }; for Fabric API that is group "net.fabricmc.fabric-api" and ' +
+    'name "fabric-api", which also searches its modules.';
+  const extras: Record<string, Record<string, unknown>> = {
+    "source-read": { mode: "full", allowDecompile: true },
+    "source-export": { outputDir: join(root, "library-export"), allowDecompile: true },
+    "member-list": { access: "all", detail: "summary" }
+  };
+  for (const name of ["source-read", "source-export", "member-list"]) {
+    for (const projectPath of ["/ws", undefined]) {
+      const label = `${name}, projectPath ${projectPath ?? "omitted"}`;
+      const target = { kind: "version", version: "26.3", ...defined({ projectPath }) };
+      const reply = await injected(name, { target, classes: [fabricClass], mapping: "mojang", ...extras[name] }, missingClassServices());
+      const item = reply.result!.items![0]!;
+      assert.equal(item.status, "not_found", `${label}: ${JSON.stringify(reply)}`);
+      assert.equal(item.error.code, "ERR_CLASS_NOT_FOUND");
+      assert.deepEqual(item.error.hints, [fabricHint], label);
+      // The same read on the dependency, without mapping: a library is read in its own names.
+      const sameRead: Record<string, Record<string, unknown>> = {
+        "source-read": { mode: "full", allowDecompile: true },
+        "source-export": { outputDir: join(root, "library-export"), mode: "full", allowDecompile: true },
+        "member-list": {
+          access: "all", detail: "summary", includeSynthetic: false, includeInherited: false,
+          withDescriptors: false, withAnnotations: false, limit: 150
+        }
+      };
+      const expectedParams = {
+        target: { kind: "dependency", group: "net.fabricmc.fabric-api", name: "fabric-api", projectPath: projectPath ?? "<project-path>" },
+        classes: [fabricClass],
+        ...sameRead[name]
+      };
+      assert.deepEqual(reply.meta.nextActions!.map(({ tool, params, template }) => ({ tool, params, ...defined({ template }) })), [
+        { tool: name, params: expectedParams, ...(projectPath === undefined ? { template: true } : {}) }
+      ], `${label}: only the dependency follow-up, no class-find on the same artifact: ${JSON.stringify(reply.meta.nextActions)}`);
+      const action = reply.meta.nextActions![0]!;
+      if (projectPath !== undefined) assert.deepEqual(finalizeNextActions([action]), [action], `${label}: the call validates`);
+      else assert.match(action.reason!, /<project-path>/, label);
+    }
+
+    // javax.annotation (JSR-305) and com.sun.jna (JNA) are Maven libraries, not the Java platform.
+    for (const className of [libraryClass, "javax.annotation.Nullable", "com.sun.jna.Native"]) {
+      const library = await injected(name, {
+        target: { kind: "version", version: "26.3", projectPath: "/ws" }, classes: [className], ...extras[name]
+      }, missingClassServices());
+      const libraryAction = library.meta.nextActions!;
+      assert.equal(libraryAction.length, 1, `${name} ${className}: ${JSON.stringify(libraryAction)}`);
+      assert.equal(libraryAction[0]!.template, true, `${name} ${className}: another library's group and name are placeholders`);
+      assert.deepEqual(libraryAction[0]!.params.target, { kind: "dependency", group: "<group>", name: "<name>", projectPath: "/ws" });
+      assert.match(library.result!.items![0]!.error.hints[0], /target \{ kind: "dependency", group, name, projectPath \}\.$/);
+    }
+
+    // Unqualified names, Minecraft's own packages, the Java platform's packages,
+    // which no Maven dependency holds, and a library artifact keep the class-find recovery.
+    const unchanged: Array<[string, string, CatalogServices]> = [
+      ["unqualified", "ServerChunkEvents", missingClassServices()],
+      ["nested name without a package", "Entity.RemovalReason", missingClassServices()],
+      ["net.minecraft", "net.minecraft.world.level.storage.DimensionDataStorage", missingClassServices()],
+      ["com.mojang", "com.mojang.blaze3d.Missing", missingClassServices()],
+      ...["java.lang.String", "jdk.internal.misc.Unsafe", "sun.misc.Unsafe"]
+        .map((className): [string, string, CatalogServices] => [className, className, missingClassServices()]),
+      ["library artifact", fabricClass, missingClassServices({ dependency: true })]
+    ];
+    for (const [caseLabel, className, services] of unchanged) {
+      const reply = await injected(name, {
+        target: { kind: "version", version: "26.3", projectPath: "/ws" }, classes: [className], ...extras[name]
+      }, services);
+      assert.equal(reply.result!.items![0]!.status, "not_found", `${name} ${caseLabel}`);
+      assert.match(reply.result!.items![0]!.error.hints[0], /^Use class-find/, `${name} ${caseLabel}`);
+      assert.ok(reply.meta.nextActions!.some((entry) => entry.tool === "class-find"), `${name} ${caseLabel}: class-find stays`);
+      assert.equal(
+        reply.meta.nextActions!.some((entry) => entry.params.target?.kind === "dependency"), false,
+        `${name} ${caseLabel}: no dependency follow-up`
+      );
+    }
+  }
+});
+
+test("a Fabric source miss under allowDecompile false offers the owning module's sources instead of the binary umbrella", async () => {
+  const className = "net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents";
+  const moduleName = "fabric-lifecycle-events-v1";
+  const moduleVersion = "1.0.0";
+  await createJar(join(root, "m2", "net", "fabricmc", "fabric-api", moduleName, moduleVersion, `${moduleName}-${moduleVersion}-sources.jar`), {
+    "net/fabricmc/fabric/api/event/lifecycle/v1/ServerChunkEvents.java":
+      "package net.fabricmc.fabric.api.event.lifecycle.v1;\npublic class ServerChunkEvents {}\n"
+  });
+
+  for (const tool of ["source-read", "source-export"]) {
+    const reply = await injected(tool, {
+      target: { kind: "version", version: "26.3", projectPath: "/ws" },
+      classes: [className],
+      allowDecompile: false,
+      ...(tool === "source-export" ? { outputDir: join(root, "library-module-export") } : {})
+    }, missingClassServices());
+    const item = reply.result!.items![0]!;
+    assert.equal(item.status, "not_found");
+    assert.match(item.error.hints[0], /mod-inspect.*module/);
+    const [action] = reply.meta.nextActions!;
+    assert.equal(action!.tool, tool);
+    assert.equal(action!.template, true);
+    assert.equal(action!.params.allowDecompile, false);
+    assert.deepEqual(action!.params.target, {
+      kind: "dependency", group: "net.fabricmc.fabric-api", name: "<fabric-module>", dependencyVersion: "<module-version>"
+    });
+    const replay = await catalog(tool, {
+      ...action!.params,
+      target: { ...action!.params.target, name: moduleName, dependencyVersion: moduleVersion }
+    });
+    assert.equal(replay.envelope.result?.items?.[0]?.status, "ok", JSON.stringify(replay.envelope));
+  }
+});
+
+test("a library miss offers coordinate templates when dependency targets are disabled", async () => {
+  await withEnv({ DEPENDENCY_TARGET_OFF: "1" }, async () => {
+    for (const [className, allowDecompile, coordinate] of [
+      ["net.fabricmc.fabric.api.event.Event", true, "net.fabricmc.fabric-api:fabric-api:<fabric-api-version>"],
+      ["net.fabricmc.fabric.api.event.Event", false, "net.fabricmc.fabric-api:<fabric-module>:<module-version>"],
+      ["org.example.lib.Widget", true, "<group>:<name>:<version>"]
+    ] as const) {
+      const reply = await injected("source-read", {
+        target: { kind: "version", version: "26.3", projectPath: "/ws" },
+        classes: [className], allowDecompile
+      }, missingClassServices());
+      const item = reply.result!.items![0]!;
+      assert.equal(item.status, "not_found");
+      assert.match(item.error.hints[0], /coordinate/);
+      const [action] = reply.meta.nextActions!;
+      assert.equal(action!.template, true);
+      assert.equal(action!.params.allowDecompile, allowDecompile);
+      assert.deepEqual(action!.params.target, { kind: "coordinate", coordinate });
+    }
+  });
+});
+
+test("a batch of library misses reuses the stored Minecraft target facts", async () => {
+  const services = missingClassServices();
+  let targetReads = 0;
+  const reply = await injected("source-read", {
+    target: { kind: "artifact", artifactId: "artifact-stub" },
+    classes: ["net.fabricmc.fabric.api.event.Event", "org.example.lib.Widget"]
+  }, {
+    ...services,
+    getArtifact: (artifactId) => {
+      targetReads += 1;
+      return { artifactId, qualityFlags: [], version: "26.3" } as ReturnType<CatalogServices["getArtifact"]>;
+    },
+    reportedArtifactNamespace: () => "mojang"
+  });
+  assert.deepEqual(reply.result!.items!.map((item) => item.status), ["not_found", "not_found"]);
+  assert.deepEqual(reply.meta.nextActions!.map((action) => action.params.target.kind), ["dependency", "dependency"]);
+  assert.equal(targetReads, 1);
 });
 
 test("a source continuation preserves false while reading an already indexed source", async () => {
@@ -667,6 +959,53 @@ test("false survives recovery actions from initial resolution and ambiguous nest
   );
   assert.notEqual(redirectedRead.artifactId, uniqueArtifact.artifactId);
   assert.equal(redirectedRead.sourceFilePath, "com/example/Shared.java", "the path comes from the redirected nested artifact");
+});
+
+test("a cold nested class reports decompilation declined and can be read once indexed", async (t) => {
+  const fixtureRoot = mkdtempSync(join(root, "nested-decompile-policy-"));
+  const className = "com.example.Nested";
+  const javaPath = "com/example/Nested.java";
+  const inner = await buildInnerJarBytes({
+    "com/example/Nested.class": buildClassFile({ internalName: "com/example/Nested" })
+  });
+  const outer = join(fixtureRoot, "shell.jar");
+  await createShellJar(outer, { "META-INF/jars/nested.jar": inner });
+  let decompilations = 0;
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  t.mock.method(javaRunner, "run", async (options: JavaProcessOptions) => {
+    decompilations += 1;
+    const outputDir = options.args.at(-1)!;
+    mkdirSync(join(outputDir, "com/example"), { recursive: true });
+    writeFileSync(join(outputDir, javaPath), "package com.example; public class Nested {}\n");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const service = new SourceService(buildTestConfig(fixtureRoot, { vineflowerJarPath }));
+  await service.resolveArtifact({ target: { kind: "jar", value: outer } });
+  const params = { target: { kind: "jar", jarPath: outer }, classes: [className], mode: "full" };
+  const requests = [
+    { tool: "source-read", params },
+    { tool: "source-export", params: { ...params, outputDir: join(fixtureRoot, "export") } }
+  ];
+  for (const request of requests) {
+    const reply = await injected(request.tool, { ...request.params, allowDecompile: false }, service);
+    const item = reply.result!.items![0]!;
+    assert.equal(item.status, "unavailable", JSON.stringify(reply));
+    assert.equal(item.error.code, "ERR_DECOMPILE_DISABLED");
+    assert.deepEqual(reply.meta.nextActions!.map(({ tool, params }) => ({ tool, params })), [
+      request,
+      { tool: "member-list", params: { target: params.target, classes: params.classes } }
+    ]);
+  }
+  assert.equal(decompilations, 0);
+
+  const permitted = await injected("source-read", params, service);
+  assert.match(permitted.result!.items![0]!.sourceText, /public class Nested/);
+  assert.equal(decompilations, 1);
+  for (const request of requests) {
+    const reply = await injected(request.tool, { ...request.params, allowDecompile: false }, service);
+    assert.equal(reply.result!.items![0]!.status, "ok", JSON.stringify(reply));
+  }
+  assert.equal(decompilations, 1);
 });
 
 test("source recovery keeps false on source calls without changing the service's shared suggestion objects", async () => {
@@ -876,6 +1215,16 @@ test("source-read without a mode reads the line window it was given, and rejects
   const modeSchema = (advertised.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties.mode!;
   assert.equal("default" in modeSchema, false, JSON.stringify(modeSchema));
   assert.match(String(modeSchema.description), /snippet when startLine, endLine or maxLines is set, else metadata/);
+});
+
+test("allowDecompile tells a read-only caller that decompiling writes only the server's cache", async () => {
+  const listed = await session.listTools();
+  for (const name of ["source-read", "source-export"]) {
+    const advertised = listed.find((tool) => tool.name === name)!;
+    const allowDecompile = (advertised.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties.allowDecompile!;
+    assert.match(String(allowDecompile.description), /Decompiling writes only this server's cache, never the project, so it fits read-only work\./, name);
+    assert.match(String(allowDecompile.description), /false starts none \(Mojang remaps before 26\.1 excepted\)/, `${name}: the existing facts stay`);
+  }
 });
 
 test("a source-read continuation keeps the window the read applied", async () => {
@@ -1091,6 +1440,63 @@ test("member-list matches get-class-members for one class and batch-class-member
   );
   assert.deepEqual(several.envelope.result!.counts, { total: 2, ok: 2, partial: 0, unavailable: 0, not_found: 0, ambiguous: 0, error: 0 });
   assert.equal(several.envelope.meta.pagination, undefined, "a several-class listing has no single cursor");
+});
+
+test("member-list names a memberPattern alternative with regex characters that matched no member", async () => {
+  const classes = ["com.example.Widget"];
+  const { envelope } = await catalog("member-list", { target: jarTarget(), classes, memberPattern: "^size$|relabel(|size" });
+  const warning = envelope.meta.warnings?.find((entry) => entry.code === "member-pattern-not-regex");
+  assert.ok(warning, `a pattern warning: ${JSON.stringify(envelope.meta.warnings)}`);
+  assert.match(warning.message, /case-insensitive substring of member names, split at "\|" into alternatives/);
+  assert.match(warning.message, /No member in this listing of com\.example\.Widget contains "\^size\$", "relabel\("/);
+  assert.ok(
+    envelope.result!.items![0]!.members.fields.some((field: { name: string }) => field.name === "size"),
+    "positive control: the plain alternative still matches"
+  );
+
+  const plain = await catalog("member-list", { target: jarTarget(), classes, memberPattern: "size|label" });
+  assert.equal(plain.envelope.meta.warnings?.some((entry) => entry.code === "member-pattern-not-regex") ?? false, false);
+  const none = await catalog("member-list", { target: jarTarget(), classes });
+  assert.equal(none.envelope.meta.warnings?.some((entry) => entry.code === "member-pattern-not-regex") ?? false, false);
+});
+
+test("member-list names no unmatched memberPattern alternative on a page of a paged listing", async () => {
+  const pagedJar = join(mkdtempSync(join(root, "member-pattern-pages-")), "paged.jar");
+  await createJar(pagedJar, {
+    "com/example/Paged.class": buildClassFile({
+      internalName: "com/example/Paged",
+      methods: [
+        { name: "access$000", descriptor: "()V", accessFlags: 0x0002 },
+        { name: "alpha", descriptor: "()V", accessFlags: 0x0001 }
+      ]
+    })
+  });
+  await createJar(pagedJar.replace(/\.jar$/, "-sources.jar"), {
+    "com/example/Paged.java": "package com.example;\n\npublic class Paged {}\n"
+  });
+  const request = { target: { kind: "jar", jarPath: pagedJar }, classes: ["com.example.Paged"], memberPattern: "access$|alpha", access: "all" };
+  const patternWarned = (envelope: Envelope) =>
+    envelope.meta.warnings?.some((entry) => entry.code === "member-pattern-not-regex") ?? false;
+
+  // Positive control: the complete listing shows that the regex-like alternative matched.
+  const complete = await catalog("member-list", request);
+  assert.equal(complete.envelope.result!.items![0]!.members.methods.length, 2, JSON.stringify(complete.envelope));
+  assert.equal(patternWarned(complete.envelope), false);
+
+  const filtered = await catalog("member-list", { ...request, access: "public" });
+  const warning = filtered.envelope.meta.warnings?.find((entry) => entry.code === "member-pattern-not-regex");
+  assert.match(warning?.message ?? "", /No member in this listing of com\.example\.Paged contains "access\$"/);
+
+  const first = await catalog("member-list", { ...request, limit: 1 });
+  const cursor = first.envelope.meta.pagination?.nextCursor;
+  assert.ok(cursor, `the listing pages: ${JSON.stringify(first.envelope.meta)}`);
+  assert.equal(patternWarned(first.envelope), false, "a page that ends at a cursor proves no miss");
+  const last = await catalog("member-list", { ...request, limit: 1, cursor });
+  assert.equal(last.envelope.meta.pagination?.hasMore, false, JSON.stringify(last.envelope.meta));
+  assert.equal(
+    patternWarned(last.envelope), false,
+    `the last page cannot tell that an alternative matched on an earlier page: ${JSON.stringify(last.envelope.meta.warnings)}`
+  );
 });
 
 test("member-list keeps every item's class name and status at every detail level", async () => {

@@ -23,7 +23,7 @@ are in `references/failure-handling.md`.
 | `version` | Vanilla Minecraft | Before 26.1 without `projectPath`: Mojang names and `scope: "vanilla"` by default. With `projectPath`, an omitted `mapping` is `obfuscated`. |
 | `workspace` | The project's own Minecraft artifact | Version read from `gradle.properties`; does not cover dependencies. |
 | `dependency` | A loader API or library | `group`, `name`, and `dependencyVersion` or `projectPath` (version read from the project's Gradle files). |
-| `jar` | A mod jar or one module jar on disk | Names are the jar's own. |
+| `jar` | A mod jar or one module jar on disk | Names are the jar's own. A jar without sources is decompiled whole on its first read. Read Minecraft through `version` or `artifact`, not Loom's cached Minecraft jars (`.gradle/loom-cache/minecraftMaven/…`): on 26.1 and later a `version` target serves the game's client jar, which also holds the client classes (such as `net.minecraft.client.Minecraft`) that Loom's `minecraft-common` jar lacks, and lacks only Fabric's injected interfaces. Before 26.1, with `mapping: "mojang"` and a scope other than `vanilla`, it may read a Loom sources jar instead; otherwise it reads the client jar. |
 | `coordinate` | A Maven artifact by `group:artifact:version` | |
 
 - `symbol-check` takes a `version` target with `version` only, or a
@@ -36,11 +36,18 @@ are in `references/failure-handling.md`.
   `strictVersion` are `artifact-resolve` inputs only: resolve with them, then
   read through the returned `artifactId`. `allowDecompile` is also a
   `source-read` and `source-export` input, and an `artifactId` does not keep
-  it, so repeat `allowDecompile: false` on each call that needs it.
-- `scope` is `vanilla`, `merged`, or `loader`. On a class miss from a `version`
-  target with a non-vanilla scope, `source-read` (with decompilation allowed)
-  and `member-list` offer a retry for that class with `scope: "vanilla"` in
-  `meta.nextActions`. Merged or loader indexes can omit client-only classes.
+  it, so repeat `allowDecompile: false` on each call that needs it. With
+  `false`, a `version` or `jar` target reads an available sources jar, including
+  Loom sources, or an indexed decompilation. If neither is available the call
+  fails with `ERR_SOURCE_NOT_FOUND` (a Mojang remap before 26.1 still decompiles). A `coordinate` or `dependency` target
+  without a sources jar fails under `false` even when cached. A decompile
+  writes only this server's cache, never the project, so read-only work does
+  not need `false`.
+- `scope` is `vanilla`, `merged`, or `loader`. Merged or loader indexes can
+  omit client-only classes. When a `version` target with a non-vanilla scope
+  read a Loom cache sources jar and misses a class, `source-read` (with
+  decompilation allowed) and `member-list` offer a retry for that class with
+  `scope: "vanilla"` in `meta.nextActions`; on 26.1 and later they never do.
   If an `artifact` target misses a known vanilla class, explicitly retry
   `source-read` or `member-list` with `target: { kind: "version", version,
   scope: "vanilla" }` and the class name's `mapping`.

@@ -1,6 +1,6 @@
 # Fabric Reference
 
-Written against Minecraft 1.21.1 on Java 21. For other versions, and on 26.1 and later (which ship Mojang names only), confirm version-specific APIs and each class and member name with the tools before copying.
+Written against Minecraft 1.21.1 on Java 21; most code samples use that version's Yarn names (`Registries`, `Identifier.of`, `AbstractBlock.Settings`). On 26.1 and later, which ship Mojang names only, read vanilla classes through the tools (a `version` target) and Fabric API classes through a `dependency` target instead of translating these samples; on other versions, confirm version-specific APIs and each class and member name with the tools before copying.
 
 ## Table of Contents
 
@@ -169,19 +169,19 @@ Registry.register(Registries.ITEM_GROUP, Identifier.of("mymod", "my_group"), MY_
 
 ## Fabric API Modules
 
-Fabric API provides modular extensions. Key modules:
+Fabric API provides modular extensions. Key modules, named as in Fabric API 0.161.0+26.3 (names change between releases):
 
 | Module | Purpose |
 |--------|---------|
 | `fabric-api-base` | Core utilities |
 | `fabric-events-interaction-v0` | Player interaction events |
 | `fabric-lifecycle-events-v1` | Server/world tick, load/unload events |
-| `fabric-item-group-api-v1` | Creative tab management |
+| `fabric-creative-tab-api-v1` | Creative tab management (`fabric-item-group-api-v1` in earlier releases) |
 | `fabric-biome-api-v1` | Biome modifications |
 | `fabric-rendering-v1` | Custom rendering hooks |
 | `fabric-networking-api-v1` | Packet system |
 | `fabric-resource-loader-v0` | Resource/data pack utilities |
-| `fabric-loot-api-v2` | Loot table modification |
+| `fabric-loot-api-v3` | Loot table modification (`fabric-loot-api-v2` in earlier releases) |
 | `fabric-object-builder-api-v1` | Block/entity settings extensions |
 
 Use events from these modules instead of Mixins whenever possible — they're more compatible with other mods and less fragile across versions. Confirm a module's name against the workspace's Fabric API version before using it as a `dependency` target (`references/dependency-jars.md`).

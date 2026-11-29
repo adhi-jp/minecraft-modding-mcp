@@ -60,6 +60,8 @@ Vanilla anchors:
 - `ChestBlock`, `ChestBlockEntity`, `ChestMenu`, `ChestScreen`
 - `BarrelBlock` for a simpler container pattern
 - `FurnaceBlock` when progress bars or recipes are involved
+- `HopperBlockEntity` for item transfer, and `BlockEntity.preRemoveSideEffects`
+  with `Containers` for the contents of a removed block (26.3 names)
 
 Common misses:
 
@@ -67,6 +69,9 @@ Common misses:
 - Missing block entity ticker or sync path
 - Menu type not registered
 - Interaction opening the UI on the client instead of the server
+- Contents duplicated or lost through a non-player path: explosion, piston,
+  `/setblock`, `/clone … move`, chunk unload, creative pick-block with data
+  (`saveCustomOnly`), or a double chest across a chunk border
 
 ## Entity or Mob
 
@@ -280,3 +285,7 @@ Common misses:
 Use the minecraft-nbt-editing skill. It owns the decode, patch, and encode
 workflow for level.dat, playerdata, extracted chunk payloads, and fixtures,
 with its backup, region-file, and round-trip safeguards.
+
+For world-level mod data, read the same-version `SavedDataStorage` and
+`SavedDataType` (26.3 names) and one vanilla user of them before writing the
+persistence code.

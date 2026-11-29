@@ -426,7 +426,11 @@ export function getArtifact(svc: SourceService, artifactId: string): ArtifactRow
   return artifact;
 }
 
-export async function ingestIfNeeded(svc: SourceService, resolved: ResolvedSourceArtifact): Promise<void> {
+export async function ingestIfNeeded(
+  svc: SourceService,
+  resolved: ResolvedSourceArtifact,
+  decompileDeclined?: () => Error
+): Promise<void> {
   const existing = svc.artifactsRepo.getArtifact(resolved.artifactId);
   const meta = svc.indexMetaRepo.get(resolved.artifactId);
   // Derive hasFiles from meta instead of a separate listFiles probe: when meta is
@@ -443,7 +447,6 @@ export async function ingestIfNeeded(svc: SourceService, resolved: ResolvedSourc
     hasFiles,
     meta
   });
-
   if (existing && reason === "already_current") {
     if (existingIsShell) {
       // Reconcile shell state onto the freshly-resolved object so warm-cache
@@ -490,6 +493,12 @@ export async function ingestIfNeeded(svc: SourceService, resolved: ResolvedSourc
     svc.artifactsRepo.touchArtifact(resolved.artifactId, touchedAt);
     touchCacheMetrics(svc, resolved.artifactId, touchedAt);
     return;
+  }
+
+  // An earlier cache check cannot authorize a rebuild: another process can
+  // evict the index. A call that declined decompilation requires a current index.
+  if (decompileDeclined) {
+    throw decompileDeclined();
   }
 
   const inflight = svc.state.inflightArtifactIngests.get(resolved.artifactId);

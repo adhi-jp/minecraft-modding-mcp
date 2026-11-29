@@ -132,10 +132,14 @@ Use the narrowest reliable local source:
 8. `javap -classpath <jar> -p <class>` for signatures when source is missing.
 
 Search the workspace with `rg`, and inspect only the jar, class, or resource
-the current fact needs. For data-driven changes (configured and placed
-features, loot tables, item model definitions, recipe inputs, tags), compare
-against one same-version vanilla file and record the field differences; a
-successful compile is not evidence that runtime codec loading accepts the JSON.
+the current fact needs. Check a local jar's version against the project before
+citing it: a repository-local `.gradle/caches` can hold another version's
+modules, and `mod-inspect` on the `fabric-api` jar lists the module jars, with
+their versions, that the installed Fabric API bundles. For data-driven
+changes (configured and placed features, loot tables, item model definitions,
+recipe inputs, tags), compare against one same-version vanilla file and record
+the field differences; a successful compile is not evidence that runtime codec
+loading accepts the JSON.
 
 ## Fact Record Template
 
