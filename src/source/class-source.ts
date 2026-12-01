@@ -38,6 +38,8 @@ import { buildClassSourceSnippet } from "./class-source/snippet-builder.js";
 import { remapAndCountMembers, sliceMembersWithLimit, projectMembersForWire, projectMembersByLevel, type MemberProjection } from "./class-source/members-builder.js";
 import { collectDidYouMeanCandidates, fqnOfRow, TYPE_SYMBOL_KINDS, type DidYouMeanCandidate } from "./did-you-mean.js";
 import { matchesMemberPattern } from "./member-pattern.js";
+import { binarySnapshotPath, DEFERRED_SOURCE_INDEX } from "./binary-snapshot.js";
+import { getIndexedArtifact } from "./indexer.js";
 import { findNestedJarClasses, resolveUniqueNestedJarForClass } from "./nested-jars.js";
 import { stripJavaNoise } from "../symbols/java-lexer.js";
 import { extractSymbolsFromCode, extractSymbolsFromSource } from "../symbols/symbol-extractor.js";
@@ -1301,6 +1303,7 @@ export async function findClassIncludingNested(
   svc: SourceService,
   input: FindClassRequest
 ): Promise<FindClassOutput> {
+  await getIndexedArtifact(svc, input.artifactId.trim());
   const indexed = findClass(svc, input);
   if (indexed.total > 0) {
     return indexed;
@@ -1442,7 +1445,7 @@ export async function getClassSource(
     version,
     coordinate,
     minecraftVersion
-  } = await resolveClassArtifactContext(svc, input, warnings);
+  } = await resolveClassArtifactContext(svc, input, warnings, "source");
 
   let activeArtifactId = artifactId;
   let activeOrigin = origin;
@@ -1463,6 +1466,9 @@ export async function getClassSource(
     if (!normalizedBinaryJarPath) {
       return false;
     }
+    // Its index already came from this exact copy; resolving the cache path
+    // as a new jar would mint another ID and decompile the same bytes again.
+    if (normalizedBinaryJarPath === binarySnapshotPath(svc.config.sqlitePath, artifactId)) return false;
     if (
       activeSourceJarPath &&
       normalizePathStyle(activeSourceJarPath) === normalizePathStyle(normalizedBinaryJarPath)
@@ -1904,6 +1910,12 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
   // this path is therefore wrong for such an artifact, so all of them are gated
   // below and the response reports the "unknown" sentinel instead.
   const dependencyOrigin = artifactResolver.isDependencyLikeArtifact({ provenance, coordinate });
+  const readIndexedMembers = async () => {
+    await getIndexedArtifact(svc, artifactId, input.allowDecompile === false
+      ? () => createError({ code: ERROR_CODES.DECOMPILE_DISABLED, message: "The source index needed for member fallback requires decompilation." })
+      : undefined);
+    return getClassMembers(svc, input);
+  };
   const fetchSignature = (jarPath: string) =>
     svc.explorerService.getSignature({
       fqn: lookupClassName,
@@ -1912,7 +1924,10 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
       includeSynthetic,
       includeInherited,
       memberPattern: requestedMapping === mappingApplied ? memberPattern : undefined,
-      dependencyOrigin
+      dependencyOrigin,
+      ...(jarPath === binarySnapshotPath(svc.config.sqlitePath, artifactId)
+        ? { originalJarPath: provenance?.resolvedFrom?.binaryJarPath }
+        : {})
     });
   try {
     let signature;
@@ -1968,6 +1983,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
       throw error;
     }
     if (isMissingBinaryClass(error)) {
+      if (qualityFlags.includes(DEFERRED_SOURCE_INDEX)) return readIndexedMembers();
       // Re-raise with the shared recovery shape (find-class/api-matrix
       // suggestedCall, namespace + scope hints) instead of the sparse bytecode
       // error, so members and source agree on CLASS_NOT_FOUND guidance.
@@ -2072,6 +2088,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
   let fallbackQualityFlags = qualityFlags;
 
   if (counts.total === 0) {
+    if (qualityFlags.includes(DEFERRED_SOURCE_INDEX)) return readIndexedMembers();
     const namespaceMismatch = requestedMapping !== mappingApplied;
     const fallbackPattern = namespaceMismatch ? undefined : memberPattern;
     const sourceFallback = buildDecompiledFallback(svc, artifactId, lookupClassName, fallbackPattern, maxMembers);
@@ -2220,7 +2237,8 @@ type ClassArtifactContext = {
 async function resolveClassArtifactContext(
   svc: SourceService,
   input: ClassArtifactContextInput,
-  warnings: string[]
+  warnings: string[],
+  requireIndex?: "source"
 ): Promise<ClassArtifactContext> {
   const normalizedArtifactId = normalizeOptionalString(input.artifactId);
   if (normalizedArtifactId && input.target) {
@@ -2276,7 +2294,15 @@ async function resolveClassArtifactContext(
     version = resolved.version;
     coordinate = resolved.coordinate;
   } else {
-    const artifact = svc.getArtifact(normalizedArtifactId);
+    const artifact = requireIndex === "source"
+      ? await getIndexedArtifact(svc, normalizedArtifactId, input.allowDecompile === false
+        ? () => createError({
+            code: ERROR_CODES.DECOMPILE_DISABLED,
+            message: "This artifact has no indexed source and decompilation was declined on this call (allowDecompile: false).",
+            details: { artifactId: normalizedArtifactId }
+          })
+        : undefined)
+      : svc.getArtifact(normalizedArtifactId);
     artifactId = artifact.artifactId;
     origin = artifact.origin;
     isDecompiled = artifact.isDecompiled;

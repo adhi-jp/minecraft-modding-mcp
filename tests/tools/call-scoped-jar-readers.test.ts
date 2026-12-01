@@ -5,14 +5,17 @@
  * SourceService over local fixture jars.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { after } from "node:test";
+import test, { after, type TestContext } from "node:test";
 
 import { z } from "zod";
 
-import { __getOpenZipHandleCount, __getZipOpenCount } from "../../src/source-jar-reader.ts";
+import { javaRunner } from "../../src/java-process.ts";
+import { createCacheRegistry } from "../../src/cache-registry.ts";
+import { __getOpenZipHandleCount, __getZipOpenCount, listJarEntries } from "../../src/source-jar-reader.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { memberListSpec, sourceReadSpec } from "../../src/tools/families/source.ts";
@@ -132,6 +135,263 @@ async function run(spec: CatalogToolSpec, input: unknown, service: SourceService
 }
 
 const runtimeJar = join(root, "jars", "runtime.jar");
+
+test("a cold binary member listing defers decompilation and its artifact ID keeps the original jar for source reads", async (t) => {
+  const fixture = mkdtempSync(join(root, "cold-members-"));
+  const binary = join(fixture, "runtime.jar");
+  const vineflowerJarPath = join(fixture, "vineflower.jar");
+  writeFileSync(vineflowerJarPath, Buffer.from([0x50, 0x4b]));
+  const config = buildTestConfig(fixture, { vineflowerJarPath });
+  const className = "net.minecraft.gen.Gen0";
+  await createJar(binary, {
+    "version.json": JSON.stringify({ id: "26.3" }),
+    "net/minecraft/SharedConstants.class": classFile(1),
+    "net/minecraft/gen/Gen0.class": classFile(0),
+    "original.txt": "original"
+  });
+  let decompilations = 0;
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  t.mock.method(javaRunner, "run", async ({ args }: { args: string[] }) => {
+    decompilations++;
+    const entries = await listJarEntries(args.at(-2)!);
+    const field = entries.includes("original.txt") ? "original" : "replacement";
+    const output = join(args.at(-1)!, "net/minecraft/gen");
+    mkdirSync(output, { recursive: true });
+    writeFileSync(join(output, "Gen0.java"), `package net.minecraft.gen;\npublic class Gen0 {\n  public int ${field};\n}\n`);
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const service = new SourceService(config);
+  const listing = { classes: [className], detail: "full", limit: 1 };
+  const first = await run(memberListSpec, { target: { kind: "jar", jarPath: binary }, ...listing }, service);
+  assert.equal(first.result?.items[0].status, "ok", JSON.stringify(first));
+  assert.equal(decompilations, 0, "classfile members require no Vineflower invocation");
+  assert.deepEqual(first.result!.items[0].artifactContents, {
+    sourceKind: "decompiled-binary", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "partial"
+  });
+  const artifactId = first.result!.artifact.artifactId;
+  const target = { kind: "artifact", artifactId };
+  const cursor = first.meta.pagination.nextCursor;
+  assert.ok(cursor);
+  await createJar(binary, { "net/minecraft/gen/Gen0.class": classFile(0, "replacement") });
+  const restarted = new SourceService(config);
+  const next = await run(memberListSpec, { target, ...listing, cursor }, restarted);
+  assert.equal(next.result?.items[0].members.fields[0].name, "field0", JSON.stringify(next));
+  const declined = await run(sourceReadSpec, { target, classes: [className], allowDecompile: false }, restarted);
+  assert.ok(declined.error || declined.result?.items[0].status !== "ok", JSON.stringify(declined));
+  assert.equal(decompilations, 0);
+  rmSync(binary);
+  const filePath = "net/minecraft/gen/Gen0.java";
+  const alias = restarted.getArtifact(artifactId).alias!;
+  const [source, files, indexed] = await Promise.all([
+    restarted.getArtifactFile({ artifactId, filePath }),
+    restarted.listArtifactFiles({ artifactId: alias }),
+    restarted.indexArtifact({ artifactId: alias, force: true })
+  ]);
+  assert.equal(decompilations, 1);
+  assert.equal(indexed.counts.files, 1);
+  assert.equal(indexed.reason, "force");
+  assert.match(source.content, /int original/);
+  assert.deepEqual(files.items, [filePath]);
+  assert.equal((await run(sourceReadSpec, { target, classes: [className], allowDecompile: false }, restarted)).result?.items[0].status, "ok");
+  const missing = await run(sourceReadSpec, { target, classes: ["net.minecraft.gen.Missing"] }, restarted);
+  assert.equal(missing.result?.items[0].status, "not_found", JSON.stringify(missing));
+  assert.equal(decompilations, 1, "the snapshot is the binary already indexed for this artifact");
+});
+
+test("member-list builds the deferred source index for a pattern found only in source and for dotted nested names", async (t) => {
+  const fixture = mkdtempSync(join(root, "member-fallback-"));
+  const binary = join(fixture, "example.jar");
+  const vineflowerJarPath = join(fixture, "vineflower.jar");
+  writeFileSync(vineflowerJarPath, Buffer.from([0x50, 0x4b]));
+  const service = new SourceService(buildTestConfig(fixture, { vineflowerJarPath }));
+  await createJar(binary, {
+    "demo/Outer.class": buildClassFile({ internalName: "demo/Outer" }),
+    "demo/Outer$Inner.class": buildClassFile({
+      internalName: "demo/Outer$Inner", methods: [{ name: "fromBinary", descriptor: "()V", accessFlags: 1 }]
+    })
+  });
+  let decompilations = 0;
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  t.mock.method(javaRunner, "run", async ({ args }: { args: string[] }) => {
+    decompilations++;
+    const output = join(args.at(-1)!, "demo");
+    mkdirSync(output, { recursive: true });
+    writeFileSync(join(output, "Outer.java"), "package demo;\npublic class Outer {\n  public int fromSource;\n  public static class Inner {}\n}\n");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const target = { kind: "jar", jarPath: binary };
+  const response = await run(memberListSpec, {
+    target, classes: ["demo.Outer", "demo.Outer.Inner"], memberPattern: "fromSource|fromBinary"
+  }, service);
+  assert.equal(decompilations, 1);
+  const [outer, inner] = response.result!.items;
+  assert.equal(outer.status, "partial", JSON.stringify(response));
+  assert.equal(outer.decompiledFallback.fields[0].name, "fromSource");
+  assert.equal(inner.status, "ok", JSON.stringify(response));
+  assert.equal(inner.members.methods[0].name, "fromBinary");
+});
+
+test("binary member snapshots count toward the cache limit and can be deleted by the original jar path", async () => {
+  const fixture = mkdtempSync(join(root, "member-cache-"));
+  const project = join(fixture, "project");
+  const firstJar = join(project, "one.jar");
+  const secondJar = join(project, "two.jar");
+  await buildRuntimeJar(firstJar);
+  await buildRuntimeJar(secondJar);
+  const config = buildTestConfig(fixture, { maxCacheBytes: statSync(firstJar).size + 10 });
+  const registry = createCacheRegistry(config);
+  const service = new SourceService(config);
+  const listing = async (jarPath: string) => {
+    const result = await run(memberListSpec, { target: { kind: "jar", jarPath }, classes: [fqnOf(0)] }, service);
+    assert.equal(result.result?.items[0].status, "ok", JSON.stringify(result));
+    return service.getArtifact(result.result!.artifact.artifactId).binaryJarPath!;
+  };
+  const firstCopy = await listing(firstJar);
+  const separate = new SourceService({ ...config, sqlitePath: join(config.cacheDir, "other.db") });
+  const parallel = await run(memberListSpec, { target: { kind: "jar", jarPath: firstJar }, classes: [fqnOf(0)] }, separate);
+  const separateId = parallel.result!.artifact.artifactId;
+  const secondCopy = await listing(secondJar);
+  assert.equal(existsSync(firstCopy), false);
+  assert.equal(existsSync(firstJar), true);
+  rmSync(firstJar);
+  const preserved = await run(memberListSpec, { target: { kind: "artifact", artifactId: separateId }, classes: [fqnOf(0)] }, separate);
+  assert.equal(preserved.result?.items[0].status, "ok", JSON.stringify(preserved));
+  const entries = await registry.listEntries({ cacheKinds: ["artifact-index"], selector: { projectPath: project }, limit: 20 });
+  assert.deepEqual(entries.entries.map((entry) => entry.path), [secondJar]);
+  assert.equal(entries.entries[0].sizeBytes, statSync(secondJar).size);
+  const deleted = await registry.deleteEntries({ cacheKinds: ["artifact-index"], selector: { jarPath: secondJar }, executionMode: "apply" });
+  assert.equal(deleted.deletedEntries, 1);
+  assert.equal(existsSync(secondCopy), false);
+  assert.equal(existsSync(secondJar), true);
+});
+
+test("a failed deferred index keeps the bytecode artifact usable under the same ID", async (t) => {
+  const fixture = mkdtempSync(join(root, "member-index-failure-"));
+  const binary = join(fixture, "example.jar");
+  const vineflowerJarPath = join(fixture, "vineflower.jar");
+  writeFileSync(vineflowerJarPath, Buffer.from([0x50, 0x4b]));
+  await buildRuntimeJar(binary);
+  const service = new SourceService(buildTestConfig(fixture, { vineflowerJarPath }));
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  t.mock.method(javaRunner, "run", async () => ({ exitCode: 1, stdoutTail: "", stderrTail: "fixture failure" }));
+  const classes = [fqnOf(0)];
+  const first = await run(memberListSpec, { target: { kind: "jar", jarPath: binary }, classes }, service);
+  const artifactId = first.result!.artifact.artifactId;
+  await assert.rejects(service.indexArtifact({ artifactId }), (error: any) => {
+    assert.equal(error.code, "ERR_DECOMPILER_FAILED");
+    assert.equal(error.details.artifactId, artifactId, "recovery must identify the usable bytecode artifact");
+    return true;
+  });
+  const again = await run(memberListSpec, { target: { kind: "artifact", artifactId }, classes }, service);
+  assert.equal(again.result?.items[0].status, "ok");
+});
+
+function lockSnapshot(t: TestContext, snapshot: string, code: string): () => void {
+  const remove = fs.rmSync;
+  let locked = true;
+  const stub = t.mock.method(fs, "rmSync", (...args: Parameters<typeof remove>) => {
+    if (locked && args[0] === snapshot) throw Object.assign(new Error("fixture: snapshot locked"), { code });
+    return remove(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return () => { locked = false; };
+}
+
+async function registerMemberJar(service: SourceService, binary: string): Promise<{ artifactId: string; snapshot: string }> {
+  await buildRuntimeJar(binary);
+  const listing = await run(memberListSpec, { target: { kind: "jar", jarPath: binary }, classes: [fqnOf(0)] }, service);
+  assert.equal(listing.result?.items[0].status, "ok", JSON.stringify(listing));
+  const artifactId = listing.result!.artifact.artifactId;
+  return { artifactId, snapshot: service.getArtifact(artifactId).binaryJarPath! };
+}
+
+for (const code of ["EBUSY", "EPERM", "EACCES"]) {
+  test(`a snapshot that rejects eviction with ${code} keeps its bytes and allows the new listing`, async (t) => {
+    const fixture = mkdtempSync(join(root, "busy-member-"));
+    const service = new SourceService(buildTestConfig(fixture, { maxArtifacts: 1 }));
+    const first = await registerMemberJar(service, join(fixture, "first.jar"));
+    const unlock = lockSnapshot(t, first.snapshot, code);
+    const second = await registerMemberJar(service, join(fixture, "second.jar"));
+    assert.equal(service.artifactsRepo.countArtifacts(), 2);
+    assert.equal(service.state.cacheTotalContentBytes, statSync(first.snapshot).size + statSync(second.snapshot).size);
+    unlock();
+    const third = await registerMemberJar(service, join(fixture, "third.jar"));
+    assert.equal(existsSync(first.snapshot), false);
+    assert.equal(existsSync(second.snapshot), false);
+    assert.equal(service.artifactsRepo.countArtifacts(), 1);
+    assert.equal(service.state.cacheTotalContentBytes, statSync(third.snapshot).size);
+  });
+}
+
+test("explicit deletion reports a locked snapshot and removes other selected artifacts", async (t) => {
+  const fixture = mkdtempSync(join(root, "delete-busy-member-"));
+  const config = buildTestConfig(fixture);
+  const service = new SourceService(config);
+  const registry = createCacheRegistry(config);
+  const first = await registerMemberJar(service, join(fixture, "first.jar"));
+  const second = await registerMemberJar(service, join(fixture, "second.jar"));
+  const firstBytes = statSync(first.snapshot).size;
+  const secondBytes = statSync(second.snapshot).size;
+  const unlock = lockSnapshot(t, first.snapshot, "EBUSY");
+  const deleteSelected = () => registry.deleteEntries({
+    cacheKinds: ["artifact-index"], selector: { projectPath: fixture }, executionMode: "apply"
+  });
+  const partial = await deleteSelected();
+  assert.equal(partial.deletedEntries, 1);
+  assert.equal(partial.deletedBytes, secondBytes);
+  assert.ok(partial.warnings.some((warning) => warning.includes(first.artifactId)));
+  assert.equal(service.artifactsRepo.totalContentBytes(), firstBytes);
+  assert.equal(existsSync(first.snapshot), true);
+  assert.equal(existsSync(second.snapshot), false);
+  unlock();
+  const retried = await deleteSelected();
+  assert.equal(retried.deletedEntries, 1);
+  assert.equal(retried.deletedBytes, firstBytes);
+  assert.equal(existsSync(first.snapshot), false);
+});
+
+for (const force of [false, true]) {
+  test(`deleting a member artifact during ${force ? "forced reindexing" : "its first source index"} keeps it deleted`, async (t) => {
+    const fixture = mkdtempSync(join(root, "delete-during-index-"));
+    const binary = join(fixture, "example.jar");
+    const vineflowerJarPath = join(fixture, "vineflower.jar");
+    writeFileSync(vineflowerJarPath, Buffer.from([0x50, 0x4b]));
+    await buildRuntimeJar(binary);
+    const config = buildTestConfig(fixture, { vineflowerJarPath });
+    const service = new SourceService(config);
+    const registry = createCacheRegistry(config);
+    const listing = await run(memberListSpec, { target: { kind: "jar", jarPath: binary }, classes: [fqnOf(0)] }, service);
+    const artifactId = listing.result!.artifact.artifactId;
+    const snapshot = service.getArtifact(artifactId).binaryJarPath!;
+    let deleteWhileRunning = false;
+    t.mock.method(javaRunner, "assertAvailable", async () => {});
+    t.mock.method(javaRunner, "run", async ({ args }: { args: string[] }) => {
+      const output = join(args.at(-1)!, "net/minecraft/gen");
+      mkdirSync(output, { recursive: true });
+      writeFileSync(join(output, "Gen0.java"), "package net.minecraft.gen;\npublic class Gen0 {}");
+      if (deleteWhileRunning) {
+        const deleted = await registry.deleteEntries({ cacheKinds: ["artifact-index"], selector: { artifactId }, executionMode: "apply" });
+        assert.equal(deleted.deletedEntries, 1);
+      }
+      return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+    });
+    if (force) {
+      await service.indexArtifact({ artifactId });
+      // Force a fresh decompiler invocation on the already indexed artifact.
+      rmSync(join(config.cacheDir, "decompiled"), { recursive: true });
+    }
+    deleteWhileRunning = true;
+    await assert.rejects(service.indexArtifact({ artifactId, force }), { code: "ERR_SOURCE_NOT_FOUND" });
+    assert.equal(existsSync(snapshot), false);
+    assert.equal(service.artifactsRepo.getArtifact(artifactId), undefined);
+    assert.equal(service.indexMetaRepo.get(artifactId), undefined);
+    assert.equal(service.state.lru.size, 0);
+  });
+}
 
 test("member-list for several classes of one jar opens the jar once and leaves no handle open", async () => {
   await buildRuntimeJar(runtimeJar);

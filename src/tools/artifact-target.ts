@@ -372,7 +372,8 @@ export async function resolveCatalogTarget(
   services: CatalogServices,
   requestedTarget: CatalogTarget,
   tuning: ResolveTuning = {},
-  recovery: DefaultNamespaceRecovery = {}
+  recovery: DefaultNamespaceRecovery = {},
+  purpose?: "members"
 ): Promise<ResolvedCatalogTarget> {
   if (requestedTarget.kind === "artifact") {
     const row = services.getArtifact(requestedTarget.artifactId!);
@@ -381,7 +382,7 @@ export async function resolveCatalogTarget(
   }
   const { target, mapping, defaulted } = withVersionTargetDefaults(requestedTarget, tuning.mapping);
   const resolved = await withCatalogFieldPaths(target, () =>
-    services.resolveArtifact({ ...toResolveArtifactRequest(target), ...tuning, ...(mapping !== undefined ? { mapping } : {}) })
+    services.resolveArtifact({ ...toResolveArtifactRequest(target), ...tuning, ...(mapping !== undefined ? { mapping } : {}) }, purpose)
   ).catch((caught: unknown) => {
     throw defaultNamespaceFailure(caught, target.version!, defaulted, mapping, recovery);
   });

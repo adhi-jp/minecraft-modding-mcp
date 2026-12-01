@@ -10,6 +10,7 @@ import {
   normalizeOptionalProjectPath
 } from "../gradle-paths.js";
 import { log } from "../logger.js";
+import { DEFERRED_SOURCE_INDEX } from "./binary-snapshot.js";
 import { applyMappingPipeline, reportedNamespace } from "../mapping-pipeline-service.js";
 import { parseCoordinate } from "../maven-resolver.js";
 import { resolveMojangTinyFile } from "../mojang-tiny-mapping-service.js";
@@ -1790,6 +1791,9 @@ export function buildArtifactContentsSummary(_svc: SourceService, input: {
   isDecompiled: boolean;
   qualityFlags: string[];
 }): ArtifactContentsSummary {
+  if (input.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) {
+    return { sourceKind: "decompiled-binary", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "partial" };
+  }
   const sourceKind =
     input.isDecompiled || !normalizeOptionalString(input.sourceJarPath)
       ? "decompiled-binary"
@@ -2009,7 +2013,8 @@ function decompileDeclinedError(input: {
   });
 }
 
-export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput): Promise<ResolveArtifactOutput> {
+export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput, purpose?: "members"): Promise<ResolveArtifactOutput> {
+  const explicitJarMembers = purpose === "members" && input.target.kind === "jar";
   let workspaceProvenance: WorkspaceResolutionProvenance | undefined;
   let dependencyProvenance: DependencyResolutionProvenance | undefined;
   let dependencyOrigin = false;
@@ -2455,7 +2460,10 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
           adjacentSourceCandidates: resolved.adjacentSourceCandidates
         })
       : undefined;
-    await svc.ingestIfNeeded(resolved, decompileDeclined);
+    const deferSourceIndex = explicitJarMembers && resolved.isDecompiled && !!resolved.binaryJarPath
+      && !resolved.sourceJarPath && binaryRemapGate.mappingVariant === "pass"
+      && !resolved.qualityFlags.includes("binary-jar-no-classes");
+    await svc.ingestIfNeeded(resolved, decompileDeclined, deferSourceIndex);
 
     let sampleEntries: string[] | undefined;
     if (input.includeSampleEntries && resolved.sourceJarPath) {

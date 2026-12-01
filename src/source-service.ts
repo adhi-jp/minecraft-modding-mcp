@@ -774,8 +774,8 @@ export class SourceService {
     this.refreshCacheMetrics();
   }
 
-  async resolveArtifact(input: ResolveArtifactInput): Promise<ResolveArtifactOutput> {
-    return artifactResolver.resolveArtifact(this, input);
+  async resolveArtifact(input: ResolveArtifactInput, purpose?: "members"): Promise<ResolveArtifactOutput> {
+    return artifactResolver.resolveArtifact(this, input, purpose);
   }
 
   async probeMinecraftArtifact(input: ProbeMinecraftArtifactInput): Promise<ProbeMinecraftArtifactOutput> {
@@ -1122,8 +1122,8 @@ export class SourceService {
     return indexer.getArtifact(this, artifactId);
   }
 
-  async ingestIfNeeded(resolved: ResolvedSourceArtifact, decompileDeclined?: () => Error): Promise<void> {
-    return indexer.ingestIfNeeded(this, resolved, decompileDeclined);
+  async ingestIfNeeded(resolved: ResolvedSourceArtifact, decompileDeclined?: () => Error, deferSourceIndex = false): Promise<void> {
+    return indexer.ingestIfNeeded(this, resolved, decompileDeclined, deferSourceIndex);
   }
 
   private refreshCacheMetrics(): void {

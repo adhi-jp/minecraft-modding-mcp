@@ -26,6 +26,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Performance
 
+- `member-list` can read signatures from a directly specified binary JAR before decompiling its source. Previously, asking for two methods from a Minecraft 26.3 JAR took 20 seconds on an empty cache because the server decompiled and indexed the entire JAR first. The returned `artifactId` can also be used for source lookups.
 - Text searches return faster when the reported matches are near the start of a Java file. `source-search` looks for enclosing declarations only through the last line it reports for that file, and reuses that analysis when another query hits the same lines in an unchanged small file.
 
 ### Documentation
@@ -33,7 +34,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - The bundled `minecraft-mod-development` skill now covers what agents missed when they did not read it:
   - When a subagent cannot read MCP resources, paste the rules it needs into its prompt, and name the tools for loader and library classes too.
   - A prompt that forbids network use or leaving the repository needs an explicit exception for this server's tools, and subagents should not be sent to a repository-local `.gradle`.
-  - Read Minecraft through a `version` target, not Loom's cached Minecraft jar, which has no sources, is decompiled whole on its first read and, as `minecraft-common`, lacks the client classes that the `version` target's client jar holds.
+  - Read vanilla Minecraft source through a `version` target. A first source lookup on Loom's binary JAR can decompile the whole archive, and the `minecraft-common` JAR lacks the client classes the `version` target provides.
   - Read-only work does not need `allowDecompile: false`, since a decompile writes only this server's cache.
   - The new behavior of `allowDecompile: false`, the `scope: "vanilla"` retry and the `dependency` follow-up for a missing library class.
   - Check a local jar's version against the project.

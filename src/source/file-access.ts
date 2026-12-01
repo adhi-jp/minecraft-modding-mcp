@@ -17,6 +17,7 @@ import type {
   ListArtifactFilesOutput
 } from "../source-service.js";
 import { normalizeOptionalString, normalizePathStyle } from "./shared-utils.js";
+import { getIndexedArtifact } from "./indexer.js";
 
 // Read-through delivery for non-indexed jar resources: any entry of the
 // backing jar is served directly when the source index has no row for it.
@@ -209,7 +210,9 @@ export async function getArtifactFile(svc: SourceService, input: GetArtifactFile
         }
       });
     }
-    const artifact = svc.getArtifact(input.artifactId);
+    const artifact = input.filePath.toLowerCase().endsWith(".java")
+      ? await getIndexedArtifact(svc, input.artifactId)
+      : svc.getArtifact(input.artifactId);
     const normalizedPath = normalizePathStyle(input.filePath);
     const row = svc.filesRepo.getFileContent(artifact.artifactId, normalizedPath);
     if (!row && artifact.binaryJarPath) {
@@ -385,7 +388,7 @@ async function readFileThroughJar(
 export async function listArtifactFiles(svc: SourceService, input: ListArtifactFilesInput): Promise<ListArtifactFilesOutput> {
   const startedAt = Date.now();
   try {
-    const artifact = svc.getArtifact(input.artifactId);
+    const artifact = await getIndexedArtifact(svc, input.artifactId);
     const limit = clampLimit(input.limit, 200, 2000);
     const warnings: string[] = [];
     const prefix = input.prefix === undefined ? undefined : normalizePathStyle(input.prefix);

@@ -899,7 +899,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
     const target = input.target as CatalogTarget;
     const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }), {
       sameCall: { tool: call.tool, params: input }
-    });
+    }, "members");
     const mapping = input.mapping ?? shared.artifact.mappingApplied;
     const warnings: Array<string | CatalogWarning> = [...shared.warnings];
     const followUps = new FollowUps(call.tool);

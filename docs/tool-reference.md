@@ -20,7 +20,7 @@ The server also sends AI agents a short primer as its MCP `instructions`, in bot
 | --- | --- | --- |
 | `artifact` | `artifactId` (reuse a resolved artifact without resolving it again; the reply reports the version it serves and its namespace, without a version approximation) | |
 | `version` | `version` | `projectPath` (Loom cache discovery, with `mapping: "mojang"`), `scope` |
-| `jar` | `jarPath` (a jar without sources is decompiled whole the first time it is read, so read Minecraft through a `version` target rather than Loom's cached Minecraft jars) | |
+| `jar` | `jarPath` (use the exact local JAR for bytecode signatures. A source lookup on a JAR without sources can decompile the whole archive. Use a `version` target for vanilla Minecraft source) | |
 | `coordinate` | `coordinate` (`group:artifact:version`) | |
 | `workspace` | `projectPath` | `scope` |
 | `dependency` | `group`, `name`, and `dependencyVersion` or `projectPath` (Fabric API is the umbrella artifact `group: "net.fabricmc.fabric-api"`, `name: "fabric-api"`, whose nested module jars `class-find`, `source-read` and `member-list` reach) | |
@@ -168,6 +168,8 @@ Write the Java source of 1–50 classes from one artifact to files: `<outputDir>
 ### `member-list`
 
 List the constructors, fields and methods of 1–50 classes from an artifact's bytecode: a Minecraft version, a dependency, or a mod jar through a `jar` target. Read-only.
+
+For a local binary JAR with no attached sources, pass a `jar` target directly to `member-list`. When the requested members are available in the JAR's own namespace, the first call can return their bytecode signatures before the server builds a source index. At `detail: "full"`, `artifactContents.sourceKind` is `"decompiled-binary"` because Java source for that JAR requires decompilation. While the index is pending, `indexedContentKinds` is empty, `sourceCoverage` is `"partial"` and the quality flags include `source-index-deferred`. Keep the returned `artifactId` for later calls. A lookup that needs decompiled Java builds the index on demand. A `source-read` request with `allowDecompile: false` can read that source once it has been indexed.
 
 - Inputs: `target` (all kinds), `classes`, `mapping` (namespace of the class and member names; default the artifact's), `access` (`public` (default) | `all`), `includeSynthetic` (default `false`), `includeInherited` (default `false`), `memberPattern` (case-insensitive substring of member names; `|` separates alternatives), `withDescriptors` (default `false`; adds the JVM descriptors of fields, and of every member at `summary`), `withAnnotations` (default `false`; adds runtime-visible member annotations), `limit` (members per class, 1–5000, default `150`), `cursor` (one class only), `detail` (default `standard`).
 - Result: `items: [{ className, status, members: { ownerFqn?, constructors, fields, methods }, counts, decompiledFallback?, decompiledMemberCounts?, unavailableReason?, context, artifactId?, mappingApplied?, provenance, qualityFlags, artifactContents }]` (`context`, `provenance`, `qualityFlags` and `artifactContents` at `full` only), `counts`, `artifact`. Each member has `name` and `javaSignature`, `ownerFqn` when several owners are listed, and `isSynthetic` when set. Constructors and methods carry `jvmDescriptor` at `standard` and `full`; fields carry it only with `withDescriptors`, and at `summary` no member carries it unless `withDescriptors` is set. `annotations` appear only with `withAnnotations`.
@@ -1374,7 +1376,7 @@ Path-based overrides treat blank values and the literal strings `undefined` and 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `MCP_CACHE_DIR` | `~/.cache/minecraft-modding-mcp` | Cache root for downloads and SQLite |
-| `MCP_SQLITE_PATH` | `<cacheDir>/source-cache.db` | SQLite database path |
+| `MCP_SQLITE_PATH` | `<cacheDir>/source-cache.db` | SQLite database path. For a deferred source index, the server keeps a copy of the binary JAR in `<sqlitePath>.artifact-inputs/` so the artifact ID survives replacement of the original JAR. The copy counts toward the cache limit and is removed with its artifact. |
 | `MCP_SQLITE_CACHE_KB` | `8000` | SQLite page-cache size in KiB (applied as a negative `cache_size` pragma) |
 | `MCP_SQLITE_MMAP_SIZE` | `268435456` | SQLite `mmap_size` in bytes; `0` disables memory-mapped I/O |
 | `MCP_SOURCE_REPOS` | Maven Central + Fabric + Forge + NeoForge | Comma-separated Maven repository URLs |

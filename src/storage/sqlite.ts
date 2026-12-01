@@ -199,22 +199,22 @@ export default class Database {
     return new Statement<T>(stmt, (error) => this.notifyCorruption(error));
   }
 
-  transaction<T>(fn: () => T): () => T {
-    return () => this.runInTransaction(fn);
+  transaction<T>(fn: () => T, mode?: "immediate"): () => T {
+    return () => this.runInTransaction(fn, mode);
   }
 
   close(): void {
     this.inner.close();
   }
 
-  private runInTransaction<T>(fn: () => T): T {
+  private runInTransaction<T>(fn: () => T, mode?: "immediate"): T {
     const initialDepth = this.transactionDepth;
     const isOutermost = initialDepth === 0;
     const savepoint = `sp_${++transactionSerial}`;
 
     try {
       if (isOutermost) {
-        this.runRaw(() => this.inner.exec("BEGIN"));
+        this.runRaw(() => this.inner.exec(mode === "immediate" ? "BEGIN IMMEDIATE" : "BEGIN"));
       } else {
         this.runRaw(() => this.inner.exec(`SAVEPOINT ${savepoint}`));
       }

@@ -9,6 +9,7 @@ import { ERROR_CODES, createError, isAppError } from "../errors.js";
 import { log } from "../logger.js";
 import { resolveMojangTinyFile } from "../mojang-tiny-mapping-service.js";
 import { detectShellJarInventory } from "./nested-jars.js";
+import { binarySnapshotPath, DEFERRED_SOURCE_INDEX, withBinarySnapshot } from "./binary-snapshot.js";
 import { iterateJavaEntriesAsUtf8 } from "../source-jar-reader.js";
 import type { SourceService } from "../source-service.js";
 import type { ArtifactIndexMetaRow } from "../storage/index-meta-repo.js";
@@ -20,6 +21,7 @@ import { resolveVineflowerJar } from "../vineflower-resolver.js";
 import {
   enforceCacheLimits,
   recordRemappedJarBytes,
+  refreshCacheMetrics,
   releaseRemappedJarBytes,
   touchCacheMetrics,
   upsertCacheMetrics
@@ -107,7 +109,7 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
 
   const artifact = svc.getArtifact(artifactId);
   const force = input.force ?? false;
-  const meta = svc.indexMetaRepo.get(artifact.artifactId);
+  let meta = svc.indexMetaRepo.get(artifact.artifactId);
   // Shell jars legitimately index zero files; without force they count as
   // current instead of re-running shell detection on every reindex call.
   const hasFiles = meta
@@ -121,12 +123,18 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
     meta
   });
 
-  if (reason === "already_current") {
-    svc.metrics.recordReindexSkip();
+  const deferred = artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX);
+  if (deferred || reason === "already_current") {
+    if (deferred) {
+      await getIndexedArtifact(svc, artifact.artifactId);
+      meta = svc.indexMetaRepo.get(artifact.artifactId);
+    } else {
+      svc.metrics.recordReindexSkip();
+    }
     const currentMeta = meta as ArtifactIndexMetaRow;
     return {
       artifactId: artifact.artifactId,
-      reindexed: false,
+      reindexed: deferred,
       reason,
       counts: {
         files: currentMeta.filesCount,
@@ -134,7 +142,7 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
         ftsRows: currentMeta.ftsRowsCount
       },
       indexedAt: currentMeta.indexedAt,
-      durationMs: 0,
+      durationMs: deferred ? currentMeta.indexDurationMs : 0,
       mappingApplied: svc.reportedArtifactNamespace(artifact)
     };
   }
@@ -196,8 +204,8 @@ function toResolvedArtifact(artifact: ArtifactRow): ResolvedSourceArtifact {
     mappingApplied: artifact.mappingApplied,
     repoUrl: artifact.repoUrl,
     provenance: artifact.provenance,
-    qualityFlags: artifact.qualityFlags,
-    isDecompiled: artifact.isDecompiled,
+    qualityFlags: artifact.qualityFlags.map((flag) => flag === DEFERRED_SOURCE_INDEX ? "decompiled" : flag),
+    isDecompiled: artifact.isDecompiled || artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX),
     resolvedAt: new Date().toISOString()
   };
 }
@@ -207,27 +215,27 @@ async function rebuildAndPersistArtifactIndex(
   resolved: ResolvedSourceArtifact,
   reason: Exclude<IndexRebuildReason, "already_current">
 ): Promise<RebuiltArtifactData> {
+  const snapshot = binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId);
+  const indexingSnapshot = snapshot !== undefined && resolved.binaryJarPath === snapshot;
   const rebuilt = await buildRebuiltArtifactData(svc, resolved);
   const timestamp = new Date().toISOString();
 
   const tx = svc.db.transaction(() => {
-    svc.artifactsRepo.upsertArtifact({
-      artifactId: resolved.artifactId,
-      alias: resolved.artifactAlias,
-      origin: resolved.origin,
-      coordinate: resolved.coordinate,
-      version: resolved.version,
-      binaryJarPath: resolved.binaryJarPath,
-      sourceJarPath: resolved.sourceJarPath,
-      repoUrl: resolved.repoUrl,
-      requestedMapping: resolved.requestedMapping,
-      mappingApplied: resolved.mappingApplied,
-      provenance: resolved.provenance,
-      qualityFlags: resolved.qualityFlags,
-      artifactSignature: resolved.artifactSignature,
-      isDecompiled: resolved.isDecompiled,
-      timestamp
-    });
+    const existing = svc.artifactsRepo.getArtifact(resolved.artifactId);
+    if (indexingSnapshot && existing?.binaryJarPath !== snapshot) {
+      // Eviction and cache-manage remove the row and its binary together.
+      // Source computed from that binary cannot republish the deleted handle.
+      refreshCacheMetrics(svc);
+      throw createError({
+        code: ERROR_CODES.SOURCE_NOT_FOUND,
+        message: "The cached binary artifact was removed while its source was being indexed. Resolve the original target again.",
+        details: { artifactId: resolved.artifactId }
+      });
+    }
+    if (snapshot && existing?.binaryJarPath === snapshot) {
+      resolved.binaryJarPath = existing.binaryJarPath;
+    }
+    svc.artifactsRepo.upsertArtifact({ ...resolved, alias: resolved.artifactAlias, timestamp });
     svc.filesRepo.clearFilesForArtifact(resolved.artifactId);
     svc.filesRepo.insertFilesForArtifact(resolved.artifactId, rebuilt.files);
     svc.symbolsRepo.clearSymbolsForArtifact(resolved.artifactId);
@@ -242,9 +250,11 @@ async function rebuildAndPersistArtifactIndex(
       indexedAt: rebuilt.indexedAt,
       indexDurationMs: rebuilt.indexDurationMs
     });
-  });
+  }, "immediate");
   tx();
-  upsertCacheMetrics(svc, resolved.artifactId, rebuilt.totalContentBytes, timestamp);
+  const ownsSnapshot = snapshot !== undefined && resolved.binaryJarPath === snapshot;
+  const cacheBytes = ownsSnapshot ? svc.artifactsRepo.contentBytes(resolved.artifactId) : rebuilt.totalContentBytes;
+  upsertCacheMetrics(svc, resolved.artifactId, cacheBytes, timestamp);
 
   log("info", "index.rebuild.done", {
     artifactId: resolved.artifactId,
@@ -339,10 +349,9 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
       }));
     } catch (caughtError) {
       if (isAppError(caughtError) && caughtError.code === ERROR_CODES.DECOMPILER_FAILED) {
-        // Decompilation failed BEFORE the artifact was ever upserted, so there is no
-        // queryable artifact. Deliberately omit artifactId from the error: exposing the
-        // would-be id led callers to pass it to find-class/get-class-*, which then failed
-        // with "Artifact not found. Resolve context first." — a state inconsistency.
+        // Initial resolution has no queryable ID on failure. A bytecode listing
+        // has already published an ID that remains usable if its source index fails.
+        const hasBytecode = svc.artifactsRepo.getArtifact(resolved.artifactId)?.qualityFlags.includes(DEFERRED_SOURCE_INDEX);
         const priorDetails = { ...(caughtError.details as Record<string, unknown> | undefined ?? {}) };
         delete priorDetails.artifactId;
         throw createError({
@@ -350,11 +359,13 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
           message: caughtError.message,
           details: {
             ...priorDetails,
+            ...(hasBytecode ? { artifactId: resolved.artifactId } : {}),
             binaryJarPath: resolved.binaryJarPath,
             producedJavaCount:
               typeof priorDetails.producedJavaCount === "number" ? priorDetails.producedJavaCount : 0,
-            nextAction:
-              "Decompilation failed, so no artifact was created. Verify Java runtime and Vineflower availability, then retry; prefer source-backed artifacts when available.",
+            nextAction: hasBytecode
+              ? "The bytecode artifact remains available. Verify Java and Vineflower, then retry indexing its source."
+              : "Decompilation failed, so no artifact was created. Verify Java runtime and Vineflower availability, then retry; prefer source-backed artifacts when available.",
             recommendedCommand: "echo $MCP_VINEFLOWER_JAR_PATH"
           }
         });
@@ -429,9 +440,13 @@ export function getArtifact(svc: SourceService, artifactId: string): ArtifactRow
 export async function ingestIfNeeded(
   svc: SourceService,
   resolved: ResolvedSourceArtifact,
-  decompileDeclined?: () => Error
+  decompileDeclined?: () => Error,
+  deferSourceIndex = false
 ): Promise<void> {
   const existing = svc.artifactsRepo.getArtifact(resolved.artifactId);
+  if (existing?.binaryJarPath && existing.binaryJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)) {
+    resolved.binaryJarPath = existing.binaryJarPath;
+  }
   const meta = svc.indexMetaRepo.get(resolved.artifactId);
   // Derive hasFiles from meta instead of a separate listFiles probe: when meta is
   // absent the reason is "missing_meta" regardless of hasFiles, and when present
@@ -501,14 +516,31 @@ export async function ingestIfNeeded(
     throw decompileDeclined();
   }
 
+  if (deferSourceIndex && existing?.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) {
+    markSourceIndexDeferred(resolved);
+    const timestamp = new Date().toISOString();
+    svc.artifactsRepo.touchArtifact(resolved.artifactId, timestamp);
+    touchCacheMetrics(svc, resolved.artifactId, timestamp);
+    return;
+  }
+
   const inflight = svc.state.inflightArtifactIngests.get(resolved.artifactId);
   if (inflight) {
     await inflight;
+    const stored = svc.artifactsRepo.getArtifact(resolved.artifactId);
+    if (stored?.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) {
+      return ingestIfNeeded(svc, resolved, decompileDeclined, deferSourceIndex);
+    }
+    if (stored?.binaryJarPath && stored.binaryJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)) {
+      resolved.binaryJarPath = stored.binaryJarPath;
+    }
     await reconcileMojangBinaryJar(svc, resolved);
     return;
   }
 
-  const ingestPromise = rebuildMissingArtifactIndex(svc, resolved, reason);
+  const ingestPromise = !existing && deferSourceIndex && resolved.binaryJarPath
+    ? registerBinaryMembers(svc, resolved, resolved.binaryJarPath)
+    : rebuildMissingArtifactIndex(svc, resolved, reason);
   svc.state.inflightArtifactIngests.set(resolved.artifactId, ingestPromise);
   try {
     await ingestPromise;
@@ -517,6 +549,48 @@ export async function ingestIfNeeded(
       svc.state.inflightArtifactIngests.delete(resolved.artifactId);
     }
   }
+}
+
+async function registerBinaryMembers(svc: SourceService, resolved: ResolvedSourceArtifact, binaryJarPath: string): Promise<void> {
+  if (await detectShellJarInventory(binaryJarPath)) {
+    return rebuildMissingArtifactIndex(svc, resolved, "missing_meta");
+  }
+  const timestamp = new Date().toISOString();
+  await withBinarySnapshot(svc.config.sqlitePath, resolved.artifactId, binaryJarPath, resolved.artifactSignature,
+    (path, bytes, publish) => {
+      svc.db.transaction(() => {
+        // Another server sharing this cache may have indexed it while we copied.
+        const stored = svc.artifactsRepo.getArtifact(resolved.artifactId);
+        if (stored) {
+          resolved.binaryJarPath = stored.binaryJarPath;
+          if (stored.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) markSourceIndexDeferred(resolved);
+          return;
+        }
+        markSourceIndexDeferred(resolved);
+        resolved.binaryJarPath = path;
+        svc.artifactsRepo.upsertArtifact({ ...resolved, alias: resolved.artifactAlias, timestamp });
+        // File insert/delete triggers add the index's bytes to this base when it is built.
+        svc.db.prepare("INSERT INTO artifact_content_bytes(artifact_id, total_content_bytes) VALUES (?, ?)").run([resolved.artifactId, bytes]);
+        publish();
+      }, "immediate")();
+      // Account for the row before asynchronous temporary-file cleanup yields
+      // to a cache eviction or deletion.
+      upsertCacheMetrics(svc, resolved.artifactId, svc.artifactsRepo.contentBytes(resolved.artifactId), timestamp);
+      enforceCacheLimits(svc);
+    });
+}
+
+function markSourceIndexDeferred(resolved: ResolvedSourceArtifact): void {
+  resolved.isDecompiled = false;
+  resolved.qualityFlags = (resolved.qualityFlags ?? []).map((flag) => flag === "decompiled" ? DEFERRED_SOURCE_INDEX : flag);
+}
+
+/** Source consumers enter the same single-flight ingest as an eager target resolution. */
+export async function getIndexedArtifact(svc: SourceService, artifactId: string, decompileDeclined?: () => Error): Promise<ArtifactRow> {
+  const artifact = svc.getArtifact(artifactId);
+  if (!artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) return artifact;
+  await ingestIfNeeded(svc, toResolvedArtifact(artifact), decompileDeclined);
+  return svc.getArtifact(artifact.artifactId);
 }
 
 /**

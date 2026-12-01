@@ -62,6 +62,8 @@ export interface SignatureMember {
 export interface GetSignatureInput {
   fqn: string;
   jarPath: string;
+  /** Provenance path for version inference when jarPath is an immutable cache copy. */
+  originalJarPath?: string;
   memberPattern?: string;
   access?: SignatureAccess;
   includeSynthetic?: boolean;
@@ -860,7 +862,7 @@ export class MinecraftExplorerService {
         methods: cached.methods,
         fields: cached.fields,
         warnings: cached.warnings,
-        context: this.contextForJar(jarPath, jarStat, input.dependencyOrigin)
+        context: this.contextForJar(input.originalJarPath ?? jarPath, jarStat, input.dependencyOrigin)
       };
     }
 
@@ -1163,7 +1165,7 @@ export class MinecraftExplorerService {
       methods: output.methods,
       fields: output.fields,
       warnings: output.warnings,
-      context: this.contextForJar(jarPath, jarStat, input.dependencyOrigin)
+      context: this.contextForJar(input.originalJarPath ?? jarPath, jarStat, input.dependencyOrigin)
     };
   }
 

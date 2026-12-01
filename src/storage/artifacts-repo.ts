@@ -221,6 +221,11 @@ export class ArtifactsRepo {
     `);
   }
 
+  contentBytes(artifactId: string): number {
+    return this.db.prepare<{ total_content_bytes: number }>("SELECT total_content_bytes FROM artifact_content_bytes WHERE artifact_id = ?")
+      .get([artifactId])?.total_content_bytes ?? 0;
+  }
+
   upsertArtifact(input: UpsertArtifactInput): void {
     this.upsertStmt.run({
       artifact_id: input.artifactId,

@@ -7,6 +7,7 @@ import { createError, ERROR_CODES } from "./errors.js";
 import { normalizeOptionalPathForHost, type PathRuntimeInfo } from "./path-converter.js";
 import { discardCachedDownload, downloadSidecarPath, isDownloadSidecarPath } from "./repo-downloader.js";
 import { openDatabase } from "./storage/db.js";
+import { binarySnapshotPath, BinarySnapshotRemovalBlockedError, removeBinarySnapshot } from "./source/binary-snapshot.js";
 import type Database from "./storage/sqlite.js";
 import {
   getProcessWorkspaceContextCache,
@@ -84,6 +85,7 @@ type ArtifactIndexRow = {
   total_content_bytes: number;
   version: string | null;
   binary_jar_path: string | null;
+  original_binary_jar_path: string | null;
   source_jar_path: string | null;
   requested_mapping: string | null;
   mapping_applied: string | null;
@@ -507,6 +509,9 @@ async function artifactIndexEntries(config: CacheRegistryConfig): Promise<CacheE
         COALESCE(artifact_content_bytes.total_content_bytes, 0) AS total_content_bytes,
         artifacts.version,
         artifacts.binary_jar_path,
+        CASE WHEN json_valid(artifacts.provenance_json) THEN
+          json_extract(artifacts.provenance_json, '$.resolvedFrom.binaryJarPath')
+        END AS original_binary_jar_path,
         artifacts.source_jar_path,
         artifacts.requested_mapping,
         artifacts.mapping_applied,
@@ -519,7 +524,9 @@ async function artifactIndexEntries(config: CacheRegistryConfig): Promise<CacheE
 
     return rows.map((row) => {
       const qualityFlags = parseStringArray(row.quality_flags_json);
-      const binaryJarPath = row.binary_jar_path ?? undefined;
+      const binaryJarPath = row.binary_jar_path === binarySnapshotPath(config.sqlitePath, row.artifact_id)
+        ? row.original_binary_jar_path ?? row.binary_jar_path
+        : row.binary_jar_path ?? undefined;
       const sourceJarPath = row.source_jar_path ?? undefined;
       return {
         cacheKind: "artifact-index",
@@ -922,7 +929,16 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
         try {
           for (const entry of entries) {
             if (entry.cacheKind === "artifact-index") {
-              db?.prepare("DELETE FROM artifacts WHERE artifact_id = ?").run([entry.entryId]);
+              try {
+                db?.transaction(() => {
+                  db.prepare("DELETE FROM artifacts WHERE artifact_id = ?").run([entry.entryId]);
+                  removeBinarySnapshot(config.sqlitePath, entry.entryId);
+                })();
+              } catch (error) {
+                if (!(error instanceof BinarySnapshotRemovalBlockedError)) throw error;
+                warnings.push(`Could not delete artifact ${entry.entryId}. ${error.message}`);
+                failedEntries.push(entry);
+              }
               continue;
             }
             if (entry.cacheKind === "workspace") {

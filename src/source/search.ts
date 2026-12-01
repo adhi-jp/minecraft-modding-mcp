@@ -19,6 +19,7 @@ import { clampLimit, normalizePathStyle, rememberCachedRegex } from "./shared-ut
 import { declarationClassNames, isProvenUnobfuscatedArtifact, type DeclarationClassName } from "./class-source.js";
 import { enclosingSymbolFinder, findEnclosingSymbol, type EnclosingSymbol } from "./declaration-ranges.js";
 import { TYPE_SYMBOL_KINDS } from "./did-you-mean.js";
+import { getIndexedArtifact } from "./indexer.js";
 
 type SearchIntent = "symbol" | "text" | "path";
 type SearchMatch = "exact" | "prefix" | "contains" | "regex";
@@ -479,7 +480,7 @@ function nameDeclaringClasses(svc: SourceService, artifactId: string, page: Sear
 export async function searchClassSource(svc: SourceService, input: SearchClassSourceRequest): Promise<SearchClassSourceOutput> {
   const startedAt = Date.now();
   try {
-    const artifact = svc.getArtifact(input.artifactId);
+    const artifact = await getIndexedArtifact(svc, input.artifactId);
     const originalQuery = input.query.trim();
     if (!originalQuery) {
       const reportedMapping = svc.reportedArtifactNamespace(artifact);

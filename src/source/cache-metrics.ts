@@ -2,6 +2,7 @@ import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { log } from "../logger.js";
+import { BinarySnapshotRemovalBlockedError, removeBinarySnapshot } from "./binary-snapshot.js";
 import type { SourceService } from "../source-service.js";
 
 /**
@@ -57,16 +58,27 @@ export function enforceCacheLimits(svc: SourceService): void {
   }
 
   const candidates = svc.state.lru.toArray();
+  // Preserve the newly served artifact even when an older snapshot cannot be evicted.
+  const newest = candidates.at(-1);
   for (const candidate of candidates) {
     const shouldEvict = artifactCount > svc.config.maxArtifacts || totalBytes > svc.config.maxCacheBytes;
-    if (!shouldEvict || artifactCount <= 1) {
+    if (!shouldEvict || candidate === newest) {
       break;
     }
 
     const artifactCountBefore = artifactCount;
     const totalBytesBefore = totalBytes;
     const remappedBytesForCandidate = svc.state.remappedJarBytes.get(candidate.key) ?? 0;
-    svc.artifactsRepo.deleteArtifact(candidate.key);
+    try {
+      svc.db.transaction(() => {
+        svc.artifactsRepo.deleteArtifact(candidate.key);
+        removeBinarySnapshot(svc.config.sqlitePath, candidate.key);
+      })();
+    } catch (error) {
+      // The transaction retained the row. Keep its bytes in the LRU for the next limit check.
+      if (error instanceof BinarySnapshotRemovalBlockedError) continue;
+      throw error;
+    }
     unlinkRemappedJarForArtifact(svc, candidate.key);
     removeCacheMetrics(svc, candidate.key);
     artifactCount = Math.max(0, artifactCount - 1);
