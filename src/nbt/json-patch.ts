@@ -4,11 +4,12 @@ import { createError, ERROR_CODES } from "../errors.js";
 
 import {
   assertValidTypedNbtDocument,
+  escapePointerToken,
   validateTypedNbtDocument,
   validateTypedNbtNode,
   type TypedNbtDocument
 } from "./typed-json.js";
-import type { ApplyJsonPatchResult, JsonPatchOperation } from "./types.js";
+import type { ApplyJsonPatchResult, JsonPatchOperation, NbtListElementType, NbtNode } from "./types.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return (
@@ -189,16 +190,15 @@ function parseArrayIndex(
   return index;
 }
 
-function isTypedNbtNode(value: unknown): value is Record<string, unknown> {
-  return isRecord(value) && typeof value.type === "string";
-}
+type NodeContext = { node: NbtNode; pointer: string; elementType?: NbtListElementType };
+type TypedSubtree = NodeContext | { root: unknown };
 
 function resolveParent(
   root: unknown,
   tokens: string[],
   opIndex: number,
   path: string
-): { parent: unknown; key: string; enclosingNode: unknown; enclosingPointer: string } {
+): { parent: unknown; key: string; subtree: TypedSubtree } {
   if (tokens.length === 0) {
     patchConflict("Operation path does not reference a child location.", {
       opIndex,
@@ -207,48 +207,53 @@ function resolveParent(
   }
 
   let cursor: unknown = root;
-  let enclosingNode: unknown;
-  let enclosingPointer = "";
+  let enclosingNode: NodeContext | undefined;
+  let payloadOf: NbtNode | undefined;
+  let pointer = "";
   for (let i = 0; i < tokens.length - 1; i += 1) {
     const token = tokens[i];
-    const pointer = `/${tokens.slice(0, i + 1).join("/")}`;
+    pointer += `/${escapePointerToken(token)}`;
 
+    let next: unknown;
     if (Array.isArray(cursor)) {
       const index = parseArrayIndex(token, cursor.length, {
         allowAppend: false,
         opIndex,
         path: pointer
       });
-      cursor = cursor[index];
-      if (isTypedNbtNode(cursor)) {
-        enclosingNode = cursor;
-        enclosingPointer = pointer;
+      next = cursor[index];
+    } else {
+      if (!isRecord(cursor)) {
+        patchConflict("JSON Pointer traversed into a non-container value.", {
+          opIndex,
+          jsonPointer: pointer
+        });
       }
-      continue;
+      if (!hasOwn(cursor, token)) {
+        patchConflict("JSON Pointer path does not exist.", {
+          opIndex,
+          jsonPointer: pointer
+        });
+      }
+      next = cursor[token];
     }
 
-    if (!isRecord(cursor)) {
-      patchConflict("JSON Pointer traversed into a non-container value.", {
-        opIndex,
-        jsonPointer: pointer
-      });
+    // The input to each operation is valid. Its root and the entries of list
+    // and compound payloads are nodes, even when a compound entry is named
+    // "type". Extra metadata fields can contain arbitrary JSON.
+    if ((i === 0 && token === "root") || payloadOf?.type === "compound" || payloadOf?.type === "list") {
+      enclosingNode = {
+        node: next as NbtNode,
+        pointer,
+        elementType: payloadOf?.type === "list" ? payloadOf.elementType : undefined
+      };
     }
-
-    if (!hasOwn(cursor, token)) {
-      patchConflict("JSON Pointer path does not exist.", {
-        opIndex,
-        jsonPointer: pointer
-      });
-    }
-
-    cursor = cursor[token];
-    if (isTypedNbtNode(cursor)) {
-      enclosingNode = cursor;
-      enclosingPointer = pointer;
-    }
+    const node = enclosingNode?.node;
+    payloadOf = token === "value" && node === cursor ? node : undefined;
+    cursor = next;
   }
 
-  return { parent: cursor, key: tokens[tokens.length - 1], enclosingNode, enclosingPointer };
+  return { parent: cursor, key: tokens[tokens.length - 1], subtree: enclosingNode ?? { root } };
 }
 
 function readValueAtPath(root: unknown, tokens: string[], opIndex: number): unknown {
@@ -291,15 +296,11 @@ function readValueAtPath(root: unknown, tokens: string[], opIndex: number): unkn
   return cursor;
 }
 
-function assertTypedNbtInvariant(
-  subtree: { node: unknown; pointer: string } | { root: unknown },
-  opIndex: number,
-  path: string
-): void {
+function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, path: string): void {
   const validation =
     "root" in subtree
       ? validateTypedNbtDocument(subtree.root)
-      : validateTypedNbtNode(subtree.node, subtree.pointer);
+      : validateTypedNbtNode(subtree.node, subtree.pointer, subtree.elementType);
   if (!validation.ok) {
     patchConflict("JSON Patch operation produced invalid typed NBT JSON.", {
       opIndex,
@@ -339,12 +340,12 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
 
     if (operation.op === "add") {
       const nextValue = structuredClone(operation.value);
-      let subtree: { node: unknown; pointer: string } | { root: unknown } = { root: working };
+      let subtree: TypedSubtree;
       if (tokens.length === 0) {
         working = nextValue;
         subtree = { root: working };
       } else {
-        const { parent, key, enclosingNode, enclosingPointer } = resolveParent(
+        const { parent, key, subtree: affected } = resolveParent(
           working,
           tokens,
           i,
@@ -370,10 +371,7 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
             jsonPointer: operation.path
           });
         }
-        subtree =
-          enclosingNode === undefined
-            ? { root: working }
-            : { node: enclosingNode, pointer: enclosingPointer };
+        subtree = affected;
       }
 
       changed = true;
@@ -389,7 +387,7 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
         });
       }
 
-      const { parent, key, enclosingNode, enclosingPointer } = resolveParent(
+      const { parent, key, subtree } = resolveParent(
         working,
         tokens,
         i,
@@ -418,24 +416,18 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
       }
 
       changed = true;
-      assertTypedNbtInvariant(
-        enclosingNode === undefined
-          ? { root: working }
-          : { node: enclosingNode, pointer: enclosingPointer },
-        i,
-        operation.path
-      );
+      assertTypedNbtInvariant(subtree, i, operation.path);
       continue;
     }
 
     if (operation.op === "replace") {
       const nextValue = structuredClone(operation.value);
-      let subtree: { node: unknown; pointer: string } | { root: unknown } = { root: working };
+      let subtree: TypedSubtree;
       if (tokens.length === 0) {
         working = nextValue;
         subtree = { root: working };
       } else {
-        const { parent, key, enclosingNode, enclosingPointer } = resolveParent(
+        const { parent, key, subtree: affected } = resolveParent(
           working,
           tokens,
           i,
@@ -467,10 +459,7 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
             jsonPointer: operation.path
           });
         }
-        subtree =
-          enclosingNode === undefined
-            ? { root: working }
-            : { node: enclosingNode, pointer: enclosingPointer };
+        subtree = affected;
       }
 
       changed = true;

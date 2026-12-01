@@ -119,6 +119,57 @@ test("applyJsonPatch enforces typed-json invariants after mutation", () => {
   );
 });
 
+test("applyJsonPatch rejects the first operation that changes a nested list element's type", () => {
+  const source: TypedNbtDocument = {
+    rootName: "Level",
+    root: {
+      type: "compound",
+      value: {
+        "group/~": {
+          type: "list",
+          elementType: "list",
+          value: [{ type: "list", elementType: "int", value: [{ type: "int", value: 7 }] }]
+        }
+      }
+    }
+  };
+  const path = "/root/value/group~1~0/value/0/value/0/type";
+  const prior = { op: "replace", path: "/rootName", value: "Changed" };
+  for (const op of ["add", "replace"]) {
+    const invalid = { op, path, value: "short" };
+    const repair = { op: "replace", path, value: "int" };
+    for (const patch of [[prior, invalid], [prior, invalid, repair]]) {
+      assert.throws(
+        () => applyJsonPatch(source, patch),
+        expectAppErrorCode(ERROR_CODES.JSON_PATCH_CONFLICT, { opIndex: 1, jsonPointer: path, expectedType: "int" })
+      );
+    }
+  }
+});
+
+test("applyJsonPatch recognizes a compound entry named type and ignores extra node fields", () => {
+  const source = {
+    rootName: "Level",
+    root: {
+      type: "compound" as const,
+      value: { type: { type: "int" as const, value: 7 } },
+      metadata: { type: "note", value: "before" }
+    }
+  };
+  const { typedJson } = applyJsonPatch(source, [
+    { op: "replace", path: "/root/value/type/type", value: "short" },
+    { op: "replace", path: "/root/metadata/value", value: "after" }
+  ]);
+  assert.deepEqual(typedJson, {
+    rootName: "Level",
+    root: {
+      type: "compound",
+      value: { type: { type: "short", value: 7 } },
+      metadata: { type: "note", value: "after" }
+    }
+  });
+});
+
 test("applyJsonPatch is atomic and does not mutate input on failure", () => {
   const source = buildDocument();
   const baseline = structuredClone(source);

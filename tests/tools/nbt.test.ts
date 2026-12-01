@@ -305,6 +305,21 @@ test("nbt-patch uses a path as given, where nbt-apply-json-patch trimmed surroun
   assert.equal(trimmed.envelope.result?.typedJson.root.value.answer.value, 7);
 });
 
+test("nbt-patch reports the operation that breaks list homogeneity even if a later operation repairs it", async () => {
+  const typedJson = {
+    rootName: "R",
+    root: { type: "list", elementType: "int", value: [{ type: "int", value: 7 }] }
+  };
+  const path = "/root/value/0/type";
+  const { envelope, isError } = await catalog("nbt-patch", {
+    typedJson,
+    patch: [{ op: "replace", path, value: "short" }, { op: "replace", path, value: "int" }]
+  });
+  assert.equal(isError, true);
+  assert.equal(envelope.error?.code, "ERR_JSON_PATCH_CONFLICT");
+  assert.equal(envelope.result, undefined);
+});
+
 test("nbt-patch fails like nbt-apply-json-patch on a failing test operation and on an invalid result", async () => {
   const cases: Array<[string, unknown[], string]> = [
     ["failing test", [{ op: "test", path: "/root/value/answer/value", value: 41 }], "ERR_JSON_PATCH_CONFLICT"],

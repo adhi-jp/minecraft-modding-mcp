@@ -2,6 +2,7 @@ import { createError, ERROR_CODES } from "../errors.js";
 
 import type {
   NbtListElementType,
+  NbtNode,
   NbtNodeType,
   TypedNbtDocument,
   TypedNbtValidationIssue
@@ -70,7 +71,7 @@ function fail(
   };
 }
 
-function escapePointerToken(token: string): string {
+export function escapePointerToken(token: string): string {
   return token.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 
@@ -222,16 +223,9 @@ function validateNode(value: unknown, pointer: string): ValidationResult {
 
       for (let i = 0; i < listValue.length; i += 1) {
         const childPointer = `${pointer}/value/${i}`;
-        const childValidation = validateNode(listValue[i], childPointer);
+        const childValidation = validateTypedNbtNode(listValue[i], childPointer, elementType as NbtListElementType);
         if (!childValidation.ok) {
           return childValidation;
-        }
-        if (!isRecord(listValue[i])) {
-          return fail(childPointer, "nbt-node", listValue[i]);
-        }
-        const childType = listValue[i].type;
-        if (typeof childType !== "string" || childType !== elementType) {
-          return fail(`${childPointer}/type`, elementType, childType);
         }
       }
       return { ok: true };
@@ -256,8 +250,15 @@ function validateNode(value: unknown, pointer: string): ValidationResult {
   }
 }
 
-export function validateTypedNbtNode(value: unknown, pointer: string): ValidationResult {
-  return validateNode(value, pointer);
+export function validateTypedNbtNode(value: unknown, pointer: string, elementType?: NbtListElementType): ValidationResult {
+  const validation = validateNode(value, pointer);
+  if (validation.ok && elementType !== undefined) {
+    const childType = (value as NbtNode).type;
+    if (childType !== elementType) {
+      return fail(`${pointer}/type`, elementType, childType);
+    }
+  }
+  return validation;
 }
 
 export function validateTypedNbtDocument(value: unknown): ValidationResult {
