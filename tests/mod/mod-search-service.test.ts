@@ -400,7 +400,7 @@ test("searchModSource classifies and names field hits", async () => {
     [
       "package com.example;",
       "public class Foo {",
-      "  private int fieldValue = 7;",
+      "  private int fieldValue = compute();",
       "}"
     ].join("\n"),
     "utf8"

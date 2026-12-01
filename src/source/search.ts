@@ -325,7 +325,22 @@ function toLower(value: string): string {
   return value.toLocaleLowerCase();
 }
 
-function compileRegex(query: string): RegExp {
+export function compileSearchRegex(query: string, intent: SearchIntent): RegExp {
+  if (query.length > MAX_REGEX_QUERY_LENGTH) {
+    throw createError({
+      code: ERROR_CODES.INVALID_INPUT,
+      message: `Regex query exceeds max length of ${MAX_REGEX_QUERY_LENGTH} characters.`,
+      details: {
+        queryLength: query.length,
+        maxLength: MAX_REGEX_QUERY_LENGTH,
+        nextAction:
+          `Shorten the regular expression to at most ${MAX_REGEX_QUERY_LENGTH} characters. ` +
+          "If it contains alternatives, split them across several search-class-source calls. " +
+          "Regular expressions ignore case and have no implicit anchors." +
+          (intent === "text" ? " Include a declaration modifier such as `public` only when filtering by it." : "")
+      }
+    });
+  }
   try {
     return new RegExp(query, "i");
   } catch {
@@ -436,7 +451,12 @@ const SHELL_WARNING_NAMED_JARS = 3;
  * matches, and `matches`, the first `matchesPerFile` of those lines in line
  * order. Without it a content hit reports its first matching line only.
  */
-export type SearchClassSourceRequest = SearchClassSourceInput & { classNameForm?: "binary"; matchesPerFile?: number };
+export type SearchClassSourceRequest = SearchClassSourceInput & {
+  classNameForm?: "binary";
+  matchesPerFile?: number;
+  /** The catalog validates the original query before resolving its target. */
+  originalRegex?: RegExp;
+};
 
 /** One line of a file on which a text query matches, as a content hit reports its first one. */
 export type ContentLineMatch = {
@@ -615,21 +635,6 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         );
       }
     }
-    if (match === "regex" && query.length > MAX_REGEX_QUERY_LENGTH) {
-      throw createError({
-        code: ERROR_CODES.INVALID_INPUT,
-        message: `Regex query exceeds max length of ${MAX_REGEX_QUERY_LENGTH} characters.`,
-        details: {
-          queryLength: query.length,
-          maxLength: MAX_REGEX_QUERY_LENGTH,
-          nextAction:
-            `Shorten the regular expression to at most ${MAX_REGEX_QUERY_LENGTH} characters. ` +
-            "If it contains alternatives, split them across several search-class-source calls. " +
-            "Regular expressions ignore case and have no implicit anchors." +
-            (intent === "text" ? " Include a declaration modifier such as `public` only when filtering by it." : "")
-        }
-      });
-    }
     const searchLimitCap =
       match === "regex"
         ? Math.max(1, Math.min(svc.config.maxSearchHits, MAX_REGEX_RESULT_LIMIT))
@@ -644,7 +649,9 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       });
     }
     const limit = clampLimit(input.limit, 20, searchLimitCap);
-    const regexPattern = match === "regex" ? compileRegex(query) : undefined;
+    const regexPattern = match === "regex"
+      ? (query === originalQuery ? input.originalRegex : undefined) ?? compileSearchRegex(query, intent)
+      : undefined;
     const queryMode = input.queryMode ?? "auto";
     svc.metrics.recordSearchQueryMode(queryMode);
     const cursorContext = buildSearchCursorContext({

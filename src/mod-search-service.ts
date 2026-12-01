@@ -55,8 +55,8 @@ function buildRegex(query: string): RegExp {
 }
 
 function classifyLine(line: string): "method" | "field" | "content" {
-  if (METHOD_PATTERN.test(line)) return "method";
   if (FIELD_PATTERN.test(line)) return "field";
+  if (METHOD_PATTERN.test(line)) return "method";
   return "content";
 }
 

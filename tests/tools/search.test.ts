@@ -710,6 +710,13 @@ test("mapping names the query's namespace: a Mojang class name finds the obfusca
   assert.deepEqual(envelope.result!.translatedQuery, legacy.result!.translatedQuery);
   assert.equal(envelope.result!.artifact.mappingApplied, "obfuscated", "hits keep the artifact's namespace");
 
+  const regex = { ...translated, match: "regex" };
+  const legacyRegex = (await eightX("search-class-source", legacyRequest(regex))).envelope.result!;
+  const { envelope: regexEnvelope } = await search(regex);
+  assert.equal(regexEnvelope.result!.status, "ok");
+  assert.equal(regexEnvelope.result!.translatedQuery?.translated, "a.b.C");
+  assert.deepEqual(regexEnvelope.result!.hits, legacyRegex.hits);
+
   const untranslated = await search({ ...translated, mapping: undefined });
   assert.equal(untranslated.envelope.result!.status, "not_found", "without mapping the name is searched as given");
 
@@ -1564,4 +1571,20 @@ test("a regex query over the length limit gives advice that also works for one p
 
   const atLimit = await search({ target, query: "a".repeat(200), match: "regex" });
   assert.equal(atLimit.envelope.error, undefined);
+});
+
+test("source-search rejects invalid regex syntax before resolving the target", async () => {
+  const target = artifactTarget("no-such-artifact");
+  const { envelope, isError } = await search({ target, query: "[", intent: "text", match: "regex" });
+  assert.equal(isError, true);
+  assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
+});
+
+test("source-search rejects an overlong regex before resolving the target and keeps text advice", async () => {
+  const target = artifactTarget("no-such-artifact");
+  const { envelope, isError } = await search({ target, query: "a".repeat(201), intent: "text", match: "regex" });
+  assert.equal(isError, true);
+  assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
+  assert.match(envelope.error!.hints![0]!, /Shorten the regular expression to at most 200 characters/);
+  assert.match(envelope.error!.hints![0]!, /Include a declaration modifier such as `public` only when filtering by it/);
 });

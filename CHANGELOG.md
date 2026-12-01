@@ -17,6 +17,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `source-search` rejects malformed or overlong regular expressions before resolving or decompiling a target. `mod-search` now finds fields initialized by a method call when filtering by `field`.
 - Registry and mapping lookups reject version IDs containing path separators before accessing a version-specific cache. Historical version IDs containing spaces are still supported.
 - Newly downloaded Minecraft client and server JARs are checked against Mojang’s SHA-1, when provided, before they become visible to other calls. A failed check leaves any existing JAR at that path intact.
 - `nbt-patch` rejects the first operation that changes a list element to the wrong tag type, even if a later operation would restore it. Compound keys named `type` or `value` and non-NBT metadata are handled correctly.

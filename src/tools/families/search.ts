@@ -5,7 +5,12 @@ import {
   hitTargetsVanillaNamespace,
   looksLikeClassQuery
 } from "../../entry-tools/inspect-minecraft/internal.js";
-import { MAX_REGEX_QUERY_LENGTH, type SearchClassSourceRequest, type SearchHitWithMatches } from "../../source/search.js";
+import {
+  compileSearchRegex,
+  MAX_REGEX_QUERY_LENGTH,
+  type SearchClassSourceRequest,
+  type SearchHitWithMatches
+} from "../../source/search.js";
 import type { SearchClassSourceOutput, SearchScope } from "../../source-service.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget } from "../artifact-target.js";
 import { defined } from "../items.js";
@@ -386,6 +391,7 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
     }
   },
   handler: async (input, call) => {
+    const originalRegex = input.match === "regex" ? compileSearchRegex(input.query, input.intent) : undefined;
     const target = input.target as CatalogTarget;
     const shared = await resolveCatalogTarget(call.services, target, defined({ mapping: input.mapping }), {
       sameCall: { tool: call.tool, params: input }
@@ -399,6 +405,7 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
       queryMode: input.queryMode,
       limit: input.limit,
       classNameForm: "binary",
+      ...(originalRegex && { originalRegex }),
       ...(input.intent === "text" ? { matchesPerFile: input.matchesPerFile ?? DEFAULT_MATCHES_PER_FILE } : {}),
       ...defined({ scope: searchScope(input), cursor: input.cursor, queryNamespace: input.mapping })
     };
