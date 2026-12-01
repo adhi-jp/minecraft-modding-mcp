@@ -7,6 +7,17 @@ import { createError, ERROR_CODES, isAppError } from "./errors.js";
 
 const INVALID_ENTRY = /(^|\/|\\)\.\.(\/|\\|$)/;
 
+/** Minecraft version IDs can contain spaces and Unicode, but must name one cache directory. */
+export function assertVersionPathSegment(version: string): void {
+  if (!version.trim() || /^\.+$/.test(version.trim()) || /[\/\\:\0]/.test(version)) {
+    throw createError({
+      code: ERROR_CODES.INVALID_INPUT,
+      message: "Minecraft version must be a single directory name.",
+      details: { fieldErrors: [{ path: "version", code: "invalid_value", message: "Expected a Minecraft version ID." }] }
+    });
+  }
+}
+
 export function normalizeJarPath(jarPath: string): string {
   const normalizedInput = normalizePathForHost(jarPath, undefined, "jarPath");
   const absolute = resolve(normalizedInput);

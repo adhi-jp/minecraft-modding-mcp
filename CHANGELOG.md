@@ -17,6 +17,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- Registry and mapping lookups reject version IDs containing path separators before accessing a version-specific cache. Historical version IDs containing spaces are still supported.
 - Newly downloaded Minecraft client and server JARs are checked against Mojang’s SHA-1, when provided, before they become visible to other calls. A failed check leaves any existing JAR at that path intact.
 - `nbt-patch` rejects the first operation that changes a list element to the wrong tag type, even if a later operation would restore it. Compound keys named `type` or `value` and non-NBT metadata are handled correctly.
 - `source-read` and `source-export` with `allowDecompile: false` now read a Minecraft `version` target, with or without `mapping` or `projectPath`, from its decompiled source when that is already cached, as they did for an `artifact` target and as documented. A binary-only `jar` target whose decompiled source is cached is read the same way. Before, such a call failed with `ERR_SOURCE_NOT_FOUND`. When neither a sources jar nor a current index is available, the call fails with `ERR_SOURCE_NOT_FOUND`, including when another process removes that index during resolution. A class found in a nested jar that still needs decompilation is reported as `unavailable` with `ERR_DECOMPILE_DISABLED`, with a retry that allows decompilation and a `member-list` action. Its message now names the Minecraft version instead of a file in the server's cache, and a hint says that Minecraft publishes no sources jar, so a version without local sources needs a decompilation. A release before 26.1 read in Mojang names is still remapped and decompiled, as before; that is the only decompile `false` does not decline.
@@ -28,6 +29,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Performance
 
+- `registry-read` counts only the requested registry on a named lookup and sorts entries only when a limit cuts the returned data.
 - `member-list` can read signatures from a directly specified binary JAR before decompiling its source. Previously, asking for two methods from a Minecraft 26.3 JAR took 20 seconds on an empty cache because the server decompiled and indexed the entire JAR first. The returned `artifactId` can also be used for source lookups.
 - Text searches return faster when the reported matches are near the start of a Java file. `source-search` looks for enclosing declarations only through the last line it reports for that file, and reuses that analysis when another query hits the same lines in an unchanged small file.
 

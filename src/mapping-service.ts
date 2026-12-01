@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
+import { assertVersionPathSegment } from "./path-resolver.js";
 import { createError, ERROR_CODES } from "./errors.js";
 import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "./page-cursor.js";
 import { resolveGradleUserHomePath } from "./gradle-paths.js";
@@ -1557,6 +1558,7 @@ export class MappingService {
     projectPath?: string,
     gradleUserHome?: string
   ): Promise<LoadedGraph> {
+    assertVersionPathSegment(version);
     const effectiveProjectPath = effectiveLoomSearchProjectPath(projectPath);
     const effectiveGradleUserHome = resolveGradleUserHomePath(gradleUserHome);
     const cacheKey = `${version}|${priority}|${mode}|${effectiveProjectPath ?? ""}|${effectiveGradleUserHome}`;
@@ -1913,6 +1915,7 @@ export async function resolveTinyMappingFile(
   fetchFn?: typeof fetch,
   options?: { forceRefresh?: boolean; now?: () => number }
 ): Promise<ResolvedTinyMapping> {
+  assertVersionPathSegment(version);
   const effectiveFetch = fetchFn ?? globalThis.fetch;
 
   if (mapping === "intermediary") {

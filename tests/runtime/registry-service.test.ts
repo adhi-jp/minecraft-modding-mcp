@@ -47,6 +47,26 @@ const REGISTRY_GEN_JAVA = [
   'fs.writeFileSync(registryPath, JSON.stringify({ "minecraft:block": { entries: { "minecraft:stone": { protocol_id: 1 } } } }));'
 ].join("\n");
 
+test("registry lookups validate a version before accessing its cache directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "registry-version-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = buildTestConfig(root);
+  const service = new RegistryService(config, {
+    async resolveServerJar() { throw new Error("Unknown fixture version"); }
+  } as never);
+  for (const version of ["release/client", "release\\client"]) {
+    await assert.rejects(service.getRegistryData({ version }), { code: ERROR_CODES.INVALID_INPUT });
+  }
+  await assert.rejects(service.getRegistryData({ version: "unknown-release" }), /Unknown fixture version/);
+  assert.equal(existsSync(join(config.cacheDir, "registries")), false);
+
+  const version = "1.14 Pre-Release 1";
+  const registryDir = join(config.cacheDir, "registries", version);
+  await mkdir(registryDir, { recursive: true });
+  await writeFile(join(registryDir, "registries.json"), '{"minecraft:block":{"entries":{}}}');
+  assert.deepEqual((await service.getRegistryData({ version })).registries, ["minecraft:block"]);
+});
+
 test("RegistryService discards corrupt cached registries and regenerates them", async () => {
   const root = await mkdtemp(join(tmpdir(), "registry-service-recover-"));
   const config = buildTestConfig(root);

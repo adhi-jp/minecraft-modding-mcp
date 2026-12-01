@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { assertVersionPathSegment } from "./path-resolver.js";
 import { createError, ERROR_CODES } from "./errors.js";
 import { log } from "./logger.js";
 import { downloadToCache, isDefinitiveRejection, safeDownloadUrl } from "./repo-downloader.js";
@@ -403,6 +404,7 @@ export async function resolveMojangTinyFile(
   config: Config,
   deps: ResolveMojangTinyDeps = {}
 ): Promise<ResolveMojangTinyResult> {
+  assertVersionPathSegment(version);
   const cachedTiny = join(config.cacheDir, "mappings", `${version}-mojang-merged.tiny`);
   if (existsSync(cachedTiny)) {
     return { path: cachedTiny, warnings: [] };

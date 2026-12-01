@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
+import { assertVersionPathSegment } from "./path-resolver.js";
 import { createError, ERROR_CODES } from "./errors.js";
 import { JAVA_PROCESS_KILL_GRACE_MS, limitStdio, takeJavaProcessSlot } from "./java-process.js";
 import { log } from "./logger.js";
@@ -47,15 +48,11 @@ function clampPositiveInt(value: number | undefined): number | undefined {
   return Math.max(1, Math.trunc(value));
 }
 
-function sortedRegistryEntryNames(entries: Record<string, RegistryEntry>): string[] {
-  return Object.keys(entries).sort((left, right) => left.localeCompare(right));
-}
-
 function limitRegistryEntries(
   data: RegistryData,
   maxEntries: number | undefined
 ): { data: RegistryData; total: number; returned: number; truncated: boolean } {
-  const entryNames = sortedRegistryEntryNames(data.entries);
+  const entryNames = Object.keys(data.entries);
   const total = entryNames.length;
   if (maxEntries == null || total <= maxEntries) {
     return {
@@ -66,6 +63,7 @@ function limitRegistryEntries(
     };
   }
 
+  entryNames.sort((left, right) => left.localeCompare(right));
   const limitedEntries: Record<string, RegistryEntry> = {};
   for (const entryName of entryNames.slice(0, maxEntries)) {
     limitedEntries[entryName] = data.entries[entryName] as RegistryEntry;
@@ -296,17 +294,11 @@ export class RegistryService {
       });
     }
 
+    assertVersionPathSegment(version);
     const warnings: string[] = [];
     const allRegistries = await this.loadRegistries(version, warnings);
-    const registryNames = Object.keys(allRegistries).sort();
     const includeData = input.includeData ?? true;
     const maxEntriesPerRegistry = clampPositiveInt(input.maxEntriesPerRegistry);
-    const registryEntryCounts = Object.fromEntries(
-      registryNames.map((registryName) => [
-        registryName,
-        Object.keys(allRegistries[registryName]!.entries).length
-      ])
-    );
 
     if (input.registry) {
       const registryName = normalizeRegistryName(input.registry);
@@ -318,7 +310,7 @@ export class RegistryService {
           details: {
             version,
             registry: registryName,
-            available: registryNames.slice(0, 20),
+            available: Object.keys(allRegistries).sort().slice(0, 20),
             nextAction: unknownRegistryNextAction(registryName),
             ...buildSuggestedCall({
               tool: "get-registry-data",
@@ -328,7 +320,7 @@ export class RegistryService {
         });
       }
 
-      const limited = limitRegistryEntries(data, maxEntriesPerRegistry);
+      const limited = limitRegistryEntries(data, includeData ? maxEntriesPerRegistry : undefined);
 
       return {
         version,
@@ -339,22 +331,22 @@ export class RegistryService {
         registryEntryCounts: {
           [registryName]: limited.total
         },
-        ...(limited.truncated ? { dataTruncated: true } : {}),
+        ...(maxEntriesPerRegistry !== undefined && limited.total > maxEntriesPerRegistry ? { dataTruncated: true } : {}),
         warnings
       };
     }
 
+    const registryNames = Object.keys(allRegistries).sort();
+    const counts: Array<[string, number]> = [];
     let totalEntries = 0;
-    for (const registry of Object.values(allRegistries)) {
-      totalEntries += Object.keys(registry.entries).length;
-    }
-
     let returnedEntryCount = 0;
     let dataTruncated = false;
     const limitedData: Record<string, RegistryData> = {};
-    if (includeData) {
-      for (const registryName of registryNames) {
-        const limited = limitRegistryEntries(allRegistries[registryName]!, maxEntriesPerRegistry);
+    for (const registryName of registryNames) {
+      const limited = limitRegistryEntries(allRegistries[registryName]!, includeData ? maxEntriesPerRegistry : undefined);
+      counts.push([registryName, limited.total]);
+      totalEntries += limited.total;
+      if (includeData) {
         limitedData[registryName] = limited.data;
         returnedEntryCount += limited.returned;
         dataTruncated ||= limited.truncated;
@@ -367,7 +359,7 @@ export class RegistryService {
       ...(includeData ? { data: limitedData } : {}),
       entryCount: totalEntries,
       returnedEntryCount: includeData ? returnedEntryCount : 0,
-      registryEntryCounts,
+      registryEntryCounts: Object.fromEntries(counts),
       ...(dataTruncated ? { dataTruncated: true } : {}),
       warnings
     };
@@ -413,9 +405,8 @@ export class RegistryService {
       return cachedRegistries;
     }
 
-    await mkdir(registryDir, { recursive: true });
-
     const serverJar = await this.versionService.resolveServerJar(version);
+    await mkdir(registryDir, { recursive: true });
     await runDataGen(serverJar.jarPath, registryDir, version);
 
     const registryFile = findRegistryFile(registryDir);
