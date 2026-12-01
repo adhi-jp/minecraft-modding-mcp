@@ -76,4 +76,12 @@ test("NBT, file-backed cache-manage and server-metrics calls leave the cache dat
     ["source-cache.db"],
     "server-metrics made no backup and recreated nothing"
   );
+
+  mkdirSync(join(cacheDir, "remapped"), { recursive: true });
+  writeFileSync(join(cacheDir, "remapped", "example.jar"), "remap bytes");
+  const deleted = await call("cache-manage", {
+    action: "delete", cacheKinds: ["binary-remap"], selector: { artifactId: "example" }, apply: true
+  });
+  assert.equal(deleted.result?.cache.deletedEntries, 1, JSON.stringify(deleted.error));
+  assert.equal(readFileSync(sqlitePath, "utf8"), NOT_SQLITE, "remap deletion left the unopened database untouched");
 });

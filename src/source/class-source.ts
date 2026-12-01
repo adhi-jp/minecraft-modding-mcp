@@ -21,6 +21,7 @@ import type {
   SourceMode
 } from "../source-service.js";
 import { reportedNamespace } from "../mapping-pipeline-service.js";
+import { isSecureJarEntryPath } from "../path-resolver.js";
 import type {
   ArtifactProvenance,
   ArtifactRow,
@@ -52,7 +53,7 @@ import {
   normalizeOptionalString,
   normalizePathStyle
 } from "./shared-utils.js";
-import { hasAnyJarEntry } from "../source-jar-reader.js";
+import { listJarEntries } from "../source-jar-reader.js";
 import { writeSourceToOutputFile } from "../text-truncate.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
 
@@ -1339,9 +1340,8 @@ export async function findClassIncludingNested(
 /**
  * A class whose source was not found but whose bytecode is in the binary jar
  * the declined fallback would have decompiled is not missing: this call
- * declined the decompilation its source needs. The error says so and names
- * the calls that succeed: the same read with decompilation allowed, and the
- * bytecode member listing, which needs none.
+ * declined the decompilation its source needs. The error offers the same
+ * read with decompilation allowed or a bytecode member lookup.
  */
 async function throwIfDecompileDeclined(
   binaryJarPath: string | undefined,
@@ -1350,15 +1350,22 @@ async function throwIfDecompileDeclined(
   if (binaryJarPath === undefined) {
     return;
   }
-  const classEntry = `${input.lookupClassName.replaceAll(".", "/")}.class`;
-  let inBinaryJar: boolean;
+  let entries: Set<string>;
   try {
-    inBinaryJar = await hasAnyJarEntry(binaryJarPath, (entryPath) => entryPath === classEntry);
+    entries = await shareWithinCall(`declined-class-entries\u0000${binaryJarPath}`, async () =>
+      new Set((await listJarEntries(binaryJarPath)).filter((entry) => entry.endsWith(".class") && isSecureJarEntryPath(entry)))
+    );
   } catch {
     return;
   }
-  if (!inBinaryJar) {
-    return;
+  const lookupName = input.lookupClassName;
+  let binaryName = lookupName.replaceAll(".", "/");
+  while (!entries.has(`${binaryName}.class`)) {
+    // A dotted nested name can have several inner parts. Try moving each
+    // trailing segment from the package into the binary name in turn.
+    const separator = binaryName.lastIndexOf("/");
+    if (separator < 0 || lookupName.includes("$") || lookupName.includes("/")) return;
+    binaryName = `${binaryName.slice(0, separator)}$${binaryName.slice(separator + 1)}`;
   }
   throw buildClassDecompileDeclinedError(input);
 }
@@ -1382,8 +1389,8 @@ function buildClassDecompileDeclinedError(input: {
       className: input.className,
       ...(input.lookupClassName !== input.className ? { lookupClassName: input.lookupClassName } : {}),
       nextAction:
-        "Read the class again without allowDecompile: false to decompile its source, or list its members " +
-        "with get-class-members, which reads the bytecode without decompiling.",
+        "Read the class again with allowDecompile enabled to obtain its source, or use get-class-members for its signatures. " +
+        "The member lookup may decompile when it needs source fallback.",
       ...buildSuggestedCall({
         tool: "get-class-source",
         params: {
@@ -1466,9 +1473,14 @@ export async function getClassSource(
     if (!normalizedBinaryJarPath) {
       return false;
     }
-    // Its index already came from this exact copy; resolving the cache path
-    // as a new jar would mint another ID and decompile the same bytes again.
-    if (normalizedBinaryJarPath === binarySnapshotPath(svc.config.sqlitePath, artifactId)) return false;
+    // This exact copy supplies the index. On a declined read, a pending index
+    // still lets us check whether the requested class exists in the binary.
+    if (normalizedBinaryJarPath === binarySnapshotPath(svc.config.sqlitePath, artifactId)) {
+      if (input.allowDecompile === false && qualityFlags.includes(DEFERRED_SOURCE_INDEX)) {
+        fallbackDeclined = normalizedBinaryJarPath;
+      }
+      return false;
+    }
     if (
       activeSourceJarPath &&
       normalizePathStyle(activeSourceJarPath) === normalizePathStyle(normalizedBinaryJarPath)
@@ -2294,14 +2306,8 @@ async function resolveClassArtifactContext(
     version = resolved.version;
     coordinate = resolved.coordinate;
   } else {
-    const artifact = requireIndex === "source"
-      ? await getIndexedArtifact(svc, normalizedArtifactId, input.allowDecompile === false
-        ? () => createError({
-            code: ERROR_CODES.DECOMPILE_DISABLED,
-            message: "This artifact has no indexed source and decompilation was declined on this call (allowDecompile: false).",
-            details: { artifactId: normalizedArtifactId }
-          })
-        : undefined)
+    const artifact = requireIndex === "source" && input.allowDecompile !== false
+      ? await getIndexedArtifact(svc, normalizedArtifactId)
       : svc.getArtifact(normalizedArtifactId);
     artifactId = artifact.artifactId;
     origin = artifact.origin;

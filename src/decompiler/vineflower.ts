@@ -1,5 +1,5 @@
-import { access, constants, mkdir, readFile, writeFile } from "node:fs/promises";
-import { mkdirSync, rmSync } from "node:fs";
+import { access, constants, lstat, mkdir, open, readFile, rm } from "node:fs/promises";
+import { mkdirSync, rmSync, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 
@@ -23,6 +23,7 @@ const VINEFLOWER_FLAG_PROFILES: ReadonlyArray<{ label: string; flags: string[] }
 
 interface DecompileResult {
   outputDir: string;
+  completionIdentity: string;
   javaFiles: Array<{
     filePath: string;
     content: string;
@@ -106,6 +107,55 @@ function decompileOutputDir(cacheDir: string, binaryJarPath: string, signature: 
   return join(cacheDir, "decompiled", digest);
 }
 
+function completionMarkerPath(outputDir: string): string {
+  return join(outputDir, DECOMPILE_COMPLETE_MARKER);
+}
+
+function markerIdentity(stats: BigIntStats): string {
+  return `${stats.dev}:${stats.ino}:${stats.mtimeNs}:${stats.ctimeNs}`;
+}
+
+function isMissingOutput(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+export async function getDecompileCompletionIdentity(outputDir: string): Promise<string | undefined> {
+  try {
+    const stats = await lstat(completionMarkerPath(outputDir), { bigint: true });
+    return stats.isFile() && stats.size > 0n ? markerIdentity(stats) : undefined;
+  } catch (error) {
+    if (isMissingOutput(error)) return undefined;
+    throw error;
+  }
+}
+
+/** Remove one selected file and invalidate the completed output it belonged to. */
+export async function deleteDecompiledFile(cacheDir: string, filePath: string): Promise<void> {
+  const cacheRoot = join(cacheDir, "decompiled");
+  const [digest, ...sourcePath] = relative(cacheRoot, filePath).split(sep);
+  if (digest && /^[a-f0-9]{64}$/.test(digest) && sourcePath.length > 0 && filePath.endsWith(".java")) {
+    const marker = completionMarkerPath(join(cacheRoot, digest));
+    // Invalidate before deleting in case the source is writable but its
+    // marker is not. Invalidate again if a worker completed in the meantime.
+    await rm(marker, { force: true });
+    await rm(filePath, { force: true });
+    await rm(marker, { force: true });
+    return;
+  }
+  await rm(filePath, { force: true });
+}
+
+async function markDecompileComplete(outputDir: string, profile: string): Promise<string> {
+  const marker = await open(completionMarkerPath(outputDir), "w");
+  try {
+    await marker.writeFile(profile, "utf8");
+    return markerIdentity(await marker.stat({ bigint: true }));
+  } finally {
+    await marker.close();
+  }
+}
+
 function clearOutputDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
@@ -170,22 +220,23 @@ export async function decompileBinaryJar(
   try {
     await mkdir(outputDir, { recursive: true });
 
-    const markerPresent = await access(join(outputDir, DECOMPILE_COMPLETE_MARKER), constants.F_OK)
-      .then(() => true, () => false);
-    if (markerPresent) {
-      const existingJavaFiles = await collectJavaFiles(outputDir);
-      if (existingJavaFiles.length > 0) {
-        const results = await readJavaFiles(outputDir, existingJavaFiles);
-        emitDecompileLog("decompile.done", {
-          durationMs: Date.now() - startedAt,
-          artifactIdCandidate: options.artifactIdCandidate,
-          javaFileCount: results.length
-        });
-
-        return {
-          outputDir,
-          javaFiles: results
-        };
+    const completionIdentity = await getDecompileCompletionIdentity(outputDir);
+    if (completionIdentity !== undefined) {
+      try {
+        const existingJavaFiles = await collectJavaFiles(outputDir);
+        if (existingJavaFiles.length > 0) {
+          const results = await readJavaFiles(outputDir, existingJavaFiles);
+          if (await getDecompileCompletionIdentity(outputDir) === completionIdentity) {
+            emitDecompileLog("decompile.done", {
+              durationMs: Date.now() - startedAt,
+              artifactIdCandidate: options.artifactIdCandidate,
+              javaFileCount: results.length
+            });
+            return { outputDir, completionIdentity, javaFiles: results };
+          }
+        }
+      } catch (error) {
+        if (!isMissingOutput(error)) throw error;
       }
     }
 
@@ -233,7 +284,7 @@ export async function decompileBinaryJar(
 
         const javaFiles = await readJavaFiles(outputDir, javaFileNames);
 
-        await writeFile(join(outputDir, DECOMPILE_COMPLETE_MARKER), profile.label, "utf8");
+        const completionIdentity = await markDecompileComplete(outputDir, profile.label);
 
         emitDecompileLog("decompile.done", {
           durationMs: Date.now() - startedAt,
@@ -244,6 +295,7 @@ export async function decompileBinaryJar(
 
         return {
           outputDir,
+          completionIdentity,
           javaFiles,
           decompileProfile: profile.label
         };

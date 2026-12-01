@@ -222,7 +222,7 @@ test("prune in apply mode without a selector is rejected with ERR_INVALID_INPUT 
     registry: createRegistry({
       pruneEntries: async () => {
         pruneCalls += 1;
-        return { deletedEntries: 0, deletedBytes: 0, warnings: [] };
+        return { deletedEntries: 0, deletedBytes: 0, undeletedEntries: 0, warnings: [] };
       }
     })
   });
@@ -242,7 +242,7 @@ test("prune preview forwards the selector, reports unchanged, and offers the app
     registry: createRegistry({
       pruneEntries: async (input) => {
         seenInput = input;
-        return { deletedEntries: 3, deletedBytes: 1024, warnings: [] };
+        return { deletedEntries: 3, deletedBytes: 1024, undeletedEntries: 0, warnings: [] };
       }
     })
   });

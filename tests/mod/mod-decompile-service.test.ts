@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
+import { createCacheRegistry } from "../../src/cache-registry.ts";
+import { javaRunner } from "../../src/java-process.ts";
 import { ModDecompileService } from "../../src/mod-decompile-service.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
@@ -394,13 +396,6 @@ test("getModClassSource with no truncation params returns full content", async (
   assert.equal(result.charsTruncated, undefined);
 });
 
-test("ModDecompileService refreshes cache hits before eviction so hot jars stay resident", async () => {
-  const source = await readFile("src/mod-decompile-service.ts", "utf8");
-
-  assert.match(source, /this\.decompileCache\.delete\(cacheKey\);\s*this\.decompileCache\.set\(cacheKey, cached\);/);
-  assert.match(source, /while \(this\.decompileCache\.size > 8\)/);
-});
-
 // ---------------------------------------------------------------------------
 // getModClassSource validation / lookup failures
 // ---------------------------------------------------------------------------
@@ -478,6 +473,53 @@ async function seedDecompileCache(
   return { serviceCacheKey, outputDir };
 }
 
+for (const repairFrom of ["the same service", "another service"] as const) {
+  test(`decompileModJar refreshes a partially deleted output repaired by ${repairFrom}`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "mod-decompile-delete-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const jarPath = join(root, "demo.jar");
+    await createFabricBinaryJar(jarPath, "cache-delete-mod");
+    const vineflowerJarPath = join(root, "vineflower.jar");
+    await writeFile(vineflowerJarPath, "vineflower fixture");
+    const config = buildTestConfig(root, { vineflowerJarPath });
+    const { outputDir } = await seedDecompileCache(config.cacheDir, realpathSync(jarPath));
+    await writeFile(join(outputDir, "com/example/Old.java"), "package com.example; class Old {}");
+
+    t.mock.method(javaRunner, "assertAvailable", async () => undefined);
+    const generate = t.mock.method(javaRunner, "run", async ({ args }) => {
+      const packageDir = join(args.at(-1)!, "com/example");
+      await mkdir(packageDir, { recursive: true });
+      await writeFile(join(packageDir, "Demo.java"), "package com.example; class Demo { int regenerated; }");
+      await writeFile(join(packageDir, "New.java"), "package com.example; class New {}");
+      return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+    });
+    const service = new ModDecompileService(config);
+    assert.deepEqual((await service.decompileModJar({ jarPath })).files, ["com.example.Demo", "com.example.Old"]);
+
+    const registry = createCacheRegistry(config);
+    const selection = {
+      cacheKinds: ["decompiled-source" as const],
+      selector: { entryId: join(basename(outputDir), "com/example/Demo.java") }
+    };
+    const preview = await registry.deleteEntries({ ...selection, executionMode: "preview" });
+    assert.equal(preview.deletedEntries, 1);
+    assert.equal((await service.decompileModJar({ jarPath })).fileCount, 2);
+    assert.equal(generate.mock.callCount(), 0);
+    const applied = await registry.deleteEntries({ ...selection, executionMode: "apply" });
+    assert.equal(applied.deletedEntries, 1);
+
+    const repairService = repairFrom === "the same service" ? service : new ModDecompileService(config);
+    const [source, listing] = await Promise.all([
+      repairService.getModClassSource({ jarPath, className: "com.example.Demo" }),
+      repairService.decompileModJar({ jarPath })
+    ]);
+    assert.match(source.content, /int regenerated/);
+    assert.deepEqual(listing.files, ["com.example.Demo", "com.example.New"]);
+    assert.deepEqual((await service.decompileModJar({ jarPath })).files, listing.files);
+    assert.equal(generate.mock.callCount(), 1);
+  });
+}
+
 test("decompileModJar dedups concurrent requests for the same jar via the in-flight map", async () => {
   const root = await mkdtemp(join(tmpdir(), "mod-decompile-inflight-"));
   const jarPath = join(root, "demo.jar");
@@ -510,13 +552,14 @@ test("decompileModJar dedups concurrent requests for the same jar via the in-fli
   assert.equal(second.modId, "inflight-mod");
 });
 
-test("decompileAndCache evicts the oldest entry once more than 8 jars are resident", async () => {
+test("ModDecompileService keeps a recently read JAR when evicting its ninth cached entry", async () => {
   const root = await mkdtemp(join(tmpdir(), "mod-decompile-evict-"));
   const config = buildTestConfig(root, { vineflowerJarPath: join(root, "vineflower.jar") });
   const service = new ModDecompileService(config);
 
   const cacheKeys: string[] = [];
   for (let index = 0; index < 9; index += 1) {
+    if (index === 8) await service.decompileModJar({ jarPath: join(root, "mod-0.jar") });
     const jarPath = join(root, `mod-${index}.jar`);
     await createFabricBinaryJar(jarPath, `evict-mod-${index}`);
     const jarRealPath = realpathSync(jarPath);
@@ -527,6 +570,7 @@ test("decompileAndCache evicts the oldest entry once more than 8 jars are reside
 
   const decompileCache = (service as unknown as { decompileCache: Map<string, unknown> }).decompileCache;
   assert.equal(decompileCache.size, 8, "the LRU must stay capped at 8 resident jars");
-  assert.equal(decompileCache.has(cacheKeys[0]!), false, "the oldest jar must be evicted");
+  assert.equal(decompileCache.has(cacheKeys[0]!), true, "the recently read jar must stay resident");
+  assert.equal(decompileCache.has(cacheKeys[1]!), false, "the least recently read jar must be evicted");
   assert.equal(decompileCache.has(cacheKeys.at(-1)!), true, "the most recent jar must stay resident");
 });

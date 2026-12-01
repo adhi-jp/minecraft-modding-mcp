@@ -17,6 +17,9 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `source-read` and `source-export` on an artifact whose source index is pending now distinguish missing classes from bytecode that requires decompilation, including nested class names.
+- `cache-manage` checks the saved binary snapshot even when the original JAR has moved. Applied deletions update live artifact counts, byte usage and eviction decisions. Locked snapshots and downloads kept after concurrent replacement are reported as partial and excluded from the deletion counts.
+- Removing a decompiled Java file through cache management invalidates the completed output. Later mod lookups regenerate the source and file list, including when a different worker performed the deletion.
 - `source-search` rejects malformed or overlong regular expressions before resolving or decompiling a target. `mod-search` now finds fields initialized by a method call when filtering by `field`.
 - Registry and mapping lookups reject version IDs containing path separators before accessing a version-specific cache. Historical version IDs containing spaces are still supported.
 - Newly downloaded Minecraft client and server JARs are checked against Mojang’s SHA-1, when provided, before they become visible to other calls. A failed check leaves any existing JAR at that path intact.

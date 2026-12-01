@@ -159,7 +159,7 @@ Start with the catalog tools. Each answers one kind of question, all of them sha
 | --- | --- |
 | `artifact-resolve` | resolving a version, JAR, coordinate, workspace, or dependency once and reusing its `artifactId` |
 | `source-read` | the source of up to 50 classes from Minecraft, dependency, or mod JARs |
-| `member-list` | constructors, fields, and methods from bytecode, including a first lookup in a local binary JAR before its source is indexed |
+| `member-list` | constructors, fields, and methods from bytecode, including a first lookup in a local binary JAR before its source is indexed. A lookup that needs source fallback may decompile the JAR |
 | `source-search` | declarations, text, or file paths in an artifact's source |
 | `symbol-check` | whether classes, fields, or methods exist in a Minecraft version |
 | `symbol-map` | names of classes, fields, and methods in another namespace |

@@ -219,7 +219,7 @@ function sourceRecoveryError(caught: unknown, allowDecompile: boolean | undefine
  * declined. Its recovery is exactly what the call declined, so instead of the
  * service's suggestions, which `sourceRecoveryError` would turn back into the
  * declined call, it offers the same call with decompilation allowed and the
- * bytecode member listing, which needs none.
+ * bytecode member listing, which can fall back to source.
  */
 function declinedDecompileItem(
   className: string,
@@ -238,7 +238,7 @@ function declinedDecompileItem(
   followUps.add({
     tool: "member-list",
     params: { target: input.target, classes: [className], ...defined({ mapping: input.mapping }) },
-    reason: `List the members of ${className} from its bytecode, which needs no decompilation.`
+    reason: `Try bytecode signatures for ${className}. If the lookup needs source fallback, it may decompile the jar.`
   });
   const { suggestedCall: _retry, exampleCalls: _examples, ...details } = caught.details ?? {};
   return failedItem(className, createError({ code: caught.code, message: caught.message, details }), call, followUps);

@@ -73,6 +73,7 @@ export async function runCatalogTool<TInput>(
       requestId,
       services: runtime.services,
       config: runtime.config,
+      cacheRegistry: runtime.cacheRegistry,
       sqlitePath: runtime.sqlitePath,
       ...(serverContext !== undefined ? { serverContext } : {}),
       ...(runtime.stageEmitterFor !== undefined ? { stageEmitter: runtime.stageEmitterFor(serverContext) } : {})

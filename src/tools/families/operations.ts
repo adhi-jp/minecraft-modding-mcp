@@ -1,7 +1,6 @@
 import { z } from "zod";
 
-import { createCacheRegistry, PUBLIC_CACHE_KINDS, type CacheRegistry } from "../../cache-registry.js";
-import type { Config } from "../../types.js";
+import { createCacheRegistry, PUBLIC_CACHE_KINDS } from "../../cache-registry.js";
 import { normalizeOptionalPathForHost } from "../../path-converter.js";
 import { defined } from "../items.js";
 import { ARTIFACT_SCOPES, mappingSchema, nonEmptyString, numericInput } from "../schemas.js";
@@ -98,19 +97,6 @@ function hasSelectorField(selector: CacheSelector | undefined): boolean {
   return selector !== undefined && Object.values(selector).some((value) => value !== undefined);
 }
 
-/** The cache registry over the server's cache directory and database, as the 8.x tool builds it. */
-function cacheRegistryOf(config: Config): CacheRegistry {
-  return createCacheRegistry({
-    cacheDir: config.cacheDir,
-    sqlitePath: config.sqlitePath,
-    sqliteCacheKb: config.sqliteCacheKb,
-    sqliteMmapSize: config.sqliteMmapSize
-  });
-}
-
-/** The registry's warning for a cached download an apply could not delete. */
-const UNDELETED_DOWNLOAD = /^Could not delete cached download \(it may be locked or read-only\): /;
-
 /** The request fields a follow-up call repeats (defaults left out). */
 function repeatedFields(input: CacheManageInput): Record<string, unknown> {
   return defined({ cacheKinds: input.cacheKinds, selector: input.selector });
@@ -129,12 +115,12 @@ export const cacheManageSpec: CatalogToolSpec<CacheManageInput> = {
   examples: [
     { action: "summary" },
     { action: "list", cacheKinds: ["artifact-index"], limit: 20 },
-    { action: "delete", cacheKinds: ["downloads"], selector: { version: "1.21.1" } }
+    { action: "delete", cacheKinds: ["registry"], selector: { version: "1.21.1" } }
   ],
   statuses: ["ok", "partial"],
   primaryKey: "cache",
   handler: async (input, call) => {
-    const registry = cacheRegistryOf(call.config);
+    const registry = call.cacheRegistry ?? createCacheRegistry(call.config);
     const scope = defined({ cacheKinds: input.cacheKinds, selector: input.selector });
 
     switch (input.action) {
@@ -200,7 +186,6 @@ export const cacheManageSpec: CatalogToolSpec<CacheManageInput> = {
       case "delete": {
         const applied = input.apply === true;
         const output = await registry.deleteEntries({ ...scope, executionMode: applied ? "apply" : "preview" });
-        const undeleted = output.warnings.filter((warning) => UNDELETED_DOWNLOAD.test(warning)).length;
         const nextActions: CatalogNextAction[] =
           !applied && output.deletedEntries > 0
             ? [
@@ -215,7 +200,7 @@ export const cacheManageSpec: CatalogToolSpec<CacheManageInput> = {
           result: {
             cache: {
               action: "delete",
-              status: (undeleted > 0 ? "partial" : "ok") satisfies CatalogStatus,
+              status: (output.undeletedEntries > 0 ? "partial" : "ok") satisfies CatalogStatus,
               applied,
               deletedEntries: output.deletedEntries,
               deletedBytes: output.deletedBytes

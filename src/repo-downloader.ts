@@ -955,19 +955,23 @@ function cachedBytesStillMatch(
  *
  * Record first, bytes second, matching {@link writeDownloadSidecar}'s ordering
  * in reverse: no window ever holds a record describing bytes that are gone.
+ * The result tells explicit cache deletion whether the path was removed or
+ * already absent, a replacement was kept, or the unlink failed.
  */
 export function discardCachedDownload(
   destinationPath: string,
   expected?: { url: string; contentSha256: string }
-): void {
+): "removed" | "replaced" | "unlink-failed" {
   if (expected !== undefined && !cachedBytesStillMatch(destinationPath, expected)) {
-    return;
+    return "replaced";
   }
 
   retireDownloadSidecar(destinationPath);
   try {
     unlinkSync(destinationPath);
-  } catch {
+    return "removed";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "removed";
     // The unlink lost - a read-only cache directory, a mode this process does
     // not satisfy, a lock. What survives is served straight back on the next
     // resolve of this immutable url and rejected there all over again, in
@@ -993,6 +997,7 @@ export function discardCachedDownload(
     } catch {
       // best-effort eviction, as everywhere else in this module
     }
+    return "unlink-failed";
   }
 }
 

@@ -18,7 +18,8 @@ import { createCacheRegistry } from "../../src/cache-registry.ts";
 import { __getOpenZipHandleCount, __getZipOpenCount, listJarEntries } from "../../src/source-jar-reader.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
-import { memberListSpec, sourceReadSpec } from "../../src/tools/families/source.ts";
+import { cacheManageSpec } from "../../src/tools/families/operations.ts";
+import { memberListSpec, sourceExportSpec, sourceReadSpec } from "../../src/tools/families/source.ts";
 import { symbolCheckSpec } from "../../src/tools/families/symbol.ts";
 import { mixinValidateSpec } from "../../src/tools/families/validation.ts";
 import { runCatalogTool } from "../../src/tools/runner.ts";
@@ -147,6 +148,7 @@ test("a cold binary member listing defers decompilation and its artifact ID keep
     "version.json": JSON.stringify({ id: "26.3" }),
     "net/minecraft/SharedConstants.class": classFile(1),
     "net/minecraft/gen/Gen0.class": classFile(0),
+    "net/minecraft/gen/Gen0$Middle$Inner.class": buildClassFile({ internalName: "net/minecraft/gen/Gen0$Middle$Inner" }),
     "original.txt": "original"
   });
   let decompilations = 0;
@@ -176,8 +178,21 @@ test("a cold binary member listing defers decompilation and its artifact ID keep
   const restarted = new SourceService(config);
   const next = await run(memberListSpec, { target, ...listing, cursor }, restarted);
   assert.equal(next.result?.items[0].members.fields[0].name, "field0", JSON.stringify(next));
-  const declined = await run(sourceReadSpec, { target, classes: [className], allowDecompile: false }, restarted);
-  assert.ok(declined.error || declined.result?.items[0].status !== "ok", JSON.stringify(declined));
+  const classes = [className, `${className}.Middle.Inner`, `${className}$Middle$Inner`, `${className}.Missing`, "net.minecraft.gen.Missing"];
+  const request = { target, classes, allowDecompile: false };
+  const outputDir = join(fixture, "exported");
+  for (const [spec, params] of [[sourceReadSpec, request], [sourceExportSpec, { ...request, outputDir }]] as const) {
+    const declined = await run(spec, params, restarted);
+    assert.deepEqual(declined.result?.items.map((item: any) => [item.className, item.status, item.error?.code]), [
+      [classes[0], "unavailable", "ERR_DECOMPILE_DISABLED"],
+      [classes[1], "unavailable", "ERR_DECOMPILE_DISABLED"],
+      [classes[2], "unavailable", "ERR_DECOMPILE_DISABLED"],
+      [classes[3], "not_found", "ERR_CLASS_NOT_FOUND"],
+      [classes[4], "not_found", "ERR_CLASS_NOT_FOUND"]
+    ], JSON.stringify(declined));
+    assert.match(declined.result!.items[0].error.hints.join(" "), /may decompile when it needs source fallback/);
+  }
+  assert.equal(existsSync(outputDir), false);
   assert.equal(decompilations, 0);
   rmSync(binary);
   const filePath = "net/minecraft/gen/Gen0.java";
@@ -309,6 +324,40 @@ async function registerMemberJar(service: SourceService, binary: string): Promis
   return { artifactId, snapshot: service.getArtifact(artifactId).binaryJarPath! };
 }
 
+test("cache-manage keeps a binary artifact healthy and selectable after its original jar is removed", async () => {
+  const fixture = mkdtempSync(join(root, "member-cache-original-removed-"));
+  const binary = join(fixture, "example.jar");
+  const service = new SourceService(buildTestConfig(fixture));
+  const { artifactId, snapshot } = await registerMemberJar(service, binary);
+  rmSync(binary);
+  const scope = { cacheKinds: ["artifact-index"], selector: { jarPath: binary } };
+  const listed = await run(cacheManageSpec, { action: "list", ...scope }, service);
+  assert.equal(listed.result?.cache.entries[0]?.path, binary);
+  assert.equal(listed.result?.cache.entries[0]?.meta.binaryJarPath, binary);
+  assert.equal(listed.result?.cache.entries[0]?.status, "healthy");
+  const verified = await run(cacheManageSpec, { action: "verify", ...scope }, service);
+  assert.deepEqual(verified.result?.cache, { action: "verify", status: "ok", checkedEntries: 1, unhealthyEntries: 0 });
+
+  const deleted = await run(cacheManageSpec, { action: "delete", ...scope, selector: { jarPath: binary, status: "orphaned" }, apply: true }, service);
+  assert.equal(deleted.result?.cache.deletedEntries, 0);
+  assert.equal(existsSync(snapshot), true);
+  assert.equal(service.getArtifact(artifactId).binaryJarPath, snapshot);
+});
+
+test("cache-manage flags a missing binary snapshot even when the original jar exists", async () => {
+  const fixture = mkdtempSync(join(root, "member-cache-snapshot-removed-"));
+  const binary = join(fixture, "example.jar");
+  const service = new SourceService(buildTestConfig(fixture));
+  const { snapshot } = await registerMemberJar(service, binary);
+  rmSync(snapshot);
+  const scope = { cacheKinds: ["artifact-index"], selector: { jarPath: binary } };
+  const listed = await run(cacheManageSpec, { action: "list", ...scope }, service);
+  assert.equal(listed.result?.cache.entries[0]?.path, binary);
+  assert.equal(listed.result?.cache.entries[0]?.status, "orphaned");
+  const verified = await run(cacheManageSpec, { action: "verify", ...scope }, service);
+  assert.deepEqual(verified.result?.cache, { action: "verify", status: "partial", checkedEntries: 1, unhealthyEntries: 1 });
+});
+
 for (const code of ["EBUSY", "EPERM", "EACCES"]) {
   test(`a snapshot that rejects eviction with ${code} keeps its bytes and allows the new listing`, async (t) => {
     const fixture = mkdtempSync(join(root, "busy-member-"));
@@ -327,30 +376,35 @@ for (const code of ["EBUSY", "EPERM", "EACCES"]) {
   });
 }
 
-test("explicit deletion reports a locked snapshot and removes other selected artifacts", async (t) => {
+test("cache-manage deletion reports partial when a binary snapshot is locked", async (t) => {
   const fixture = mkdtempSync(join(root, "delete-busy-member-"));
   const config = buildTestConfig(fixture);
   const service = new SourceService(config);
-  const registry = createCacheRegistry(config);
   const first = await registerMemberJar(service, join(fixture, "first.jar"));
   const second = await registerMemberJar(service, join(fixture, "second.jar"));
   const firstBytes = statSync(first.snapshot).size;
   const secondBytes = statSync(second.snapshot).size;
   const unlock = lockSnapshot(t, first.snapshot, "EBUSY");
-  const deleteSelected = () => registry.deleteEntries({
-    cacheKinds: ["artifact-index"], selector: { projectPath: fixture }, executionMode: "apply"
-  });
+  const deleteSelected = () => run(cacheManageSpec, {
+    action: "delete", cacheKinds: ["artifact-index"], selector: { projectPath: fixture }, apply: true
+  }, service);
   const partial = await deleteSelected();
-  assert.equal(partial.deletedEntries, 1);
-  assert.equal(partial.deletedBytes, secondBytes);
-  assert.ok(partial.warnings.some((warning) => warning.includes(first.artifactId)));
+  assert.deepEqual(partial.result?.cache, {
+    action: "delete", status: "partial", applied: true, deletedEntries: 1, deletedBytes: secondBytes
+  });
+  assert.ok(partial.meta.warnings?.some((warning: { message: string }) => warning.message.includes(first.artifactId)));
   assert.equal(service.artifactsRepo.totalContentBytes(), firstBytes);
   assert.equal(existsSync(first.snapshot), true);
   assert.equal(existsSync(second.snapshot), false);
+  const blocked = await deleteSelected();
+  assert.deepEqual(blocked.result?.cache, {
+    action: "delete", status: "partial", applied: true, deletedEntries: 0, deletedBytes: 0
+  });
   unlock();
   const retried = await deleteSelected();
-  assert.equal(retried.deletedEntries, 1);
-  assert.equal(retried.deletedBytes, firstBytes);
+  assert.deepEqual(retried.result?.cache, {
+    action: "delete", status: "ok", applied: true, deletedEntries: 1, deletedBytes: firstBytes
+  });
   assert.equal(existsSync(first.snapshot), false);
 });
 

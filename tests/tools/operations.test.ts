@@ -11,6 +11,8 @@
  */
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test, { after, before } from "node:test";
@@ -18,8 +20,10 @@ import test, { after, before } from "node:test";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
 import { OPERATIONS_TOOL_SPECS } from "../../src/tools/families/operations.ts";
+import { downloadSidecarPath } from "../../src/repo-downloader.ts";
 import { finalizeNextActions, requestStringValues } from "../../src/tools/next-actions.ts";
 import { SERVICE_SENTENCE_REWRITES, translateToolNamesInText } from "../../src/tools/translation.ts";
+import { sha256Of, writeSidecarFor } from "../helpers/download-sidecar.ts";
 import { withEnv } from "../helpers/env.ts";
 import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
 import { startCatalogSession, type CatalogSession, type SessionFrame } from "./catalog-session.ts";
@@ -399,6 +403,38 @@ test("cache-manage delete that matches nothing is ok with zero counts and no fol
     const { envelope } = await catalog("cache-manage", { action: "delete", selector: { version: "0.0.404" }, apply });
     assert.deepEqual(envelope.result, { cache: { action: "delete", status: "ok", applied: apply, deletedEntries: 0, deletedBytes: 0 } });
     assert.equal(envelope.meta.nextActions, undefined);
+  }
+});
+
+test("cache-manage delete does not count a preserved concurrent replacement as deleted", async (t) => {
+  const jarPath = cacheFile("downloads/racing-8.8.2.jar", "old-download");
+  const sidecarPath = downloadSidecarPath(jarPath);
+  const url = "https://repo.example.com/racing.jar";
+  await writeSidecarFor(jarPath, { url, contentSha256: sha256Of("old-download") });
+  const readFile = fsPromises.readFile;
+  let replaced = false;
+  const stub = t.mock.method(fsPromises, "readFile", async (...args: Parameters<typeof readFile>) => {
+    const contents = await readFile(...args);
+    if (args[0] === sidecarPath && !replaced) {
+      replaced = true;
+      writeFileSync(jarPath, "replacement-download");
+      await writeSidecarFor(jarPath, { url, contentSha256: sha256Of("replacement-download") });
+    }
+    return contents;
+  });
+  syncBuiltinESMExports();
+  try {
+    const { envelope } = await catalog("cache-manage", {
+      action: "delete", cacheKinds: ["downloads"], selector: { jarPath }, apply: true
+    });
+    assert.equal(await readFile(jarPath, "utf8"), "replacement-download");
+    assert.equal(existsSync(sidecarPath), true);
+    assert.deepEqual(envelope.result, {
+      cache: { action: "delete", status: "partial", applied: true, deletedEntries: 0, deletedBytes: 0 }
+    });
+  } finally {
+    stub.mock.restore();
+    syncBuiltinESMExports();
   }
 });
 

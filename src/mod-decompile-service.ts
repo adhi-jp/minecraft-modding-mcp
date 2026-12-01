@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { createError, ERROR_CODES } from "./errors.js";
 import { log } from "./logger.js";
-import { decompileBinaryJar } from "./decompiler/vineflower.js";
+import { decompileBinaryJar, getDecompileCompletionIdentity } from "./decompiler/vineflower.js";
 import { resolveVineflowerJar } from "./vineflower-resolver.js";
 import { analyzeModJar, type ModAnalysisResult } from "./mod-analyzer.js";
 import { buildJarSignature, validateAndNormalizeJarPath } from "./path-resolver.js";
@@ -60,6 +60,13 @@ export type GetModClassSourceOutput = {
 
 const DECOMPILE_TIMEOUT_MS = 300_000;
 
+type CachedDecompilation = {
+  outputDir: string;
+  files: string[];
+  analysis: ModAnalysisResult;
+  completionIdentity: string;
+};
+
 function modDecompileCacheKey(jarPath: string): string {
   const stats = statSync(jarPath);
   return createHash("sha256").update(`${jarPath}|${buildJarSignature(stats)}`).digest("hex");
@@ -80,14 +87,8 @@ export class ModDecompileService {
   /** Read by the mod search, which shares this service's content limit. */
   readonly config: Config;
   // Cache: jarPath hash → decompiled output dir + file list
-  private readonly decompileCache = new Map<
-    string,
-    { outputDir: string; files: string[]; analysis: ModAnalysisResult }
-  >();
-  private readonly inflightDecompiles = new Map<
-    string,
-    Promise<{ outputDir: string; files: string[]; analysis: ModAnalysisResult }>
-  >();
+  private readonly decompileCache = new Map<string, CachedDecompilation>();
+  private readonly inflightDecompiles = new Map<string, Promise<CachedDecompilation>>();
 
   constructor(config: Config) {
     this.config = config;
@@ -228,15 +229,8 @@ export class ModDecompileService {
   private async ensureDecompiled(
     jarPath: string,
     warnings: string[]
-  ): Promise<{ outputDir: string; files: string[]; analysis: ModAnalysisResult }> {
+  ): Promise<CachedDecompilation> {
     const cacheKey = modDecompileCacheKey(jarPath);
-    const cached = this.decompileCache.get(cacheKey);
-    if (cached) {
-      this.decompileCache.delete(cacheKey);
-      this.decompileCache.set(cacheKey, cached);
-      return cached;
-    }
-
     const existingDecompile = this.inflightDecompiles.get(cacheKey);
     if (existingDecompile) {
       return existingDecompile;
@@ -256,7 +250,17 @@ export class ModDecompileService {
     jarPath: string,
     cacheKey: string,
     warnings: string[]
-  ): Promise<{ outputDir: string; files: string[]; analysis: ModAnalysisResult }> {
+  ): Promise<CachedDecompilation> {
+    const cached = this.decompileCache.get(cacheKey);
+    if (cached) {
+      if (await getDecompileCompletionIdentity(cached.outputDir) === cached.completionIdentity) {
+        // Another jar may have pushed this entry out while the stat was in flight.
+        if (this.decompileCache.delete(cacheKey)) this.decompileCache.set(cacheKey, cached);
+        return cached;
+      }
+      this.decompileCache.delete(cacheKey);
+    }
+
     log("info", "mod-decompile.start", { jarPath });
     const startedAt = Date.now();
 
@@ -290,6 +294,7 @@ export class ModDecompileService {
     const files = decompileResult.javaFiles.map((entry) => entry.filePath);
     const result = {
       outputDir: decompileResult.outputDir,
+      completionIdentity: decompileResult.completionIdentity,
       files,
       analysis
     };

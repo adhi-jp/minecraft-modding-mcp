@@ -70,7 +70,8 @@ test("index.ts hands the configured SQLite tuning to the manage-cache registry",
   // The registry is built once at startup from `config`, and it was built with
   // the two path fields alone - so every other consumer of the artifact index
   // honoured MCP_SQLITE_CACHE_KB / MCP_SQLITE_MMAP_SIZE and manage-cache did not.
-  assert.match(source, /registry:\s*createCacheRegistry\(\{/);
+  assert.match(source, /const cacheRegistry = createCacheRegistry\(\{/);
+  assert.match(source, /new ManageCacheService\(\{ registry: cacheRegistry \}\)/);
   assert.match(source, /createCacheRegistry\(\{[^}]*sqliteCacheKb:\s*config\.sqliteCacheKb/s);
   assert.match(source, /createCacheRegistry\(\{[^}]*sqliteMmapSize:\s*config\.sqliteMmapSize/s);
 });

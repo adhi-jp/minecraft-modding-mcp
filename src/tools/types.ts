@@ -1,6 +1,7 @@
 import type { ServerContext, ToolAnnotations } from "@modelcontextprotocol/server";
 import type { z } from "zod";
 
+import type { CacheRegistry } from "../cache-registry.js";
 import type { SourceService } from "../source-service.js";
 import type { Config } from "../types.js";
 import type { StageEmitter } from "../stage-emitter.js";
@@ -120,6 +121,7 @@ export type CatalogCall = {
    * keep working when the cache database cannot be opened.
    */
   config: Config;
+  cacheRegistry?: CacheRegistry;
   /** The cache database, named when a raw SQLite failure is reported. */
   sqlitePath: string;
   serverContext?: ServerContext;
@@ -166,6 +168,7 @@ export type CatalogRuntime = {
   services: CatalogServices;
   /** The server's loaded configuration, handed to each call as `config`. */
   config: Config;
+  cacheRegistry?: CacheRegistry;
   /** The stage emitter of one call, built from its server context. */
   stageEmitterFor?: (serverContext?: ServerContext) => StageEmitter;
 };

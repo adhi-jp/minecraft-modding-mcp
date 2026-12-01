@@ -40,6 +40,7 @@ import { hasSkills, loadBundledSkills, skillsInstructionsSentence } from "./skil
 import { RuntimeMetrics } from "./observability.js";
 import { SourceService } from "./source-service.js";
 import { reportedResolveNamespace } from "./source/artifact-resolver.js";
+import { refreshCacheMetrics } from "./source/cache-metrics.js";
 import { heavyToolExecutionGate } from "./tool-execution-gate.js";
 import { SERVER_IDENTITY, SERVER_VERSION } from "./server-identity.js";
 import { STDIO_WORKER_MODE_ENV } from "./stdio-supervisor.js";
@@ -215,6 +216,23 @@ const runtimeMetrics = new RuntimeMetrics();
 
 let sourceServiceInstance: SourceService | undefined;
 
+const cacheRegistry = createCacheRegistry({
+  cacheDir: config.cacheDir,
+  sqlitePath: config.sqlitePath,
+  sqliteCacheKb: config.sqliteCacheKb,
+  sqliteMmapSize: config.sqliteMmapSize,
+  onArtifactStorageDeleted: () => {
+    if (!sourceServiceInstance) return;
+    try {
+      refreshCacheMetrics(sourceServiceInstance);
+    } catch (caughtError) {
+      log("warn", "cache.metrics.refresh.failed", {
+        reason: caughtError instanceof Error ? caughtError.message : String(caughtError)
+      });
+    }
+  }
+});
+
 function getSourceService(): SourceService {
   sourceServiceInstance ??= new SourceService(config, runtimeMetrics);
   return sourceServiceInstance;
@@ -261,6 +279,7 @@ const catalogRuntime: CatalogRuntime = {
   sqlitePath: config.sqlitePath,
   services: catalogServices,
   config,
+  cacheRegistry,
   stageEmitterFor: (ctx) => makeStageEmitter(ctx !== undefined ? stageEmitterExtraFromCtx(ctx) : undefined)
 };
 
@@ -315,14 +334,7 @@ const validateProjectService = new ValidateProjectService({
     workspaceMappingService.detectProjectMinecraftVersion(projectPath),
   probeMinecraftArtifact: (input) => sourceService.probeMinecraftArtifact(input)
 });
-const manageCacheService = new ManageCacheService({
-  registry: createCacheRegistry({
-    cacheDir: config.cacheDir,
-    sqlitePath: config.sqlitePath,
-    sqliteCacheKb: config.sqliteCacheKb,
-    sqliteMmapSize: config.sqliteMmapSize
-  })
-});
+const manageCacheService = new ManageCacheService({ registry: cacheRegistry });
 const verifyMixinTargetService = new VerifyMixinTargetService({
   resolveArtifact: async (input) => {
     const output = await sourceService.resolveArtifact({

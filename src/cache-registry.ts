@@ -3,6 +3,7 @@ import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { mapWithConcurrencyLimit } from "./concurrency.js";
+import { deleteDecompiledFile } from "./decompiler/vineflower.js";
 import { createError, ERROR_CODES } from "./errors.js";
 import { normalizeOptionalPathForHost, type PathRuntimeInfo } from "./path-converter.js";
 import { discardCachedDownload, downloadSidecarPath, isDownloadSidecarPath } from "./repo-downloader.js";
@@ -338,7 +339,7 @@ function deriveEntryStatus(
   entry: CacheEntry,
   config: CacheRegistryConfig,
   now: number,
-  entryPathExists = false
+  { entryPathExists = false, ownedSnapshotPath }: { entryPathExists?: boolean; ownedSnapshotPath?: string } = {}
 ): CacheHealthState {
   const maybeMeta = entry.meta ?? {};
   if (maybeMeta.inUse === true) {
@@ -348,7 +349,7 @@ function deriveEntryStatus(
     return "corrupt";
   }
 
-  const candidatePaths = candidatePathsForEntry(entry);
+  const candidatePaths = ownedSnapshotPath === undefined ? candidatePathsForEntry(entry) : [ownedSnapshotPath];
   const existingPaths = candidatePaths.filter(
     (candidate) => (entryPathExists && candidate === entry.path) || existsSync(candidate)
   );
@@ -495,7 +496,7 @@ function matchesSelector(entry: CacheEntry, selector: PreparedSelector | undefin
   return true;
 }
 
-async function artifactIndexEntries(config: CacheRegistryConfig): Promise<CacheEntry[]> {
+async function artifactIndexEntries(config: CacheRegistryConfig, now: number): Promise<CacheEntry[]> {
   const db = openDb(config);
   if (!db) {
     return [];
@@ -524,11 +525,13 @@ async function artifactIndexEntries(config: CacheRegistryConfig): Promise<CacheE
 
     return rows.map((row) => {
       const qualityFlags = parseStringArray(row.quality_flags_json);
-      const binaryJarPath = row.binary_jar_path === binarySnapshotPath(config.sqlitePath, row.artifact_id)
+      const snapshotPath = binarySnapshotPath(config.sqlitePath, row.artifact_id);
+      const ownsSnapshot = snapshotPath !== undefined && row.binary_jar_path === snapshotPath;
+      const binaryJarPath = ownsSnapshot
         ? row.original_binary_jar_path ?? row.binary_jar_path
         : row.binary_jar_path ?? undefined;
       const sourceJarPath = row.source_jar_path ?? undefined;
-      return {
+      const entry: CacheEntry = {
         cacheKind: "artifact-index",
         entryId: row.artifact_id,
         path: binaryJarPath ?? sourceJarPath ?? config.sqlitePath,
@@ -551,6 +554,10 @@ async function artifactIndexEntries(config: CacheRegistryConfig): Promise<CacheE
           inUse: false
         }
       };
+      // The original path identifies the artifact for display and selectors.
+      // Its snapshot is the file the cache serves, even if the original is gone.
+      entry.status = deriveEntryStatus(entry, config, now, { ownedSnapshotPath: ownsSnapshot ? snapshotPath : undefined });
+      return entry;
     });
   } finally {
     db.close();
@@ -780,6 +787,15 @@ export type CacheRegistryConfig = {
   sqliteMmapSize?: number;
   pathRuntimeInfo?: PathRuntimeInfo;
   workspaceContextCache?: WorkspaceContextCache;
+  /** Refresh live source-cache accounting after an explicit artifact or binary-remap delete. */
+  onArtifactStorageDeleted?: () => void;
+};
+
+type CacheDeleteResult = {
+  deletedEntries: number;
+  deletedBytes: number;
+  undeletedEntries: number;
+  warnings: string[];
 };
 
 export interface CacheRegistry {
@@ -805,12 +821,12 @@ export interface CacheRegistry {
     cacheKinds?: PublicCacheKind[];
     selector?: CacheSelector;
     executionMode: "preview" | "apply";
-  }): Promise<{ deletedEntries: number; deletedBytes: number; warnings: string[] }>;
+  }): Promise<CacheDeleteResult>;
   pruneEntries(input: {
     cacheKinds?: PublicCacheKind[];
     selector?: CacheSelector;
     executionMode: "preview" | "apply";
-  }): Promise<{ deletedEntries: number; deletedBytes: number; warnings: string[] }>;
+  }): Promise<CacheDeleteResult>;
 }
 
 export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry {
@@ -828,7 +844,7 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
     const entries = await Promise.all(
       selectedKinds.map((cacheKind) => {
         if (cacheKind === "artifact-index") {
-          return artifactIndexEntries(config);
+          return artifactIndexEntries(config, now);
         }
         if (cacheKind === "workspace") {
           return Promise.resolve(workspaceCacheEntries(workspaceCache));
@@ -841,9 +857,9 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
       .flat()
       .map((entry) => ({
         ...entry,
-        status: entry.cacheKind === "workspace"
+        status: entry.cacheKind === "workspace" || entry.cacheKind === "artifact-index"
           ? entry.status
-          : deriveEntryStatus(entry, config, now, entry.cacheKind !== "artifact-index")
+          : deriveEntryStatus(entry, config, now, { entryPathExists: true })
       }));
 
     return sortEntries(enriched.filter((entry) => matchesSelector(entry, preparedSelector, config.pathRuntimeInfo)));
@@ -907,9 +923,10 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
       const entries = await collectEntries(input.cacheKinds, input.selector);
       const selectedBytes = entries.reduce((total, entry) => total + entry.sizeBytes, 0);
       const warnings: string[] = [];
-      const failedEntries: CacheEntry[] = [];
+      const undeletedEntries: CacheEntry[] = [];
 
       if (input.executionMode === "apply") {
+        let artifactStorageDeleted = false;
         // Captured now, against the listing this call just made, rather than
         // re-read right before each unlink below: the identity has to describe
         // what THIS call selected, not whatever a concurrent resolve may have
@@ -930,14 +947,17 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
           for (const entry of entries) {
             if (entry.cacheKind === "artifact-index") {
               try {
-                db?.transaction(() => {
-                  db.prepare("DELETE FROM artifacts WHERE artifact_id = ?").run([entry.entryId]);
-                  removeBinarySnapshot(config.sqlitePath, entry.entryId);
-                })();
+                if (db) {
+                  db.transaction(() => {
+                    db.prepare("DELETE FROM artifacts WHERE artifact_id = ?").run([entry.entryId]);
+                    removeBinarySnapshot(config.sqlitePath, entry.entryId);
+                  })();
+                  artifactStorageDeleted = true;
+                }
               } catch (error) {
                 if (!(error instanceof BinarySnapshotRemovalBlockedError)) throw error;
                 warnings.push(`Could not delete artifact ${entry.entryId}. ${error.message}`);
-                failedEntries.push(entry);
+                undeletedEntries.push(entry);
               }
               continue;
             }
@@ -955,49 +975,37 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
               // the one this call listed. See discardCachedDownload's doc
               // comment in repo-downloader.ts for what the check does and does
               // not close.
-              const expectedIdentity = downloadIdentities.get(entry.path);
-              discardCachedDownload(entry.path, expectedIdentity);
-
-              // discardCachedDownload swallows a genuine unlink failure
-              // (EACCES, EBUSY, a locked file, ...) - documented there as an
-              // accepted limitation for its own best-effort callers. That is
-              // wrong for this explicit, user-facing delete/prune request:
-              // verify the postcondition instead of trusting the call's
-              // silence. The jar surviving is only a LEGITIMATE decline when
-              // the identity recorded beside it now genuinely differs from
-              // what this call captured at listing time - i.e. a concurrent
-              // resolve's replacement is sitting there, exactly the case
-              // discardCachedDownload itself declines for. A jar that is
-              // still present with no such change (or no readable identity at
-              // all) means the removal itself failed.
-              if (existsSync(entry.path)) {
-                const currentIdentity = await readDownloadEntryIdentity(entry.path);
-                const declinedForConcurrentReplacement =
-                  expectedIdentity !== undefined &&
-                  currentIdentity !== undefined &&
-                  currentIdentity.contentSha256 !== expectedIdentity.contentSha256;
-                if (!declinedForConcurrentReplacement) {
-                  warnings.push(`Could not delete cached download (it may be locked or read-only): ${entry.path}`);
-                  failedEntries.push(entry);
-                }
+              const outcome = discardCachedDownload(entry.path, downloadIdentities.get(entry.path));
+              if (outcome !== "removed") {
+                undeletedEntries.push(entry);
+                warnings.push(outcome === "replaced"
+                  ? `Kept cached download replaced during deletion: ${entry.path}`
+                  : `Could not delete cached download (it may be locked or read-only): ${entry.path}`);
               }
               continue;
             }
             if (existsSync(entry.path)) {
+              if (entry.cacheKind === "decompiled-source") {
+                await deleteDecompiledFile(config.cacheDir, entry.path);
+                continue;
+              }
               // Only binary-remap inventory can return directories as entries;
               // other file-backed kinds keep their existing file-only contract.
               await rm(entry.path, { recursive: entry.cacheKind === "binary-remap", force: true });
+              if (entry.cacheKind === "binary-remap") artifactStorageDeleted = true;
             }
           }
         } finally {
           db?.close();
+          if (artifactStorageDeleted) config.onArtifactStorageDeleted?.();
         }
       }
 
-      const failedBytes = failedEntries.reduce((total, entry) => total + entry.sizeBytes, 0);
+      const undeletedBytes = undeletedEntries.reduce((total, entry) => total + entry.sizeBytes, 0);
       return {
-        deletedEntries: entries.length - failedEntries.length,
-        deletedBytes: selectedBytes - failedBytes,
+        deletedEntries: entries.length - undeletedEntries.length,
+        deletedBytes: selectedBytes - undeletedBytes,
+        undeletedEntries: undeletedEntries.length,
         warnings
       };
     },
