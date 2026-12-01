@@ -187,7 +187,7 @@ test("resolveVersionJar succeeds when SHA-1 matches", async () => {
   assert.ok(existsSync(result.jarPath));
 });
 
-test("resolveVersionJar throws on SHA-1 mismatch and deletes file", async () => {
+test("resolveVersionJar rejects a SHA-1 mismatch without publishing a JAR", async () => {
   const root = await mkdtemp(join(tmpdir(), "vs-sha1-bad-"));
   const jarBytes = Buffer.from("fake-jar-content");
   const config = buildTestConfig(root);
@@ -202,6 +202,8 @@ test("resolveVersionJar throws on SHA-1 mismatch and deletes file", async () => 
     assert.ok(err.details?.expected);
     assert.ok(err.details?.actual);
   }
+  const destination = defaultDownloadPath(config.cacheDir, "https://piston-data.mojang.com/v1/objects/client.jar");
+  assert.equal(existsSync(destination), false);
 });
 
 test("resolveVersionJar skips SHA-1 check when sha1 is absent", async () => {

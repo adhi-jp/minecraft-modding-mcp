@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -146,6 +147,25 @@ test("downloadToCache discards a checksum mismatch without overwriting or retryi
   assert.equal(result.path, undefined);
   assert.equal(requests, 1);
   assert.equal(await readFile(destination, "utf8"), "prior bytes");
+  assert.deepEqual(await readdir(root), ["checked.jar"]);
+});
+
+test("downloadToCache checks SHA-1 before publishing the response", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "downloader-invalid-sha1-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = join(root, "checked.jar");
+  const expected = "verified fixture bytes";
+  const delivered = "other fixture bytes";
+  await writeFile(destination, expected);
+
+  const result = await downloadToCache("https://repo.example.com/checked.jar", destination, {
+    fetchFn: async () => new Response(delivered),
+    expectedSha1: createHash("sha1").update(expected).digest("hex")
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.actualSha1, createHash("sha1").update(delivered).digest("hex"));
+  assert.equal(await readFile(destination, "utf8"), expected);
   assert.deepEqual(await readdir(root), ["checked.jar"]);
 });
 

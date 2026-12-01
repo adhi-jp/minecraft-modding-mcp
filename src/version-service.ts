@@ -1,10 +1,9 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
-import { computeFileSha1 } from "./hash.js";
 import { defaultDownloadPath, downloadToCache } from "./repo-downloader.js";
 import type { Config } from "./types.js";
 
@@ -401,9 +400,22 @@ export class VersionService {
       retries: this.config.fetchRetries,
       timeoutMs: this.config.fetchTimeoutMs,
       timeoutSetting: "MCP_FETCH_TIMEOUT_MS",
-      fetchFn: this.fetchFn
+      fetchFn: this.fetchFn,
+      expectedSha1: opts.sha1 || undefined
     });
 
+    if (downloaded.actualSha1 !== undefined) {
+      throw createError({
+        code: ERROR_CODES.REPO_FETCH_FAILED,
+        message: `SHA-1 mismatch for downloaded ${opts.label === "server" ? "server jar" : "jar"} of version "${opts.version}".`,
+        details: {
+          version: opts.version,
+          url: opts.url,
+          expected: opts.sha1,
+          actual: downloaded.actualSha1
+        }
+      });
+    }
     if (!downloaded.ok || !downloaded.path) {
       throw createError({
         code: ERROR_CODES.REPO_FETCH_FAILED,
@@ -414,23 +426,6 @@ export class VersionService {
           statusCode: downloaded.statusCode
         }
       });
-    }
-
-    if (opts.sha1) {
-      const actualSha1 = await computeFileSha1(downloaded.path);
-      if (actualSha1 !== opts.sha1) {
-        await unlink(downloaded.path).catch(() => {});
-        throw createError({
-          code: ERROR_CODES.REPO_FETCH_FAILED,
-          message: `SHA-1 mismatch for downloaded ${opts.label === "server" ? "server jar" : "jar"} of version "${opts.version}".`,
-          details: {
-            version: opts.version,
-            url: opts.url,
-            expected: opts.sha1,
-            actual: actualSha1
-          }
-        });
-      }
     }
 
     return downloaded.path;

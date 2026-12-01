@@ -343,7 +343,7 @@ Diff one class between two Minecraft versions: the constructors, methods and fie
 
 ### `registry-read`
 
-Read a Minecraft version's generated registries (`minecraft:block`, `minecraft:item`, …): their names and entry counts, and with `withData` their entries. Read-only. Heavy, like `symbol-trace` and `get-registry-data`. The first read of a version downloads its server jar and runs the game's data generator (needs `java`); the result is cached under `MCP_CACHE_DIR`.
+Read a Minecraft version's generated registries (`minecraft:block`, `minecraft:item`, …): their names and entry counts, and with `withData` their entries. Read-only. Heavy, like `symbol-trace` and `get-registry-data`. The first read of a version downloads its server jar and runs the game's data generator (needs `java`); the result is cached under `MCP_CACHE_DIR`. Newly downloaded Minecraft client and server JARs are verified against the version metadata’s SHA-1 when it supplies one, before the download is published to the cache.
 
 - Inputs: `version`, `registry` (one registry, such as `block` or `minecraft:block`; default all), `withData` (default `false`), `limit` (entries per registry with `withData`, an integer of at least 1; default all).
 - Result: `registries: [{ name, entryCount, default?, entries? }]` (one element when `registry` is given), `version`. `entries` keeps the game's `{ "<id>": { "protocol_id": <n> } }` objects; `entries` and `default` (the registry's default entry, when it has one) come only with `withData: true`.

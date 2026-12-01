@@ -16,6 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
+import { computeFileSha1 } from "./hash.js";
 
 /**
  * Identity versus freshness.
@@ -51,8 +52,10 @@ export interface DownloadResult {
    * observe it.
    */
   notModified?: boolean;
-  /** True when a nonempty response failed SHA-256 verification. No bytes were published. */
+  /** True when a nonempty response failed checksum verification. No bytes were published. */
   checksumMismatch?: boolean;
+  /** The temporary file's digest when it failed verification against an upstream SHA-1. */
+  actualSha1?: string;
   etag?: string;
   lastModified?: string;
   contentLength?: number;
@@ -89,6 +92,8 @@ interface DownloadOptions {
   maxBytes?: number;
   /** Verify the temporary file against this SHA-256 before replacing the cache entry. */
   expectedSha256?: string;
+  /** Verify the temporary file against the SHA-1 declared in Mojang version metadata. */
+  expectedSha1?: string;
 }
 
 /**
@@ -1116,7 +1121,7 @@ function cachedByteCount(filePath: string): number {
 export async function resolveCachedDownload(
   url: string,
   destinationPath: string,
-  options: Omit<DownloadOptions, "requestHeaders" | "expectedSha256"> & { freshness: CacheFreshness }
+  options: Omit<DownloadOptions, "requestHeaders" | "expectedSha256" | "expectedSha1"> & { freshness: CacheFreshness }
 ): Promise<CachedDownloadResult> {
   requireHttpUrl(url);
 
@@ -1561,9 +1566,14 @@ export async function downloadToCache(
         }
 
         const contentLength = statSync(tempPath).size;
-        const checksumMismatch = contentLength > 0 &&
+        const actualSha1 = contentLength > 0 && opts.expectedSha1 !== undefined
+          ? await computeFileSha1(tempPath)
+          : undefined;
+        const sha1Mismatch = actualSha1 !== undefined && actualSha1 !== opts.expectedSha1;
+        const sha256Mismatch = contentLength > 0 &&
           opts.expectedSha256 !== undefined &&
           (await digestFile(tempPath)).contentSha256 !== opts.expectedSha256;
+        const checksumMismatch = sha1Mismatch || sha256Mismatch;
 
         // Preserve any existing cache entry when an empty body or a checksum
         // mismatch makes the response unusable.
@@ -1579,7 +1589,8 @@ export async function downloadToCache(
             etag: response.headers.get("etag") ?? undefined,
             lastModified: response.headers.get("last-modified") ?? undefined,
             contentLength,
-            ...(checksumMismatch ? { checksumMismatch: true } : {})
+            ...(checksumMismatch ? { checksumMismatch: true } : {}),
+            ...(sha1Mismatch ? { actualSha1 } : {})
           };
         }
 
