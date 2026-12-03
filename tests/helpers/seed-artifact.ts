@@ -21,6 +21,8 @@ export type ArtifactSeed = {
     line: number;
   }>;
   version?: string;
+  /** The Maven coordinate a coordinate or dependency target records. */
+  coordinate?: string;
   sourceJarPath?: string;
   binaryJarPath?: string;
   provenance?: Record<string, unknown>;
@@ -40,6 +42,7 @@ export function seedIndexedArtifact(service: unknown, input: ArtifactSeed): void
         isDecompiled: boolean;
         timestamp: string;
         version?: string;
+        coordinate?: string;
         sourceJarPath?: string;
         binaryJarPath?: string;
         provenance?: Record<string, unknown>;
@@ -60,6 +63,7 @@ export function seedIndexedArtifact(service: unknown, input: ArtifactSeed): void
     artifactId: input.artifactId,
     origin: input.origin,
     version: input.version,
+    coordinate: input.coordinate,
     sourceJarPath: input.sourceJarPath,
     binaryJarPath: input.binaryJarPath,
     requestedMapping: input.requestedMapping,

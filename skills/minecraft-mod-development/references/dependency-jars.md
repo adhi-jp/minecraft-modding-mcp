@@ -75,7 +75,13 @@ NeoForge, or another mod or library dependency.
   in `meta.nextActions`. Pick the entry whose target and reason match the
   intended module, resolve it, and query the returned `artifactId` instead of
   guessing.
-- `source-search` on a shell finds only the shell's own classes.
+- `source-search` on a shell finds only the shell's own classes. To search
+  Fabric API source, search one module through a per-module `dependency`
+  target. The umbrella's warning lists the bundled module names when the
+  umbrella came from a `dependency` or `coordinate` target (not a `jar`
+  target, nor with `DEPENDENCY_TARGET_OFF=1`), and a `template: true` call
+  for the module search comes only with a `dependency` target that gives
+  `projectPath` and no `dependencyVersion`.
 - A per-module `dependency` target (`group: "net.fabricmc.fabric-api"`,
   `name: "<module>"`) that gives only `projectPath` resolves only when that
   module's version is found locally; an explicit `dependencyVersion` is used

@@ -10,7 +10,9 @@
  *    seedIndexedArtifact: a Mojang-named artifact, an obfuscated one, one
  *    without a version, one for a version without client mappings, one of an
  *    unobfuscated Minecraft runtime (26.2, stored as obfuscated, reported as
- *    mojang), two Jar-in-Jar shells, one with generic type names in its
+ *    mojang), four Jar-in-Jar shells (two without a coordinate, the Fabric
+ *    API umbrella by its coordinate, and another coordinate's shell bundling
+ *    Fabric API modules), one with generic type names in its
  *    source, one whose source holds a literal "|", one whose literal scan
  *    exceeds the scan byte budget, and one
  *    whose index candidates overflow the indexed search's window;
@@ -248,6 +250,30 @@ const SHELL_WITH_OWN_CLASS: ArtifactSeed = {
   symbols: [levelSymbol]
 };
 
+/** Nested jar entries as the Fabric API umbrella stores them: a module name, its version, and ".jar". */
+const FABRIC_MODULE_JARS = [
+  "META-INF/jars/fabric-api-base-2.0.6+fcdff87f5d.jar",
+  "META-INF/jars/fabric-lifecycle-events-v1-4.1.9+ffef5f675d.jar",
+  "META-INF/jars/fabric-loot-api-v3-4.0.8+4068fd645d.jar",
+  "META-INF/jars/fabric-renderer-indigo-9.1.23+b9d63e335d.jar"
+];
+
+/** The Fabric API umbrella, a shell told apart by the coordinate it was resolved through. */
+const FABRIC_UMBRELLA_ARTIFACT: ArtifactSeed = {
+  ...SHELL_ARTIFACT,
+  artifactId: "search-fabric-api-umbrella",
+  coordinate: "net.fabricmc.fabric-api:fabric-api:0.161.0+26.3",
+  provenance: { nestedJars: FABRIC_MODULE_JARS }
+};
+
+/** A shell of another coordinate that bundles two Fabric API modules. */
+const OTHER_COORDINATE_SHELL: ArtifactSeed = {
+  ...SHELL_ARTIFACT,
+  artifactId: "search-other-coordinate-shell",
+  coordinate: "com.example:bundled-mod:1.0.0",
+  provenance: { nestedJars: FABRIC_MODULE_JARS.slice(0, 2) }
+};
+
 /** Three files holding the token, each larger than half the 1024-byte scan budget. */
 const BUDGET_ARTIFACT: ArtifactSeed = {
   artifactId: "search-budget",
@@ -426,6 +452,8 @@ before(async () => {
     PIPE_ARTIFACT,
     SHELL_ARTIFACT,
     SHELL_WITH_OWN_CLASS,
+    FABRIC_UMBRELLA_ARTIFACT,
+    OTHER_COORDINATE_SHELL,
     BUDGET_ARTIFACT,
     SYMBOL_WINDOW_ARTIFACT,
     LINES_ARTIFACT,
@@ -1166,6 +1194,138 @@ test("the Jar-in-Jar shell warning names the catalog tools", async () => {
   assert.equal(missing.envelope.result!.status, "unavailable");
   const plain = await search({ target: artifactTarget(OBFUSCATED_ARTIFACT.artifactId), query: "Missing" });
   assert.equal(plain.envelope.result!.status, "not_found", "an artifact that is no shell stays not_found");
+});
+
+test("a search of the Fabric API umbrella lists its modules and, for a project's umbrella, offers the same search on one module", async () => {
+  const request = { target: artifactTarget(FABRIC_UMBRELLA_ARTIFACT.artifactId), query: "START_CLIENT_TICK", intent: "text" };
+  const legacy = (await eightX("search-class-source", legacyRequest(request))).envelope;
+  const serviceWarning = (legacy.meta.warnings as string[]).find((warning) => warning.includes("Jar-in-Jar shell"));
+  assert.ok(serviceWarning?.includes("find-class"), "positive control: the service names the 8.x tools");
+  assert.ok(
+    serviceWarning!.endsWith(
+      "Use find-class on this artifact to find a class by name; get-class-source and get-class-members read a found class " +
+        "from its nested jar, and the artifactId that get-class-source then returns covers that one nested jar only."
+    ),
+    serviceWarning
+  );
+  for (const catalogOnly of ["source-read", "items[]"]) {
+    assert.equal(serviceWarning!.includes(catalogOnly), false, `the 8.x text names no ${catalogOnly}: ${serviceWarning}`);
+  }
+
+  const { envelope } = await search(request);
+  assert.equal(envelope.result!.status, "unavailable", "the umbrella's own index holds none of its modules' classes");
+  assert.deepEqual(messages(envelope), [translateToolNamesInText(serviceWarning, "source-search")]);
+  const [warning] = messages(envelope);
+  assert.ok(warning!.startsWith("This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes"), warning);
+  assert.ok(
+    warning!.includes(
+      'It is the Fabric API umbrella: search one bundled module instead, through a dependency target with group ' +
+        '"net.fabricmc.fabric-api", name set to the module, and the same projectPath.'
+    ),
+    warning
+  );
+  assert.ok(
+    warning!.includes(
+      "Its 4 bundled modules: fabric-api-base, fabric-lifecycle-events-v1, fabric-loot-api-v3, fabric-renderer-indigo."
+    ),
+    `every module, named without its path, version and ".jar": ${warning}`
+  );
+  assert.ok(
+    warning!.endsWith(
+      "Use class-find on this artifact to find a class by name; source-read and member-list read a found class " +
+        "from its nested jar, and the artifactId that source-read then returns covers that one nested jar only."
+    ),
+    warning
+  );
+  assert.equal(warning!.includes("META-INF/jars/"), false, "the modules are listed by name, not by entry path");
+  assert.equal(envelope.meta.nextActions, undefined, "an artifact target names no project to read the module's version from");
+
+  // Reached through a dependency target, the umbrella is the one the target resolves to.
+  const resolvedTargets: Array<Record<string, any>> = [];
+  const services = {
+    resolveArtifact: async (input: Record<string, any>) => {
+      resolvedTargets.push(input.target);
+      assert.equal(input.target.kind, "dependency");
+      return {
+        artifactId: FABRIC_UMBRELLA_ARTIFACT.artifactId,
+        origin: "local-jar",
+        isDecompiled: false,
+        requestedMapping: "obfuscated",
+        mappingApplied: "obfuscated",
+        provenance: { target: input.target, resolvedAt: "", resolvedFrom: { origin: "local-jar" }, transformChain: [] },
+        qualityFlags: ["shell-jar"],
+        artifactContents: { sourceKind: "source-jar", indexedContentKinds: [], resourcesIncluded: false, sourceCoverage: "full" },
+        warnings: []
+      };
+    },
+    searchClassSource: (input: Parameters<CatalogServices["searchClassSource"]>[0]) => searchService(input)
+  } as unknown as CatalogServices;
+  const runtime: CatalogRuntime = {
+    heavyGate: heavyToolExecutionGate,
+    isHeavy: () => false,
+    recordToolCall: () => {},
+    sqlitePath: process.env.MCP_SQLITE_PATH!,
+    services,
+    config: {} as CatalogRuntime["config"]
+  };
+  const run = async (target: Record<string, unknown>) =>
+    JSON.parse(((await runCatalogTool(spec, { ...request, target }, runtime)).content[0] as { text: string }).text) as Envelope;
+
+  const umbrella = { kind: "dependency", group: "net.fabricmc.fabric-api", name: "fabric-api", projectPath: "/workspace/fabric-mod" };
+  const viaProject = await run(umbrella);
+  assert.equal(viaProject.result!.status, "unavailable");
+  assert.deepEqual(viaProject.meta.nextActions, [{
+    tool: "source-search",
+    params: {
+      target: { ...umbrella, name: "<fabric-module>" },
+      query: "START_CLIENT_TICK",
+      intent: "text",
+      match: "prefix",
+      queryMode: "auto",
+      limit: 20,
+      detail: "standard"
+    },
+    reason: "Replace <fabric-module> with one of the bundled modules the warning lists.",
+    template: true
+  }]);
+
+  // A dependencyVersion names the umbrella's release, which projectPath alone may not resolve a module to.
+  for (const target of [
+    { kind: "dependency", group: "net.fabricmc.fabric-api", name: "fabric-api", dependencyVersion: "0.161.0+26.3" },
+    { ...umbrella, dependencyVersion: "0.161.0+26.3" }
+  ]) {
+    const reply = await run(target);
+    assert.equal(reply.result!.status, "unavailable", JSON.stringify(target));
+    assert.ok(messages(reply)[0]!.includes("Its 4 bundled modules:"), "positive control: the warning still names the route");
+    assert.equal(reply.meta.nextActions, undefined, JSON.stringify(target));
+  }
+  assert.equal(resolvedTargets.length, 3, "positive control: every dependency request resolved its target");
+});
+
+test("a shell other than the Fabric API umbrella keeps the generic warning and offers no module search", async () => {
+  const other = await search({ target: artifactTarget(OTHER_COORDINATE_SHELL.artifactId), query: "Level", intent: "text" });
+  assert.equal(other.envelope.result!.status, "unavailable");
+  assert.deepEqual(messages(other.envelope), [
+    "This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them. " +
+      'It bundles "META-INF/jars/fabric-api-base-2.0.6+fcdff87f5d.jar", "META-INF/jars/fabric-lifecycle-events-v1-4.1.9+ffef5f675d.jar". ' +
+      "Use class-find on this artifact to search the bundled class inventories; source-read and member-list read a found class " +
+      "from its nested jar, and the artifactId that source-read then returns covers that one nested jar only."
+  ], "Fabric API modules bundled under another coordinate do not make the shell the umbrella");
+  assert.equal(other.envelope.meta.nextActions, undefined);
+
+  // Where dependency targets are disabled, the umbrella's modules have no target to search them through.
+  const previous = process.env.DEPENDENCY_TARGET_OFF;
+  process.env.DEPENDENCY_TARGET_OFF = "1";
+  try {
+    const disabled = await search({ target: artifactTarget(FABRIC_UMBRELLA_ARTIFACT.artifactId), query: "Level", intent: "text" });
+    assert.equal(disabled.envelope.result!.status, "unavailable");
+    assert.match(messages(disabled.envelope)[0]!, / It bundles 4 jars, including "META-INF\/jars\/fabric-api-base-2\.0\.6\+fcdff87f5d\.jar"/);
+    assert.equal(messages(disabled.envelope)[0]!.includes("Fabric API umbrella"), false);
+    assert.equal(disabled.envelope.meta.nextActions, undefined);
+  } finally {
+    if (previous === undefined) delete process.env.DEPENDENCY_TARGET_OFF;
+    else process.env.DEPENDENCY_TARGET_OFF = previous;
+  }
 });
 
 test("source-search fails like search-class-source on an unknown artifact and an invalid regular expression", async () => {

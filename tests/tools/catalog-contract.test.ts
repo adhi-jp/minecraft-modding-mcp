@@ -276,8 +276,13 @@ test("the shared target description lists each kind's fields and names the Fabri
   assert.match(withDependency, /^version:version,projectPath\?,scope\?; jar:jarPath; dependency:/, "kinds in order, ? marks an optional field");
   assert.match(
     withDependency,
-    /dependency:group,name,dependencyVersion\|projectPath \(Fabric API: net\.fabricmc\.fabric-api,fabric-api\)/,
+    /dependency:group,name,dependencyVersion\|projectPath \(Fabric API: net\.fabricmc\.fabric-api,fabric-api; /,
     "the dependency kind names the Fabric API umbrella artifact"
+  );
+  assert.match(
+    withDependency,
+    /source-search needs one module as name, e\.g\. fabric-lifecycle-events-v1\)/,
+    "the dependency kind says that source-search takes one Fabric API module, not the umbrella"
   );
   assert.match(withDependency, /\. No others\.$/, "the description says no other field is taken");
   const withoutDependency = targetSchema(["version", "workspace"], { version: [] }).description ?? "";

@@ -7,6 +7,7 @@ import {
 } from "../../entry-tools/inspect-minecraft/internal.js";
 import {
   compileSearchRegex,
+  FABRIC_API_GROUP,
   MAX_REGEX_QUERY_LENGTH,
   type SearchClassSourceRequest,
   type SearchHitWithMatches
@@ -47,10 +48,8 @@ const sourceSearchInput = z
     query: nonEmptyString.describe(
       `Regex: max ${MAX_REGEX_QUERY_LENGTH} chars. Search member names: decompiled declarations add final and annotations.`
     ),
-    intent: z
-      .enum(["symbol", "text", "path"])
-      .default("symbol")
-      .describe("symbol: declarations by name; text: file contents; path: file paths."),
+    // The tool description says what each intent searches.
+    intent: z.enum(["symbol", "text", "path"]).default("symbol"),
     match: z
       .enum(["exact", "prefix", "contains", "regex"])
       .default("prefix")
@@ -138,12 +137,24 @@ const UNTRANSLATED_QUERY_SENTENCES: ReadonlySet<string> = new Set([
 const SAME_NAMESPACE_NOISE: ReadonlySet<string> = new Set(["search-query-not-qualified", "search-query-intent"]);
 
 /**
+ * The service's warning for the Fabric API umbrella, a Jar-in-Jar shell: it
+ * lists the bundled modules, each of which a dependency target searches.
+ */
+const FABRIC_UMBRELLA_SENTENCE =
+  /^This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them\. It is the Fabric API umbrella: search one bundled module instead, through a dependency target with group "net\.fabricmc\.fabric-api", name set to the module, and the same projectPath\. Its \d+ bundled modules: [\s\S]*?\. Use find-class on this artifact to find a class by name; get-class-source and get-class-members read a found class from its nested jar, and the artifactId that get-class-source then returns covers that one nested jar only\.$/;
+
+/**
  * The service's warning that the artifact is a Jar-in-Jar shell, whose own
  * index holds none of the classes it bundles: a search of it without hits has
- * not shown that a class is absent.
+ * not shown that a class is absent. The Fabric API umbrella gets its own form.
  */
-const SHELL_JAR_SENTENCE =
+const GENERIC_SHELL_SENTENCE =
   /^This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them\.(?: It bundles [\s\S]*?\.)? Use find-class on this artifact to search the bundled class inventories; get-class-source and get-class-members read a found class from its nested jar, and the artifactId that get-class-source then returns covers that one nested jar only\.$/;
+
+/** Whether `warning` is the service's Jar-in-Jar shell warning, in either form. */
+function isShellJarWarning(warning: string): boolean {
+  return GENERIC_SHELL_SENTENCE.test(warning) || FABRIC_UMBRELLA_SENTENCE.test(warning);
+}
 
 /**
  * The service sentences that report an incomplete search, with the limit
@@ -200,7 +211,7 @@ function searchStatus(
   if (truncation.length > 0) return "partial";
   if (output.hits.length > 0) return "ok";
   const warnings = output.warnings ?? [];
-  if (warnings.some((warning) => SHELL_JAR_SENTENCE.test(warning))) return "unavailable";
+  if (warnings.some((warning) => isShellJarWarning(warning))) return "unavailable";
   const untranslated =
     input.intent === "symbol" &&
     !sameNamespace &&
@@ -292,8 +303,10 @@ const UNMATCHED_SCOPE_SENTENCE = / matches no indexed file path, so no file was 
 
 /**
  * The one follow-up call of a reply: the next page while one exists;
- * otherwise, on a miss, try usable pipe alternatives as a regular expression
- * or retry an indexed text query with separators as a literal scan.
+ * otherwise, on a miss, the same search on one module of a Fabric API
+ * umbrella named by projectPath (a template), or try usable pipe
+ * alternatives as a regular expression, or retry an indexed text query with
+ * separators as a literal scan.
  */
 function followUp(
   input: SourceSearchInput,
@@ -324,11 +337,32 @@ function followUp(
       reason: "Read the next page of hits."
     };
   }
+  // A module's version is read from the same project as the umbrella's only
+  // when the request named the umbrella by projectPath alone; any other
+  // request could reach another Fabric API release, so it gets the warning only.
+  const target = input.target as CatalogTarget;
+  if (
+    output.hits.length === 0 &&
+    target.kind === "dependency" &&
+    target.projectPath !== undefined &&
+    target.dependencyVersion === undefined &&
+    (output.warnings ?? []).some((warning) => FABRIC_UMBRELLA_SENTENCE.test(warning))
+  ) {
+    return {
+      tool: "source-search",
+      params: {
+        ...sameSearch,
+        target: { kind: "dependency", group: FABRIC_API_GROUP, name: "<fabric-module>", projectPath: target.projectPath }
+      },
+      template: true,
+      reason: "Replace <fabric-module> with one of the bundled modules the warning lists."
+    };
+  }
   // A scope that matches no indexed path searches no file in any mode, and a
   // shell's own index holds none of its bundled classes, so neither retry below
   // can find a hit.
   if (output.hits.length > 0 || (output.warnings ?? []).some(
-    (warning) => UNMATCHED_SCOPE_SENTENCE.test(warning) || SHELL_JAR_SENTENCE.test(warning)
+    (warning) => UNMATCHED_SCOPE_SENTENCE.test(warning) || isShellJarWarning(warning)
   )) return undefined;
   const regexQuery = pipeSearchedLiterally(input) && !hasQualifiedSymbolAlternative(input)
     ? pipeQueryAsRegex(input.query)

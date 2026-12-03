@@ -125,10 +125,12 @@ function describeTargetKinds(
       // One of dependencyVersion and projectPath is required. The Fabric API
       // umbrella artifact is named because agents otherwise unpack its jars by
       // hand; class-find, source-read and member-list on it reach the nested
-      // module jars.
+      // module jars. Its own index holds none of their source, so
+      // source-search takes one module as the name instead.
       const rest = optional.filter((field) => field !== "dependencyVersion" && field !== "projectPath");
       const fields = [...required, "dependencyVersion|projectPath", ...rest.map((field) => `${field}?`)].join(",");
-      return `dependency:${fields} (Fabric API: net.fabricmc.fabric-api,fabric-api)`;
+      return `dependency:${fields} (Fabric API: net.fabricmc.fabric-api,fabric-api; ` +
+        "source-search needs one module as name, e.g. fabric-lifecycle-events-v1)";
     }
     return `${kind}:${[...required, ...optional.map((field) => `${field}?`)].join(",")}`;
   });

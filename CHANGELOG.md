@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed
+
+- `source-search` on the Fabric API umbrella (`net.fabricmc.fabric-api:fabric-api`, a Jar-in-Jar shell whose own index holds none of its modules' source) now says how to search instead. Its warning names a per-module `dependency` target (the same group, the module as `name`, the same `projectPath`) and lists every bundled module, such as `fabric-lifecycle-events-v1`; for a `dependency` target with `projectPath` and no `dependencyVersion`, `meta.nextActions` also offers the same search on `<fabric-module>` as a template. The `target` description in `tools/list` says that `source-search` takes one module as `name`. Before, the warning offered only `class-find`, which cannot search text: in a recorded session all five text searches of the umbrella ended `unavailable`, and agents unpacked module jars by hand. The umbrella read through a `jar` target, other Jar-in-Jar shells, and a server with `DEPENDENCY_TARGET_OFF=1` keep the previous warning. To stay within the per-tool size limit of `tools/list`, the `intent` parameter of `source-search` no longer repeats what the tool description already says about each intent.
+
 ### Fixed
 
 - `meta.durationMs` is now measured with a monotonic clock. It was the difference of two wall-clock readings, so a step of the system clock during a call made it too short or negative: on WSL2, whose clock can step back about half a second every 30 seconds, a reply carried `durationMs: -527`. The 8.x aliases measure their `meta.durationMs` the same way now.
