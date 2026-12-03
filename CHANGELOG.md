@@ -11,6 +11,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 - `meta.durationMs` is now measured with a monotonic clock. It was the difference of two wall-clock readings, so a step of the system clock during a call made it too short or negative: on WSL2, whose clock can step back about half a second every 30 seconds, a reply carried `durationMs: -527`. The 8.x aliases measure their `meta.durationMs` the same way now.
 
+### Performance
+
+- When a repository answers 404 or 410 for a sources jar, the server no longer asks it again for that jar for about six hours; before, it asked again after five minutes. Every other remembered answer, a 403 or a 404 for a binary jar, still expires after five minutes, since a 403 can be a temporary restriction and a new release's binary may not have reached the repository yet. The Fabric API umbrella publishes no Java sources, so a `dependency` target on it asked three of the default repositories again after any pause of more than five minutes: in a recorded session such calls took 1.2 to 1.8 seconds, and in one server process a call after a pause of 5 minutes 50 seconds took 5.8 seconds before this change and 8 ms after it. The records still live in memory only, so a restart clears them.
+
 ## [9.0.0-rc.2] - 2026-12-03
 
 ### Changed

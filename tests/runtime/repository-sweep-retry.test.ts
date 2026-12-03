@@ -67,12 +67,12 @@ test("resolveCachedDownload(immutable) answers a second call from the remembered
   assert.deepEqual(second, first, "the remembered answer must be the answer that was recorded");
 });
 
-test("resolveCachedDownload(immutable) asks again once the remembered 404 has expired", async (t) => {
+test("resolveCachedDownload(immutable) asks again once the remembered 403 has expired", async (t) => {
   isolateRememberedRejections();
   const root = await mkdtemp(join(tmpdir(), "remembered-rejection-expiry-"));
   const url = "https://repo.example.test/com/example/late/1.0.0/late-1.0.0-sources.jar";
   const destination = join(root, "late-sources.jar");
-  const { fetchFn, urls } = countingFetch(() => new Response("not found", { status: 404 }));
+  const { fetchFn, urls } = countingFetch(() => new Response("forbidden", { status: 403 }));
 
   // Only Date is mocked: the abort timer inside the transfer stays real.
   t.mock.timers.enable({ apis: ["Date"] });
@@ -91,7 +91,7 @@ test("resolveCachedDownload(immutable) asks again once the remembered 404 has ex
   });
   assert.equal(urls.length, 1, "inside the window the record answers");
 
-  // Past the five-minute window the module documents.
+  // A 403 can be a temporary access restriction, so it keeps the five-minute window.
   t.mock.timers.tick(5 * 60_000 + 1);
 
   await resolveCachedDownload(url, destination, {
@@ -101,6 +101,58 @@ test("resolveCachedDownload(immutable) asks again once the remembered 404 has ex
     fetchFn
   });
   assert.equal(urls.length, 2, "an expired record must not keep answering");
+});
+
+for (const status of [404, 410]) {
+  test(`resolveCachedDownload(immutable) keeps answering a remembered ${status} for a sources jar after five minutes and asks again after six hours`, async (t) => {
+    isolateRememberedRejections();
+    const root = await mkdtemp(join(tmpdir(), `remembered-rejection-${status}-expiry-`));
+    const url = "https://repo.example.test/com/example/gone/1.0.0/gone-1.0.0-sources.jar";
+    const destination = join(root, "gone-sources.jar");
+    const { fetchFn, urls } = countingFetch(() => new Response("gone", { status }));
+    const options = { freshness: "immutable", retries: 0, timeoutMs: 1_000, fetchFn } as const;
+    const sixHoursMs = 6 * 60 * 60_000;
+
+    // Only Date is mocked: the abort timer inside the transfer stays real.
+    t.mock.timers.enable({ apis: ["Date"] });
+
+    await resolveCachedDownload(url, destination, options);
+
+    t.mock.timers.tick(5 * 60_000 + 1);
+    await resolveCachedDownload(url, destination, options);
+    assert.equal(urls.length, 1, `a ${status} must still be answered from the record after five minutes`);
+
+    // One millisecond short of six hours since the record was made.
+    t.mock.timers.tick(sixHoursMs - (5 * 60_000 + 1) - 1);
+    await resolveCachedDownload(url, destination, options);
+    assert.equal(urls.length, 1, `a ${status} must still be answered from the record just inside six hours`);
+
+    t.mock.timers.tick(2);
+    await resolveCachedDownload(url, destination, options);
+    assert.equal(urls.length, 2, `a ${status} record must expire after six hours`);
+  });
+}
+
+test("resolveCachedDownload(immutable) asks again once a remembered 404 for a binary jar is five minutes old", async (t) => {
+  isolateRememberedRejections();
+  const root = await mkdtemp(join(tmpdir(), "remembered-rejection-binary-expiry-"));
+  const url = "https://repo.example.test/com/example/late/1.0.0/late-1.0.0.jar";
+  const destination = join(root, "late.jar");
+  const { fetchFn, urls } = countingFetch(() => new Response("not found", { status: 404 }));
+  const options = { freshness: "immutable", retries: 0, timeoutMs: 1_000, fetchFn } as const;
+
+  // Only Date is mocked: the abort timer inside the transfer stays real.
+  t.mock.timers.enable({ apis: ["Date"] });
+
+  await resolveCachedDownload(url, destination, options);
+  await resolveCachedDownload(url, destination, options);
+  assert.equal(urls.length, 1, "inside the window the record answers");
+
+  // A binary jar that is not published yet (a repository sync delay) appears
+  // within minutes, so only a sources jar's absence is held for hours.
+  t.mock.timers.tick(5 * 60_000 + 1);
+  await resolveCachedDownload(url, destination, options);
+  assert.equal(urls.length, 2, "a binary jar's 404 must not be held for six hours");
 });
 
 test("resolveCachedDownload(immutable) never remembers a repository that answered 5xx", async () => {

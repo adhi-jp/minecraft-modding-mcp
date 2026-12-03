@@ -211,10 +211,17 @@ export function isDefinitiveRejection(statusCode: number | undefined): boolean {
  * so a passing fault costs one extra request on the next call rather than
  * locking the artifact out of reach.
  *
- * The window bounds even the eligible ones. Records live in memory only, so the
- * whole set dies with the process, and an artifact published after its rejection
- * was recorded is reachable again once the record expires.
+ * The window bounds even the eligible ones, and it depends on what was asked
+ * for. A 404 or 410 for a sources jar says the file is not there, and a release
+ * coordinate that never published sources rarely starts to, so it is remembered
+ * for six hours: a long-lived session otherwise re-pays the whole sweep after
+ * every short pause. Every other answer keeps five minutes. A binary jar that
+ * 404s may simply not have reached the repository yet (a sync delay), and a 403
+ * can be a temporary access restriction that later lifts. Records live in
+ * memory only, so the whole set dies with the process, and an artifact published
+ * after its rejection was recorded is reachable again once the record expires.
  */
+const REMEMBERED_SOURCES_ABSENCE_TTL_MS = 6 * 60 * 60_000;
 const REMEMBERED_REJECTION_TTL_MS = 5 * 60_000;
 const REMEMBERED_REJECTION_MAX_ENTRIES = 1024;
 
@@ -255,6 +262,11 @@ function readRememberedRejection(
   return { ...remembered.result };
 }
 
+/** A 404 or 410 for a sources jar: the one answer remembered for hours. */
+function isSourcesJarAbsence(url: string, statusCode: number | undefined): boolean {
+  return (statusCode === 404 || statusCode === 410) && url.endsWith("-sources.jar");
+}
+
 function rememberRejection(
   url: string,
   destinationPath: string,
@@ -266,7 +278,9 @@ function rememberRejection(
   // insertion order - which is the order the eviction below reads as recency.
   rememberedRejections.delete(key);
   rememberedRejections.set(key, {
-    expiresAt: now + REMEMBERED_REJECTION_TTL_MS,
+    expiresAt: now + (isSourcesJarAbsence(url, result.statusCode)
+      ? REMEMBERED_SOURCES_ABSENCE_TTL_MS
+      : REMEMBERED_REJECTION_TTL_MS),
     result: { ...result }
   });
   if (rememberedRejections.size <= REMEMBERED_REJECTION_MAX_ENTRIES) {
@@ -293,7 +307,7 @@ function rememberRejection(
  *
  * The records are process-local and expire on their own, so this exists for a
  * caller that wants the next resolve to ask the repositories again without
- * waiting out {@link REMEMBERED_REJECTION_TTL_MS} - a test isolating itself from
+ * waiting out the remembered window - a test isolating itself from
  * the record another test left behind, above all.
  */
 export function clearRememberedRejections(): void {
