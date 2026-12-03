@@ -242,6 +242,25 @@ test("a success returns { result, meta } with the request id, tool and duration"
   assert.equal(typeof envelope.meta.durationMs, "number");
 });
 
+test("meta.durationMs stays a non-negative integer when the wall clock steps backwards during the call", async (t) => {
+  // Every read of the wall clock is earlier than the one before it, as after a
+  // clock step; a duration taken from Date.now() would come out negative.
+  let wallClockMs = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => {
+    wallClockMs -= 500;
+    return wallClockMs;
+  });
+
+  const success = await call({ scenario: "ok" });
+  const failure = await call({ scenario: "app-error" });
+
+  for (const { envelope } of [success, failure]) {
+    const durationMs = envelope.meta.durationMs;
+    assert.equal(Number.isInteger(durationMs), true, `durationMs ${String(durationMs)} is an integer`);
+    assert.ok((durationMs as number) >= 0, `durationMs ${String(durationMs)} is not negative`);
+  }
+});
+
 test("warnings are structured and deduplicated by code and message, routine notices are dropped and 8.x names translated", async () => {
   const { envelope, text } = await call({ scenario: "ok" });
   assert.deepEqual(envelope.meta.warnings, [

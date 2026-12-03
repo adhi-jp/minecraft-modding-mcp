@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- `meta.durationMs` is now measured with a monotonic clock. It was the difference of two wall-clock readings, so a step of the system clock during a call made it too short or negative: on WSL2, whose clock can step back about half a second every 30 seconds, a reply carried `durationMs: -527`. The 8.x aliases measure their `meta.durationMs` the same way now.
+
 ## [9.0.0-rc.2] - 2026-12-03
 
 ### Changed

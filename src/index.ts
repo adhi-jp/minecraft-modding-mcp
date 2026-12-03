@@ -534,7 +534,7 @@ async function runTool<TInput, TResult extends Record<string, unknown>>(
   action: (input: TInput) => Promise<TResult>
 ): Promise<CallToolResult> {
   const requestId = buildRequestId();
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   let normalizedInput: unknown = rawInput;
 
   try {
@@ -609,7 +609,7 @@ async function runTool<TInput, TResult extends Record<string, unknown>>(
           })
         : undefined;
 
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
     recordToolCallBestEffort(tool, durationMs);
     const warningDetails = capWarningDetailsForSummary(
       classifyWarnings(warnings),
@@ -685,7 +685,7 @@ async function runTool<TInput, TResult extends Record<string, unknown>>(
       });
     }
 
-    const errorDurationMs = Date.now() - startedAt;
+    const errorDurationMs = Math.round(performance.now() - startedAt);
     recordToolCallBestEffort(tool, errorDurationMs);
     const errorMeta: ToolMeta = {
       requestId,

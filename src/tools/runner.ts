@@ -60,7 +60,7 @@ export async function runCatalogTool<TInput>(
 ): Promise<CallToolResult> {
   const tool = spec.name;
   const requestId = buildRequestId();
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   // Entered inside the callback the heavy-tool gate runs: a queued call is
   // started from the previous call's completion chain and must not run in
   // that call's scope.
@@ -87,7 +87,7 @@ export async function runCatalogTool<TInput>(
           })
         : runHandler()
     );
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
     runtime.recordToolCall(tool, durationMs);
 
     const warnings = buildCatalogWarnings([...scope.warnings, ...(output.warnings ?? [])], tool);
@@ -138,7 +138,7 @@ export async function runCatalogTool<TInput>(
       nextActions = mapped.nextActions;
     }
 
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
     runtime.recordToolCall(tool, durationMs);
     const extensionMeta: ToolMeta = { requestId, tool, durationMs };
     applyErrorMetaExtensions(extensionMeta, reportedError);
