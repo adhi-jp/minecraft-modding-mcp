@@ -86,3 +86,41 @@ test("filesRepo.searchContentLikeCandidatePaths matches both cases of an ASCII n
   assert.ok(candidates.has("a/Upper.java"));
   assert.ok(candidates.has("a/Lower.java"));
 });
+
+test("filesRepo.searchContentLikeCandidatePaths reads only rows under the path prefix", async () => {
+  const { artifacts, files } = await createRepos();
+  const artifactId = "artifact-like-prefilter-prefix";
+  seedArtifact(artifacts, artifactId);
+  const scoped = [
+    { filePath: "net/a_b/In.java", content: "tick inside" },
+    // LIKE folds ASCII case, so the prefix also admits this path; the caller's
+    // exact scope check removes it.
+    { filePath: "net/A_B/Case.java", content: "tick case" }
+  ];
+  const outside = [
+    // An unescaped `_` in the prefix would admit this path.
+    { filePath: "net/aXb/Out.java", content: "tick outside" },
+    { filePath: "a/Out.java", content: "tick outside" },
+    { filePath: "z/Out.java", content: "tick outside" }
+  ];
+  files.replaceFilesForArtifact(
+    artifactId,
+    [...scoped, ...outside].map((file, index) => ({
+      filePath: file.filePath,
+      content: file.content,
+      contentBytes: Buffer.byteLength(file.content, "utf8"),
+      contentHash: `p${index}`
+    }))
+  );
+
+  const scopedResult = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/a_b/");
+  assert.deepEqual(scopedResult.filePaths, ["net/A_B/Case.java", "net/a_b/In.java"]);
+  assert.equal(scopedResult.scannedRows, 2);
+
+  // The limit counts only in-scope rows, so out-of-scope matches cannot fill it.
+  const limited = files.searchContentLikeCandidatePaths(artifactId, "tick", 1, "net/a_b/");
+  assert.deepEqual(limited.filePaths, ["net/A_B/Case.java"]);
+
+  const unscoped = files.searchContentLikeCandidatePaths(artifactId, "tick", 500);
+  assert.equal(unscoped.scannedRows, scoped.length + outside.length);
+});

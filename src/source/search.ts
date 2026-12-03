@@ -1204,14 +1204,17 @@ function searchTextIntent(
 
   // FAST PATH: an ASCII, non-regex needle narrows candidates via a content LIKE
   // prefilter (a proven superset of the JS match), so only matching files are
-  // hydrated instead of scanning the whole corpus. The unchanged JS post-verify in
-  // emitIfMatch removes any over-included rows.
+  // hydrated instead of scanning the whole corpus. The scope's literal path prefix
+  // narrows the same query to a superset of the in-scope paths, so out-of-scope
+  // matches neither cost a content read nor count toward the cap. The unchanged JS
+  // post-verify in emitIfMatch and passesScope remove any over-included rows.
   if (match !== "regex" && isAsciiNeedle(query)) {
     const candidateLimit = indexedCandidateLimitForMatch(svc, match);
     const { filePaths, scannedRows } = svc.filesRepo.searchContentLikeCandidatePaths(
       artifactId,
       query,
-      candidateLimit
+      candidateLimit,
+      indexedScopePathPrefix(scope)
     );
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(scannedRows);

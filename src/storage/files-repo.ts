@@ -239,6 +239,7 @@ export class FilesRepo {
       SELECT file_path
       FROM files
       WHERE artifact_id = ? AND content LIKE ? ESCAPE '\\'
+        AND (? IS NULL OR file_path LIKE ? ESCAPE '\\')
       ORDER BY file_path ASC
       LIMIT ?
     `);
@@ -373,16 +374,22 @@ export class FilesRepo {
    * case-insensitive). The result is a SUPERSET of the JS contains/exact match set
    * for an ASCII needle, so callers MUST still run the exact JS post-verify. Only
    * file_path is selected — content stays in the DB until getFileContentsByPaths.
+   * `pathPrefix` keeps only rows whose file_path starts with it, also ASCII
+   * case-insensitive, so the limit counts in-scope rows only.
    */
   searchContentLikeCandidatePaths(
     artifactId: string,
     needle: string,
-    limit: number
+    limit: number,
+    pathPrefix?: string
   ): { filePaths: string[]; scannedRows: number } {
     const pattern = `%${escapeLikeNeedle(needle)}%`;
+    const scopePattern = pathPrefix ? `${escapeLikeNeedle(pathPrefix)}%` : null;
     const rows = this.searchContentLikePathsStmt.all(
       artifactId,
       pattern,
+      scopePattern,
+      scopePattern,
       Math.max(1, limit)
     ) as { file_path: string }[];
     return { filePaths: rows.map((row) => row.file_path), scannedRows: rows.length };

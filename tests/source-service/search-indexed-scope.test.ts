@@ -135,6 +135,66 @@ test("SourceService scoped text regex reads content only under the literal scope
   }
 });
 
+// The literal scan's content LIKE candidates, then the content rows it reads. The
+// out-of-scope matches outnumber the candidate limit, so a candidate query that
+// ignored the scope would read that many rows before the scope applied.
+const literalScopeCases: Array<{
+  name: string;
+  scope: { packagePrefix?: string; fileGlob?: string };
+  expected: string[];
+  maxRows?: number;
+}> = [
+  { name: "packagePrefix", scope: { packagePrefix: "zzz.scope" }, expected: [TARGET], maxRows: 3 },
+  {
+    name: "fileGlob with a literal underscore",
+    scope: { fileGlob: "zzz/sc_pe/*.java" },
+    expected: ["zzz/sc_pe/ScopedNeedleUnderscore.java"],
+    maxRows: 2
+  },
+  {
+    name: "packagePrefix plus a fileGlob without a literal prefix",
+    scope: { packagePrefix: "zzz.scope", fileGlob: "**/*Target.java" },
+    expected: [TARGET],
+    maxRows: 3
+  },
+  {
+    name: "brace fileGlob read as alternation",
+    scope: { fileGlob: "zzz/{scope,sc_pe}/*.java" },
+    expected: ["zzz/sc_pe/ScopedNeedleUnderscore.java", TARGET],
+    maxRows: 2 + SCOPED_PAGE_COUNT + 3
+  },
+  // No literal prefix, so every matching row is read; only the hits are pinned.
+  { name: "fileGlob starting with a wildcard", scope: { fileGlob: "**/ScopedNeedleTarget.java" }, expected: [TARGET] },
+  {
+    name: "brace fileGlob starting with a wildcard",
+    scope: { fileGlob: "**/{ScopedNeedleTarget,ScopedNeedleCase}.java" },
+    expected: ["zzz/Scope/ScopedNeedleCase.java", TARGET]
+  }
+];
+
+test("SourceService scoped literal text search reads only in-scope candidate rows", async (t) => {
+  const { service, resolved } = await getScopeFixture();
+  for (const { name, scope, expected, maxRows } of literalScopeCases) {
+    await t.test(name, async () => {
+      const before = readSearchCounters(service);
+      const result = await service.searchClassSource({
+        artifactId: resolved.artifactId,
+        query: "scopedneedle",
+        intent: "text",
+        queryMode: "literal",
+        scope,
+        limit: 20
+      });
+      assert.deepEqual(result.hits.map((hit) => hit.filePath).sort(), expected);
+      assert.equal(result.warnings, undefined);
+      if (maxRows !== undefined) {
+        const rowsRead = counterDeltas(before, readSearchCounters(service)).search_rows_scanned!;
+        assert.ok(rowsRead > 0 && rowsRead <= maxRows, `read ${rowsRead} rows for ${JSON.stringify(scope)}`);
+      }
+    });
+  }
+});
+
 test("SourceService scoped indexed search pages through every in-scope hit exactly once", async (t) => {
   const { service, resolved } = await getScopeFixture();
   for (const intent of ["text", "path"] as const) {
