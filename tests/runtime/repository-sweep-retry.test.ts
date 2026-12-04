@@ -79,12 +79,14 @@ test("resolveCachedDownload(immutable) asks again once the remembered 403 has ex
 
   await resolveCachedDownload(url, destination, {
     freshness: "immutable",
+    artifactKind: "sources",
     retries: 0,
     timeoutMs: 1_000,
     fetchFn
   });
   await resolveCachedDownload(url, destination, {
     freshness: "immutable",
+    artifactKind: "sources",
     retries: 0,
     timeoutMs: 1_000,
     fetchFn
@@ -96,6 +98,7 @@ test("resolveCachedDownload(immutable) asks again once the remembered 403 has ex
 
   await resolveCachedDownload(url, destination, {
     freshness: "immutable",
+    artifactKind: "sources",
     retries: 0,
     timeoutMs: 1_000,
     fetchFn
@@ -110,7 +113,7 @@ for (const status of [404, 410]) {
     const url = "https://repo.example.test/com/example/gone/1.0.0/gone-1.0.0-sources.jar";
     const destination = join(root, "gone-sources.jar");
     const { fetchFn, urls } = countingFetch(() => new Response("gone", { status }));
-    const options = { freshness: "immutable", retries: 0, timeoutMs: 1_000, fetchFn } as const;
+    const options = { freshness: "immutable", artifactKind: "sources", retries: 0, timeoutMs: 1_000, fetchFn } as const;
     const sixHoursMs = 6 * 60 * 60_000;
 
     // Only Date is mocked: the abort timer inside the transfer stays real.
@@ -133,26 +136,62 @@ for (const status of [404, 410]) {
   });
 }
 
-test("resolveCachedDownload(immutable) asks again once a remembered 404 for a binary jar is five minutes old", async (t) => {
+test("a remembered sources probe does not delay a binary request for the same URL beyond five minutes", async (t) => {
   isolateRememberedRejections();
-  const root = await mkdtemp(join(tmpdir(), "remembered-rejection-binary-expiry-"));
-  const url = "https://repo.example.test/com/example/late/1.0.0/late-1.0.0.jar";
-  const destination = join(root, "late.jar");
-  const { fetchFn, urls } = countingFetch(() => new Response("not found", { status: 404 }));
+  const root = await mkdtemp(join(tmpdir(), "remembered-rejection-shared-url-"));
+  const url = "https://repo.example.test/com/example/shared/1.0/shared-1.0-api-sources.jar";
+  const destination = join(root, "shared.jar");
+  let published = false;
+  const { fetchFn, urls } = countingFetch(() => published
+    ? new Response("artifact bytes")
+    : new Response("not found", { status: 404 }));
   const options = { freshness: "immutable", retries: 0, timeoutMs: 1_000, fetchFn } as const;
+  const sourceOptions = { ...options, artifactKind: "sources" } as const;
 
-  // Only Date is mocked: the abort timer inside the transfer stays real.
   t.mock.timers.enable({ apis: ["Date"] });
+  assert.equal((await resolveCachedDownload(url, destination, sourceOptions)).ok, false);
+  assert.equal((await resolveCachedDownload(url, destination, options)).ok, false);
+  assert.equal(urls.length, 1, "both probes reuse the rejection within five minutes");
 
-  await resolveCachedDownload(url, destination, options);
-  await resolveCachedDownload(url, destination, options);
-  assert.equal(urls.length, 1, "inside the window the record answers");
-
-  // A binary jar that is not published yet (a repository sync delay) appears
-  // within minutes, so only a sources jar's absence is held for hours.
   t.mock.timers.tick(5 * 60_000 + 1);
-  await resolveCachedDownload(url, destination, options);
-  assert.equal(urls.length, 2, "a binary jar's 404 must not be held for six hours");
+  published = true;
+  assert.equal((await resolveCachedDownload(url, destination, sourceOptions)).ok, false);
+  assert.equal(urls.length, 1, "the sources probe is still cached");
+  assert.equal((await resolveCachedDownload(url, destination, options)).ok, true);
+  assert.equal(urls.length, 2, "the binary probe asks the repository again");
+});
+
+test("a release ending in -sources can resolve its newly published binary after five minutes", async (t) => {
+  isolateRememberedRejections();
+  const root = await mkdtemp(join(tmpdir(), "remembered-rejection-binary-version-"));
+  const jarPath = join(root, "fixture.jar");
+  await createJar(jarPath, { "com/example/Late.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe]) });
+  const jar = new Uint8Array(await readFile(jarPath));
+  const repo = "https://repo.example.test";
+  const sourceUrl = `${repo}/com/example/late/1.0-sources/late-1.0-sources-sources.jar`;
+  const binaryUrl = `${repo}/com/example/late/1.0-sources/late-1.0-sources.jar`;
+  let published = false;
+  const { fetchFn, urls } = countingFetch((url) => published && url === binaryUrl
+    ? new Response(jar)
+    : new Response("not found", { status: 404 }));
+  const config = buildTestConfig(root, { sourceRepos: [repo] });
+  const target = { kind: "coordinate", value: "com.example:late:1.0-sources" } as const;
+  const options = { allowDecompile: true };
+
+  t.mock.timers.enable({ apis: ["Date"] });
+  await withGradleUserHome(join(root, "gradle-home"), async () => {
+    await withGlobalFetch(fetchFn, async () => {
+      await assert.rejects(resolveSourceTarget(target, options, config), { code: "ERR_SOURCE_NOT_FOUND" });
+      assert.deepEqual(urls, [sourceUrl, binaryUrl]);
+
+      t.mock.timers.tick(5 * 60_000 + 1);
+      published = true;
+      const resolved = await resolveSourceTarget(target, options, config);
+      assert.equal(resolved.repoUrl, binaryUrl);
+      assert.equal(resolved.isDecompiled, true);
+      assert.deepEqual(urls, [sourceUrl, binaryUrl, binaryUrl], "only the binary is fetched again");
+    });
+  });
 });
 
 test("resolveCachedDownload(immutable) never remembers a repository that answered 5xx", async () => {

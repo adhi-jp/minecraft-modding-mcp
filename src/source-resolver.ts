@@ -1095,6 +1095,7 @@ export async function resolveSourceTarget(
     try {
       const download = await resolveCachedDownload(sourceUrl, sourceDestinationPath, {
         freshness: downloadFreshness,
+        artifactKind: "sources",
         retries: explicitConfig.fetchRetries,
         timeoutMs: explicitConfig.fetchTimeoutMs,
         timeoutSetting: "MCP_FETCH_TIMEOUT_MS"
@@ -1245,6 +1246,7 @@ export async function resolveSourceTarget(
     try {
       const downloaded = await resolveCachedDownload(binaryUrl, binaryDestinationPath, {
         freshness: downloadFreshness,
+        artifactKind: "binary",
         retries: explicitConfig.fetchRetries,
         timeoutMs: explicitConfig.fetchTimeoutMs,
         timeoutSetting: "MCP_FETCH_TIMEOUT_MS"

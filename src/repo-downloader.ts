@@ -225,7 +225,9 @@ const REMEMBERED_SOURCES_ABSENCE_TTL_MS = 6 * 60 * 60_000;
 const REMEMBERED_REJECTION_TTL_MS = 5 * 60_000;
 const REMEMBERED_REJECTION_MAX_ENTRIES = 1024;
 
-type RememberedRejection = { expiresAt: number; result: CachedDownloadFailure };
+type DownloadArtifactKind = "sources" | "binary";
+
+type RememberedRejection = { recordedAt: number; expiresAt: number; result: CachedDownloadFailure };
 
 /**
  * Definitive rejections, keyed by the cache slot AND the url that was refused.
@@ -246,6 +248,7 @@ function rememberedRejectionKey(url: string, destinationPath: string): string {
 function readRememberedRejection(
   url: string,
   destinationPath: string,
+  artifactKind: DownloadArtifactKind,
   now: number
 ): CachedDownloadFailure | undefined {
   const key = rememberedRejectionKey(url, destinationPath);
@@ -257,30 +260,31 @@ function readRememberedRejection(
     rememberedRejections.delete(key);
     return undefined;
   }
+  // A classified binary can share a URL with a sources probe. Give the binary
+  // its shorter retry window without expiring the record for sources callers.
+  if (artifactKind === "binary" && remembered.recordedAt + REMEMBERED_REJECTION_TTL_MS <= now) {
+    return undefined;
+  }
   // A copy, so a caller that mutates what it was handed cannot edit the record
   // every later call is answered from.
   return { ...remembered.result };
-}
-
-/** A 404 or 410 for a sources jar: the one answer remembered for hours. */
-function isSourcesJarAbsence(url: string, statusCode: number | undefined): boolean {
-  return (statusCode === 404 || statusCode === 410) && url.endsWith("-sources.jar");
 }
 
 function rememberRejection(
   url: string,
   destinationPath: string,
   result: CachedDownloadFailure,
+  artifactKind: DownloadArtifactKind,
   now: number
 ): void {
   const key = rememberedRejectionKey(url, destinationPath);
+  const sourcesAbsent = artifactKind === "sources" && (result.statusCode === 404 || result.statusCode === 410);
   // Delete before set, so re-recording a key moves it to the back of the Map's
   // insertion order - which is the order the eviction below reads as recency.
   rememberedRejections.delete(key);
   rememberedRejections.set(key, {
-    expiresAt: now + (isSourcesJarAbsence(url, result.statusCode)
-      ? REMEMBERED_SOURCES_ABSENCE_TTL_MS
-      : REMEMBERED_REJECTION_TTL_MS),
+    recordedAt: now,
+    expiresAt: now + (sourcesAbsent ? REMEMBERED_SOURCES_ABSENCE_TTL_MS : REMEMBERED_REJECTION_TTL_MS),
     result: { ...result }
   });
   if (rememberedRejections.size <= REMEMBERED_REJECTION_MAX_ENTRIES) {
@@ -1140,11 +1144,14 @@ function cachedByteCount(filePath: string): number {
 export async function resolveCachedDownload(
   url: string,
   destinationPath: string,
-  options: Omit<DownloadOptions, "requestHeaders" | "expectedSha256" | "expectedSha1"> & { freshness: CacheFreshness }
+  options: Omit<DownloadOptions, "requestHeaders" | "expectedSha256" | "expectedSha1"> & {
+    freshness: CacheFreshness;
+    artifactKind?: DownloadArtifactKind;
+  }
 ): Promise<CachedDownloadResult> {
   requireHttpUrl(url);
 
-  const { freshness, ...downloadOptions } = options;
+  const { freshness, artifactKind = "binary", ...downloadOptions } = options;
   const hasCachedBytes = cachedByteCount(destinationPath) > 0;
   const sidecar = hasCachedBytes ? readDownloadSidecar(destinationPath, url) : undefined;
 
@@ -1165,7 +1172,7 @@ export async function resolveCachedDownload(
     // remembered refusal, and the 404 leg further down deliberately keeps the
     // bytes it found. Only immutable urls are ever recorded, so this can never
     // answer for a -SNAPSHOT.
-    const remembered = readRememberedRejection(url, destinationPath, Date.now());
+    const remembered = readRememberedRejection(url, destinationPath, artifactKind, Date.now());
     if (remembered !== undefined) {
       return remembered;
     }
@@ -1362,7 +1369,7 @@ export async function resolveCachedDownload(
       // -SNAPSHOT is republished under the same name, so its 404 can be a
       // publish in progress rather than an answer that will hold.
       if (freshness === "immutable") {
-        rememberRejection(url, destinationPath, rejection, Date.now());
+        rememberRejection(url, destinationPath, rejection, artifactKind, Date.now());
       }
       return rejection;
     }
@@ -1429,6 +1436,9 @@ export async function resolveCachedDownload(
       contentLength: 0
     };
   }
+  // A binary retry can succeed while a sources probe's rejection is still
+  // cached for this URL. Forget that rejection so pruning cannot revive it.
+  rememberedRejections.delete(rememberedRejectionKey(url, destinationPath));
   writeDownloadSidecar(downloaded.path, {
     version: DOWNLOAD_SIDECAR_VERSION,
     url,
