@@ -79,6 +79,22 @@ Run `claude mcp list` or `codex mcp list` after registration to verify the serve
 
 The stdio transport auto-detects newline-delimited and `Content-Length` framing, so the same server command works across Codex and standard MCP clients.
 
+#### Skills in Claude Code
+
+The bundled skills require version 9 or later. To use the v9 release candidate, use `@adhisang/minecraft-modding-mcp@rc` for both the `npx` setup above and the global install below.
+
+Where Claude Code supports skills from MCP servers (v2.1.331 and later), it lists the bundled skills as `minecraft-modding:minecraft-mod-development` and `minecraft-modding:minecraft-nbt-editing` (`<server>:<skill>`, where `<server>` is the name given to `claude mcp add`). Type `/` to check; in the terminal or VS Code, `/skills` lists them too.
+
+Claude Code turns skills from MCP servers off when it does not fetch feature flags, and `DISABLE_TELEMETRY`, `DO_NOT_TRACK`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` can each stop that fetch ([which values do](https://code.claude.com/docs/en/env-vars#features-that-need-feature-flag-fetching)). [Other setups are unsupported too](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers). To keep telemetry off, install the package, register the installed command in place of the `npx` one (run `claude mcp remove minecraft-modding` first if you added that), and link a skill folder into `~/.claude/skills/` (create it if missing):
+
+```bash
+npm install -g @adhisang/minecraft-modding-mcp
+claude mcp add minecraft-modding -- minecraft-modding-mcp
+ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-development" ~/.claude/skills/minecraft-mod-development
+```
+
+Link `minecraft-nbt-editing` the same way. A link, unlike a copy, stays at the installed server's version. Remove the links once MCP skills work in Claude Code; otherwise each skill is listed twice, under two names.
+
 #### Claude Desktop
 
 Add the following to your `claude_desktop_config.json`:

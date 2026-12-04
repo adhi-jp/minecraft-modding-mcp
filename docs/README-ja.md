@@ -69,6 +69,22 @@ stdio トランスポートは、改行区切り形式と `Content-Length` フ�
 
 サーバーは MCP プロトコルリビジョン `2026-07-28`(`server/discover` とリクエスト単位 `_meta` によるステートレス動作)と、従来の `initialize` ベースのレガシープロトコル(`2025-11-25`〜`2024-10-07`)の両方を同一バイナリでサポートします。1 プロセスはクライアントの最初のシグナルで選択された era を提供します。どちらの era でも、`initialize` と `server/discover` の結果に AI エージェント向けの短い入門文を MCP の `instructions` として含めます(冒頭は同梱の 2 つのスキルの URI と、クラスを読むターゲット(Minecraft は `version`、Fabric API・ローダー・ライブラリは `projectPath` を指定した `dependency`、`DEPENDENCY_TARGET_OFF=1` の場合は `coordinate`)で、続いて `mapping`、未知の引数キー、`{ result, meta }` 形式の応答の説明、8.x ツールを提供している場合（`MCP_DEPRECATED_TOOLS=on`）は最後にそれらが非推奨エイリアスであること。詳細は [docs/tool-reference.md → Tool catalog](tool-reference.md#tool-catalog))。どちらの era でも Skills 拡張(`io.modelcontextprotocol/skills`)を `capabilities.extensions` で宣言し、`skills/list`、`skills/get`、`resources/directory/read` に対応します。入門文は 2 つの `SKILL.md` の URI(`skill://<スキル名>/SKILL.md`)を示し、これらは `resources/read` でも読めるため、拡張に対応しないホストでも読み取れます。スキルをいつ読み込むかはホストが決めます(詳細は [docs/tool-reference.md → Agent skills](tool-reference.md#agent-skills))。ワイヤレベルの詳細は [docs/tool-reference.md → MCP Protocol Support](tool-reference.md#mcp-protocol-support) を参照してください。
 
+#### Claude Code のスキル
+
+同梱スキルは v9 から利用できます。v9 のリリース候補を使う場合は、上の `npx` による登録と下のグローバルインストールのどちらでも、パッケージ名に `@adhisang/minecraft-modding-mcp@rc` を指定してください。
+
+MCP サーバーのスキルに対応した Claude Code(v2.1.331 以降)では、同梱のスキルが `minecraft-modding:minecraft-mod-development` と `minecraft-modding:minecraft-nbt-editing` として表示されます(`<server>:<skill>` 形式で、`<server>` は `claude mcp add` に付けた名前)。`/` を入力して確認します。ターミナルと VS Code では `/skills` でも確認できます。
+
+Claude Code は、機能フラグを取得しないと MCP サーバーのスキルを無効にします。この取得は `DISABLE_TELEMETRY`、`DO_NOT_TRACK`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`、`CLAUDE_CODE_DISABLE_FEATURE_FLAGS` のいずれでも止まります([止まる値](https://code.claude.com/docs/en/env-vars#features-that-need-feature-flag-fetching))。[ほかにも非対応の環境があります](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers)。テレメトリを無効にしたままスキルを使うには、パッケージをインストールし、インストールしたコマンドを `npx` の代わりに登録して(`npx` で登録済みなら先に `claude mcp remove minecraft-modding` を実行)、スキルのフォルダーを `~/.claude/skills/` にリンクします(なければ作成してください)。
+
+```bash
+npm install -g @adhisang/minecraft-modding-mcp
+claude mcp add minecraft-modding -- minecraft-modding-mcp
+ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-development" ~/.claude/skills/minecraft-mod-development
+```
+
+`minecraft-nbt-editing` も同様にリンクします。コピーと違い、リンクならスキルはインストール済みサーバーのバージョンのままです。Claude Code で MCP スキルが使えるようになったらリンクを削除してください。残すと、各スキルが 2 つの名前で重複して表示されます。
+
 #### Claude Desktop
 
 `claude_desktop_config.json` に次を追加します:
