@@ -1204,7 +1204,7 @@ function indexedSymbolWindowWarning(candidateLimit: number): string {
 
 const ASCII_RE = /^[\x00-\x7F]*$/;
 
-/** True when every code unit is ASCII, so SQLite LIKE folds case identically to JS. */
+/** True when every code unit in the needle is ASCII. */
 function isAsciiNeedle(query: string): boolean {
   return ASCII_RE.test(query);
 }
@@ -1245,12 +1245,10 @@ function searchTextIntent(
     }, content);
   };
 
-  // FAST PATH: an ASCII, non-regex needle narrows candidates via a content LIKE
-  // prefilter (a proven superset of the JS match), so only matching files are
-  // hydrated instead of scanning the whole corpus. The scope's literal path prefix
-  // narrows the same query to a superset of the in-scope paths, so out-of-scope
-  // matches neither cost a content read nor count toward the cap. The unchanged JS
-  // post-verify in emitIfMatch and passesScope remove any over-included rows.
+  // A LIKE prefilter reduces content hydration for ASCII literals. When the
+  // scope has a literal path prefix, the query also keeps rows that LIKE can
+  // miss because of Unicode case folding or a NUL. JavaScript verifies both
+  // the scope and the substring.
   if (match !== "regex" && isAsciiNeedle(query)) {
     const candidateLimit = indexedCandidateLimitForMatch(svc, match);
     const { filePaths, scannedRows } = svc.filesRepo.searchContentLikeCandidatePaths(
@@ -1262,11 +1260,9 @@ function searchTextIntent(
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(scannedRows);
 
-    // The prefilter caps candidates at candidateLimit ordered by file_path. Below the
-    // cap the candidate set is exhaustive, so the JS post-verify yields exactly the old
-    // full-scan hits. AT the cap more matches may exist beyond the path-ordered cut, and
-    // dropping them would change the scored top-K page and its cursor — so fall
-    // through to the exhaustive paged scan below to preserve identical results.
+    // The prefilter caps candidates in file_path order. At the cap, matches
+    // beyond the cut can change the scored page and its cursor, so scan the
+    // full scope through the paged query.
     if (scannedRows < candidateLimit) {
       svc.metrics.recordSearchLikePrefilter();
       const scopedPaths = filePaths.filter(passesScope);
@@ -1289,11 +1285,10 @@ function searchTextIntent(
       }
       return;
     }
-    // Cap overflow: fall through to the exhaustive scan (rare; only common-token queries).
   }
 
-  // SLOW PATH: regex (cannot be pushed to SQL) or non-ASCII needles (SQLite LIKE
-  // would fold case differently than JS) scan the scoped content page by page.
+  // Regex, non-ASCII needles and a full candidate window scan the scoped
+  // content page by page.
   const pageSize = Math.max(1, svc.config.searchScanPageSize ?? 250);
   const pathPrefix = indexedScopePathPrefix(scope);
   let cursor: string | undefined = undefined;

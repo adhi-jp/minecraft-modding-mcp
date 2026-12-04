@@ -181,6 +181,11 @@ function escapeLikeNeedle(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
 
+/** Escape SQLite GLOB metacharacters inside a literal path prefix. */
+function escapeGlobLiteral(value: string): string {
+  return value.replace(/\*|\?|\[/g, (character) => `[${character}]`);
+}
+
 export class FilesRepo {
   private readonly deleteStmt;
   private readonly insertFilesStmt;
@@ -189,6 +194,7 @@ export class FilesRepo {
   private readonly listRowsStmt;
   private readonly searchPathStmt;
   private readonly searchContentLikePathsStmt;
+  private readonly searchScopedContentLikePathsStmt;
   private readonly searchFtsStmt;
   private readonly getByPathsStmtCache = new Map<number, ReturnType<SqliteDatabase["prepare"]>>();
   private readonly classLookupStmtCache = new Map<number, ReturnType<SqliteDatabase["prepare"]>>();
@@ -235,11 +241,19 @@ export class FilesRepo {
       LIMIT ?
     `);
 
-    this.searchContentLikePathsStmt = this.db.prepare(`
+    this.searchContentLikePathsStmt = this.db.prepare<{ file_path: string }>(`
       SELECT file_path
       FROM files
       WHERE artifact_id = ? AND content LIKE ? ESCAPE '\\'
-        AND (? IS NULL OR file_path LIKE ? ESCAPE '\\')
+      ORDER BY file_path ASC
+      LIMIT ?
+    `);
+
+    this.searchScopedContentLikePathsStmt = this.db.prepare<{ file_path: string }>(`
+      SELECT file_path
+      FROM files
+      WHERE artifact_id = ? AND file_path GLOB ?
+        AND (content LIKE ? ESCAPE '\\' OR length(content) <> content_bytes)
       ORDER BY file_path ASC
       LIMIT ?
     `);
@@ -369,13 +383,11 @@ export class FilesRepo {
   }
 
   /**
-   * Narrow the literal/contains text-scan candidate set without hydrating content:
-   * returns the file_paths whose content matches `content LIKE %needle%` (ASCII
-   * case-insensitive). The result is a SUPERSET of the JS contains/exact match set
-   * for an ASCII needle, so callers MUST still run the exact JS post-verify. Only
-   * file_path is selected — content stays in the DB until getFileContentsByPaths.
-   * `pathPrefix` keeps only rows whose file_path starts with it, also ASCII
-   * case-insensitive, so the limit counts in-scope rows only.
+   * Read candidate file paths for an ASCII needle. SQLite LIKE folds ASCII case.
+   * The caller verifies the match and the full scope in JavaScript.
+   * A literal path prefix uses a case-sensitive GLOB. That query also retains rows
+   * whose character count differs from their UTF-8 byte count, covering Unicode
+   * case folds and text after an embedded NUL.
    */
   searchContentLikeCandidatePaths(
     artifactId: string,
@@ -384,14 +396,15 @@ export class FilesRepo {
     pathPrefix?: string
   ): { filePaths: string[]; scannedRows: number } {
     const pattern = `%${escapeLikeNeedle(needle)}%`;
-    const scopePattern = pathPrefix ? `${escapeLikeNeedle(pathPrefix)}%` : null;
-    const rows = this.searchContentLikePathsStmt.all(
-      artifactId,
-      pattern,
-      scopePattern,
-      scopePattern,
-      Math.max(1, limit)
-    ) as { file_path: string }[];
+    const candidateLimit = Math.max(1, limit);
+    const rows = pathPrefix
+      ? this.searchScopedContentLikePathsStmt.all(
+          artifactId,
+          `${escapeGlobLiteral(pathPrefix)}*`,
+          pattern,
+          candidateLimit
+        )
+      : this.searchContentLikePathsStmt.all(artifactId, pattern, candidateLimit);
     return { filePaths: rows.map((row) => row.file_path), scannedRows: rows.length };
   }
 

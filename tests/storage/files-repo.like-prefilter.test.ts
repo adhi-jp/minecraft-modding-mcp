@@ -91,14 +91,9 @@ test("filesRepo.searchContentLikeCandidatePaths reads only rows under the path p
   const { artifacts, files } = await createRepos();
   const artifactId = "artifact-like-prefilter-prefix";
   seedArtifact(artifacts, artifactId);
-  const scoped = [
-    { filePath: "net/a_b/In.java", content: "tick inside" },
-    // LIKE folds ASCII case, so the prefix also admits this path; the caller's
-    // exact scope check removes it.
-    { filePath: "net/A_B/Case.java", content: "tick case" }
-  ];
+  const scoped = [{ filePath: "net/a_b/In.java", content: "tick inside" }];
   const outside = [
-    // An unescaped `_` in the prefix would admit this path.
+    { filePath: "net/A_B/Case.java", content: "tick outside" },
     { filePath: "net/aXb/Out.java", content: "tick outside" },
     { filePath: "a/Out.java", content: "tick outside" },
     { filePath: "z/Out.java", content: "tick outside" }
@@ -114,13 +109,45 @@ test("filesRepo.searchContentLikeCandidatePaths reads only rows under the path p
   );
 
   const scopedResult = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/a_b/");
-  assert.deepEqual(scopedResult.filePaths, ["net/A_B/Case.java", "net/a_b/In.java"]);
-  assert.equal(scopedResult.scannedRows, 2);
+  assert.deepEqual(scopedResult.filePaths, ["net/a_b/In.java"]);
+  assert.equal(scopedResult.scannedRows, 1);
 
   // The limit counts only in-scope rows, so out-of-scope matches cannot fill it.
   const limited = files.searchContentLikeCandidatePaths(artifactId, "tick", 1, "net/a_b/");
-  assert.deepEqual(limited.filePaths, ["net/A_B/Case.java"]);
+  assert.deepEqual(limited.filePaths, ["net/a_b/In.java"]);
 
   const unscoped = files.searchContentLikeCandidatePaths(artifactId, "tick", 500);
   assert.equal(unscoped.scannedRows, scoped.length + outside.length);
+});
+
+test("filesRepo.searchContentLikeCandidatePaths treats glob metacharacters in a path prefix literally", async () => {
+  const { artifacts, files } = await createRepos();
+  const artifactId = "artifact-like-prefilter-glob";
+  seedArtifact(artifacts, artifactId);
+  const content = "tick";
+  files.replaceFilesForArtifact(
+    artifactId,
+    ["net/a[b]*?/In.java", "net/ab*?/Bracket.java", "net/a[b]x?/Star.java", "net/a[b]*x/Question.java"].map(
+      (filePath) => ({ filePath, content, contentBytes: Buffer.byteLength(content, "utf8"), contentHash: filePath })
+    )
+  );
+
+  const result = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/a[b]*?/");
+  assert.deepEqual(result.filePaths, ["net/a[b]*?/In.java"]);
+});
+
+test("filesRepo.searchContentLikeCandidatePaths retains scoped content after a NUL", async () => {
+  const { artifacts, files } = await createRepos();
+  const artifactId = "artifact-like-prefilter-nul";
+  seedArtifact(artifacts, artifactId);
+  const content = "before\0tick";
+  files.replaceFilesForArtifact(artifactId, [{
+    filePath: "net/nul/AfterNul.java",
+    content,
+    contentBytes: Buffer.byteLength(content, "utf8"),
+    contentHash: "fixture"
+  }]);
+
+  const result = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/nul/");
+  assert.deepEqual(result.filePaths, ["net/nul/AfterNul.java"]);
 });

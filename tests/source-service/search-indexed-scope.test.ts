@@ -34,7 +34,7 @@ function buildScopeFixtureEntries(): Record<string, string> {
   for (let i = 0; i < OUT_OF_SCOPE_COUNT; i += 1) {
     const n = String(i).padStart(4, "0");
     entries[`aaa/out/ScopedNeedle${n}.java`] =
-      `package aaa.out;\npublic class ScopedNeedle${n} { String s = "scopedneedle"; }`;
+      `package aaa.out;\npublic class ScopedNeedle${n} { String s = "scopedneedle kelvin"; }`;
   }
   // Long sources rank below every short out-of-scope source.
   entries["zzz/scope/ScopedNeedleTarget.java"] = longSource("zzz.scope", "ScopedNeedleTarget");
@@ -54,6 +54,8 @@ function buildScopeFixtureEntries(): Record<string, string> {
       "}"
     ].join("\n");
   }
+  entries["unicode/Temperature.java"] = 'class Temperature { String unit = "Kelvin"; }';
+  entries["unicode/Unrelated.java"] = 'class Unrelated { String unit = "温度"; }';
   return entries;
 }
 
@@ -193,6 +195,19 @@ test("SourceService scoped literal text search reads only in-scope candidate row
       }
     });
   }
+});
+
+test("SourceService scoped literal text search finds Unicode case matches", async () => {
+  const { service, resolved } = await getScopeFixture();
+  const result = await service.searchClassSource({
+    artifactId: resolved.artifactId,
+    query: "kelvin",
+    intent: "text",
+    queryMode: "literal",
+    scope: { packagePrefix: "unicode" }
+  });
+  assert.deepEqual(result.hits.map((hit) => hit.filePath), ["unicode/Temperature.java"]);
+  assert.equal(result.warnings, undefined);
 });
 
 test("SourceService scoped indexed search pages through every in-scope hit exactly once", async (t) => {
