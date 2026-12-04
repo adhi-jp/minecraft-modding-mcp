@@ -173,10 +173,9 @@ are in `references/failure-handling.md`.
 - A Jar-in-Jar shell indexes none of its bundled classes, so a search there
   finds only the shell's own classes and is `unavailable` without hits; use
   `class-find`, `source-read`, or `member-list` on the shell instead. To
-  search Fabric API source, search one module: a `dependency` target with
-  `name` set to the module (such as `fabric-lifecycle-events-v1`). The
-  umbrella's warning lists its modules when it came from a `dependency` or
-  `coordinate` target; see `references/dependency-jars.md`.
+  search Fabric API source, use a `dependency` target for one module. Fill
+  `name` and `dependencyVersion` from the same pair in the umbrella's
+  warning. See `references/dependency-jars.md`.
 
 ## Symbols and Mappings
 

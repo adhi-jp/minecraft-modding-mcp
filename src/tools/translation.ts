@@ -462,6 +462,12 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
     catalog:
       "List the registry names and their entry counts by calling registry-read for this version without `registry`."
   },
+  {
+    // The equivalent version field on a catalog dependency target.
+    id: "search-fabric-module-version",
+    service: "using name and an explicit version from one of these name:version pairs:",
+    catalog: "using name and an explicit dependencyVersion from one of these name:version pairs:"
+  },
   // Source search with a query namespace other than the artifact's
   // (src/source/search.ts). The service names its `queryNamespace` input,
   // which is `mapping` in the catalog.

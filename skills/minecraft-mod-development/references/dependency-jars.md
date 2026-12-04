@@ -77,11 +77,13 @@ NeoForge, or another mod or library dependency.
   guessing.
 - `source-search` on a shell finds only the shell's own classes. To search
   Fabric API source, search one module through a per-module `dependency`
-  target. The umbrella's warning lists the bundled module names when the
-  umbrella came from a `dependency` or `coordinate` target (not a `jar`
-  target, nor with `DEPENDENCY_TARGET_OFF=1`), and a `template: true` call
-  for the module search comes only with a `dependency` target that gives
-  `projectPath` and no `dependencyVersion`.
+  target. With dependency targets enabled, an umbrella resolved by
+  `dependency` or `coordinate` lists recognized modules as `name:version`
+  pairs and shows other entries as jar filenames. Use a listed pair for
+  `name` and `dependencyVersion`. An umbrella request with a `dependency`
+  target, `projectPath`, and no `dependencyVersion` can offer a
+  `template: true` call that keeps `projectPath` and asks for both values
+  from the same pair.
 - A per-module `dependency` target (`group: "net.fabricmc.fabric-api"`,
   `name: "<module>"`) that gives only `projectPath` resolves only when that
   module's version is found locally; an explicit `dependencyVersion` is used

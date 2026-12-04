@@ -1,6 +1,7 @@
 import { dependencyTargetsDisabled } from "../config.js";
 import { ERROR_CODES, createError } from "../errors.js";
 import { log } from "../logger.js";
+import { isSafeMavenSegment, isSafeMavenVersionToken } from "../maven-token.js";
 import { isRawSqliteCorruptionError } from "../storage/sqlite.js";
 import {
   createSearchHitAccumulator,
@@ -447,8 +448,8 @@ const FABRIC_API_UMBRELLA = "fabric-api";
 /**
  * Whether the artifact is the Fabric API umbrella, told by the Maven
  * coordinate it was resolved through (a `dependency` or `coordinate` target
- * records it; a `jar` target does not). Its modules resolve one by one only
- * through a dependency target, so the answer is no where those are disabled.
+ * records it; a `jar` target does not). The warning offers module targets
+ * only when dependency targets are enabled.
  */
 function isFabricApiUmbrella(artifact: ArtifactRow): boolean {
   if (dependencyTargetsDisabled()) return false;
@@ -457,29 +458,44 @@ function isFabricApiUmbrella(artifact: ArtifactRow): boolean {
   return group === FABRIC_API_GROUP && name === FABRIC_API_UMBRELLA;
 }
 
-/** The module name of a nested jar entry: "META-INF/jars/fabric-api-base-2.0.6+fcdff87f5d.jar" is "fabric-api-base". */
-function nestedJarModuleName(entry: string): string {
-  const fileName = entry.slice(entry.lastIndexOf("/") + 1).replace(/\.jar$/i, "");
-  return /^(.+?)-\d/.exec(fileName)?.[1] ?? fileName;
+/** The name and exact Maven version encoded in a standard Fabric API module filename. */
+function fabricModuleSpec(fileName: string): string | undefined {
+  const match = /^(fabric-[a-z0-9]+(?:-[a-z0-9]+)*?)-(\d+\.\d+\.\d+[A-Za-z0-9._+-]*)\.jar$/.exec(fileName);
+  if (!match) return undefined;
+  const [, name, version] = match;
+  return isSafeMavenSegment(name, "artifactId") && isSafeMavenVersionToken(version) ? `${name}:${version}` : undefined;
 }
 
 const SHELL_WARNING_OPENING =
   "This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them.";
 
+export const FABRIC_UMBRELLA_WARNING_OPENING = `${SHELL_WARNING_OPENING} It is the Fabric API umbrella.`;
+export const FABRIC_MODULE_SEARCH_WARNING_OPENING =
+  `${FABRIC_UMBRELLA_WARNING_OPENING} Search one bundled module through a dependency target with group "${FABRIC_API_GROUP}", ` +
+  "using name and an explicit version from one of these name:version pairs:";
+
 /**
- * The warning for a search of a Jar-in-Jar shell. For the Fabric API umbrella
- * it names the dependency target that searches one bundled module and lists
- * every module; for any other shell it names a few bundled jars.
+ * The warning for a search of a Jar-in-Jar shell. The Fabric API umbrella
+ * lists its versioned modules and the filenames of the other jars.
  */
 function shellJarWarning(artifact: ArtifactRow): string {
   const bundled = artifact.provenance?.nestedJars ?? [];
   if (bundled.length > 0 && isFabricApiUmbrella(artifact)) {
-    const modules = bundled.map(nestedJarModuleName).join(", ");
-    return `${SHELL_WARNING_OPENING} It is the Fabric API umbrella: search one bundled module instead, ` +
-      `through a dependency target with group "${FABRIC_API_GROUP}", name set to the module, and the same projectPath. ` +
-      `Its ${bundled.length} bundled modules: ${modules}. ` +
-      "Use find-class on this artifact to find a class by name; get-class-source and get-class-members read a found class " +
-      "from its nested jar, and the artifactId that get-class-source then returns covers that one nested jar only.";
+    const modules: string[] = [];
+    const otherJars: string[] = [];
+    for (const entry of bundled) {
+      const fileName = entry.slice(entry.lastIndexOf("/") + 1);
+      const module = fabricModuleSpec(fileName);
+      if (module !== undefined) modules.push(module);
+      else otherJars.push(JSON.stringify(fileName));
+    }
+    const opening = modules.length > 0
+      ? `${FABRIC_MODULE_SEARCH_WARNING_OPENING} ${modules.join(", ")}.`
+      : FABRIC_UMBRELLA_WARNING_OPENING;
+    const otherNote = otherJars.length > 0 ? ` Other bundled jars: ${otherJars.join(", ")}.` : "";
+    return `${opening}${otherNote} Use find-class on this artifact to find a class by name; ` +
+      "get-class-source and get-class-members read a found class from its nested jar, and the artifactId " +
+      "that get-class-source then returns covers that one nested jar only.";
   }
   const named = bundled.slice(0, SHELL_WARNING_NAMED_JARS).map((entry) => `"${entry}"`).join(", ");
   const bundledNote = bundled.length === 0

@@ -8,6 +8,8 @@ import {
 import {
   compileSearchRegex,
   FABRIC_API_GROUP,
+  FABRIC_MODULE_SEARCH_WARNING_OPENING,
+  FABRIC_UMBRELLA_WARNING_OPENING,
   MAX_REGEX_QUERY_LENGTH,
   type SearchClassSourceRequest,
   type SearchHitWithMatches
@@ -137,13 +139,6 @@ const UNTRANSLATED_QUERY_SENTENCES: ReadonlySet<string> = new Set([
 const SAME_NAMESPACE_NOISE: ReadonlySet<string> = new Set(["search-query-not-qualified", "search-query-intent"]);
 
 /**
- * The service's warning for the Fabric API umbrella, a Jar-in-Jar shell: it
- * lists the bundled modules, each of which a dependency target searches.
- */
-const FABRIC_UMBRELLA_SENTENCE =
-  /^This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them\. It is the Fabric API umbrella: search one bundled module instead, through a dependency target with group "net\.fabricmc\.fabric-api", name set to the module, and the same projectPath\. Its \d+ bundled modules: [\s\S]*?\. Use find-class on this artifact to find a class by name; get-class-source and get-class-members read a found class from its nested jar, and the artifactId that get-class-source then returns covers that one nested jar only\.$/;
-
-/**
  * The service's warning that the artifact is a Jar-in-Jar shell, whose own
  * index holds none of the classes it bundles: a search of it without hits has
  * not shown that a class is absent. The Fabric API umbrella gets its own form.
@@ -153,7 +148,7 @@ const GENERIC_SHELL_SENTENCE =
 
 /** Whether `warning` is the service's Jar-in-Jar shell warning, in either form. */
 function isShellJarWarning(warning: string): boolean {
-  return GENERIC_SHELL_SENTENCE.test(warning) || FABRIC_UMBRELLA_SENTENCE.test(warning);
+  return warning.startsWith(FABRIC_UMBRELLA_WARNING_OPENING) || GENERIC_SHELL_SENTENCE.test(warning);
 }
 
 /**
@@ -337,25 +332,30 @@ function followUp(
       reason: "Read the next page of hits."
     };
   }
-  // A module's version is read from the same project as the umbrella's only
-  // when the request named the umbrella by projectPath alone; any other
-  // request could reach another Fabric API release, so it gets the warning only.
+  // Keep the project's context, but pin the retry to a version listed by
+  // the umbrella. Resolution by projectPath alone can pick a different cached version.
   const target = input.target as CatalogTarget;
   if (
     output.hits.length === 0 &&
     target.kind === "dependency" &&
     target.projectPath !== undefined &&
     target.dependencyVersion === undefined &&
-    (output.warnings ?? []).some((warning) => FABRIC_UMBRELLA_SENTENCE.test(warning))
+    (output.warnings ?? []).some((warning) => warning.startsWith(FABRIC_MODULE_SEARCH_WARNING_OPENING))
   ) {
     return {
       tool: "source-search",
       params: {
         ...sameSearch,
-        target: { kind: "dependency", group: FABRIC_API_GROUP, name: "<fabric-module>", projectPath: target.projectPath }
+        target: {
+          kind: "dependency",
+          group: FABRIC_API_GROUP,
+          name: "<fabric-module>",
+          dependencyVersion: "<module-version>",
+          projectPath: target.projectPath
+        }
       },
       template: true,
-      reason: "Replace <fabric-module> with one of the bundled modules the warning lists."
+      reason: "Replace <fabric-module> and <module-version> with a name and version listed together in the warning."
     };
   }
   // A scope that matches no indexed path searches no file in any mode, and a
