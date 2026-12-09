@@ -18,6 +18,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `mixin-verify-target` now finds synthetic members. A lambda body such as `lambda$tick$0`, a bridge method, or a compiler-generated field such as `$VALUES` or `this$0` answered `not_found`, while `mixin-validate` resolved the same selector. Without `descriptor`, a regular member with the name still wins, so a bridge sharing a method's name does not make the answer ambiguous; a `descriptor` also matches synthetic members, so the bridge's descriptor selects the bridge. The `accessorAdvice` example snippets for a static target now declare `static`, with a throwing body for `@Accessor` and `@Invoker` as Mixin requires; before, they were always written as instance members.
 - `mod-search` with `searchType: "field"` now finds field declarations whose type has several generic arguments, such as `private final Map<String, Integer> cache;` or `public static final Supplier<Map<ResourceLocation, Block>> BLOCKS = () -> null;`, and fields declared `volatile` or `transient`. Before, a generic field with an initializer was reported as a method, and one without an initializer, or with `volatile` or `transient`, as plain content, so a `field` search missed them. A declaration still has to start with `public`, `private` or `protected`, and methods with generic return types, such as `public Map<A, B> get() {`, are still reported as methods.
 
+### Documentation
+
+- `docs/tool-reference.md` no longer says that `source-search` with `mapping: "intermediary"` or `"yarn"` on a `version`, `workspace` or `jar` target always fails with `ERR_MAPPING_NOT_APPLIED` before Minecraft 26.1: it fails only when the artifact the target resolves to has no sources jar or no known Minecraft version. The workaround it gives now resolves the artifact with `mapping: "obfuscated"`; resolving without `mapping`, as it advised, repeated the same error on a Yarn or Intermediary workspace.
+
 ## [9.0.0-rc.3] - 2026-12-08
 
 ### Changed
