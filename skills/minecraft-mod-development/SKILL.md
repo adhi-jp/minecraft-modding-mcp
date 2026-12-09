@@ -1,6 +1,6 @@
 ---
 name: minecraft-mod-development
-description: Build, debug, port, and inspect Minecraft Java Edition mods for Fabric, NeoForge, and Architectury, verifying Minecraft, loader, and dependency API facts with this MCP server's catalog tools before writing code. Use for Mixins, access wideners and access transformers, mappings and remapping, registries and resources, datagen, networking, GameTest, screens and HUD rendering, mod jar inspection, dependency API lookup, version migration, runtime logs and crash reports, and any answer that depends on a Minecraft API fact. Also use as a side reference while another planning, execution, or review skill is active.
+description: Build, debug, port, and inspect Minecraft Java Edition mods for Fabric, NeoForge, and Architectury, verifying Minecraft, loader, and dependency API facts with this MCP server's catalog tools before writing code. Use for Mixins, access wideners and access transformers, mappings and remapping, registries and resources, datagen, networking, GameTest, screens and HUD rendering, mod jar inspection, dependency API lookup, version migration, runtime logs and crash reports, and any answer that depends on a Minecraft API fact. Also use as a side reference while another planning, execution, or review skill is active, and load it before writing a prompt that hands Minecraft mod work or its review to another agent, such as a subagent or Codex.
 ---
 
 # Minecraft Mod Development

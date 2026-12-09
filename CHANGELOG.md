@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed
+
+- The `minecraft-mod-development` skill's description now also asks agents to load it before writing a prompt that hands Minecraft mod work or its review to another agent, such as a subagent or Codex.
+
 ## [9.0.0-rc.3] - 2026-12-08
 
 ### Changed
