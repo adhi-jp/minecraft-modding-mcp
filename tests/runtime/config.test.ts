@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { buildArtifactAlias, DEFAULTS, loadConfig, stableArtifactId } from "../../src/config.ts";
 import { ERROR_CODES } from "../../src/errors.ts";
@@ -226,6 +226,82 @@ test("loadConfig falls back to default repos when none are valid", async () => {
   }, () => {
     const config = loadConfig();
     assert.deepEqual(config.sourceRepos, DEFAULTS.sourceRepos);
+  });
+});
+
+/** Runs `fn` while recording what is written to stderr; the writes are swallowed. */
+function captureStderr(t: TestContext, fn: () => void): string {
+  const chunks: string[] = [];
+  const spy = t.mock.method(process.stderr, "write", (chunk: unknown) => {
+    chunks.push(String(chunk));
+    return true;
+  });
+  try {
+    fn();
+  } finally {
+    spy.mock.restore();
+  }
+  return chunks.join("");
+}
+
+function repoWarnings(output: string): Array<Record<string, unknown>> {
+  return output
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((event) => String(event.event).startsWith("config.source_repos"));
+}
+
+const VALID_REPO = "https://repo1.maven.org/maven2";
+
+for (const [label, entry, reason, secrets] of [
+  ["credentials", "https://user:secret@private.example.net/maven", "carries credentials", ["user", "secret", "private.example.net"]],
+  ["a username only", "https://token@private.example.net/maven", "carries credentials", ["token", "private.example.net"]],
+  ["a query string", "https://query.example.net/maven?token=abc123", "has a query string", ["abc123", "query.example.net"]],
+  ["a fragment", "https://fragment.example.net/maven#frag-secret", "has a fragment", ["frag-secret", "fragment.example.net"]],
+  ["a bare question mark", "https://bareq.example.net/maven?", "has a query string", ["bareq.example.net"]],
+  ["a bare hash", "https://bareh.example.net/maven#", "has a fragment", ["bareh.example.net"]],
+  ["a non-http scheme", "ftp://ftp.example.net/maven", "is not an http(s) URL", ["ftp.example.net"]]
+] as const) {
+  test(`loadConfig drops a source repo entry with ${label} and names only its position and reason`, async (t) => {
+    await withEnv({ MCP_SOURCE_REPOS: `${VALID_REPO},${entry},http://repo.example.net` }, () => {
+      let sourceRepos: readonly string[] = [];
+      const output = captureStderr(t, () => {
+        sourceRepos = loadConfig().sourceRepos;
+      });
+      assert.deepEqual(sourceRepos, [VALID_REPO, "http://repo.example.net"]);
+
+      const warnings = repoWarnings(output);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0]?.level, "warn");
+      assert.equal(warnings[0]?.position, 2);
+      assert.equal(warnings[0]?.reason, reason);
+      for (const secret of secrets) {
+        assert.ok(!output.includes(secret), `stderr must not contain ${secret}`);
+      }
+    });
+  });
+}
+
+test("loadConfig counts blank entries when it reports the position of a dropped source repo", async (t) => {
+  await withEnv({ MCP_SOURCE_REPOS: `${VALID_REPO}, ,https://user:secret@private.example.net/maven` }, () => {
+    const output = captureStderr(t, () => {
+      loadConfig();
+    });
+    assert.deepEqual(repoWarnings(output).map((event) => event.position), [3]);
+  });
+});
+
+test("loadConfig falls back to default repos when every entry has credentials, a query or a fragment", async (t) => {
+  await withEnv({
+    MCP_SOURCE_REPOS: "https://user:secret@a.example.net/m,https://b.example.net/m?token=x,https://c.example.net/m#f"
+  }, () => {
+    let sourceRepos: readonly string[] = [];
+    const output = captureStderr(t, () => {
+      sourceRepos = loadConfig().sourceRepos;
+    });
+    assert.deepEqual(sourceRepos, DEFAULTS.sourceRepos);
+    assert.deepEqual(repoWarnings(output).map((event) => event.position), [1, 2, 3]);
   });
 });
 

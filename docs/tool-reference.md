@@ -1380,7 +1380,7 @@ Path-based overrides treat blank values and the literal strings `undefined` and 
 | `MCP_SQLITE_PATH` | `<cacheDir>/source-cache.db` | SQLite database path. For a deferred source index, the server keeps a copy of the binary JAR in `<sqlitePath>.artifact-inputs/` so the artifact ID survives replacement of the original JAR. The copy counts toward the cache limit and is removed with its artifact. |
 | `MCP_SQLITE_CACHE_KB` | `8000` | SQLite page-cache size in KiB (applied as a negative `cache_size` pragma) |
 | `MCP_SQLITE_MMAP_SIZE` | `268435456` | SQLite `mmap_size` in bytes; `0` disables memory-mapped I/O |
-| `MCP_SOURCE_REPOS` | Maven Central + Fabric + Forge + NeoForge | Comma-separated Maven repository URLs |
+| `MCP_SOURCE_REPOS` | Maven Central + Fabric + Forge + NeoForge | Comma-separated Maven repository URLs. An entry that is not an http(s) URL, or that carries credentials, a query string or a fragment, is ignored, and a warning names its position in the list and the reason, never the URL; when no entry is left, the default list applies |
 | `MCP_LOCAL_M2` | `~/.m2/repository` | Local Maven repository path |
 | `MCP_ENABLE_INDEXED_SEARCH` | `true` | Enable indexed query path for `search-class-source` and `source-search` |
 | `MCP_MAPPING_SOURCE_PRIORITY` | `loom-first` | Mapping source priority (`loom-first` or `maven-first`) |

@@ -6,6 +6,7 @@ import type {
   Config,
   MappingVariant
 } from "./types.js";
+import { log } from "./logger.js";
 import { normalizePathForHost } from "./path-converter.js";
 
 const DEFAULTS = {
@@ -111,18 +112,23 @@ function parseNumber(
 }
 
 function parseRepos(envValue: string | undefined): string[] {
-  const entries = (envValue ?? "").split(",").map((value) => value.trim()).filter(Boolean);
-  if (entries.length === 0) {
-    return [...DEFAULTS.sourceRepos];
-  }
-
   const validated: string[] = [];
-  for (const entry of entries) {
-    const parsed = parseRepoUrl(entry);
-    if (parsed) {
-      validated.push(parsed);
+  (envValue ?? "").split(",").forEach((value, index) => {
+    const entry = value.trim();
+    if (!entry) {
+      return;
     }
-  }
+    const parsed = parseRepoUrl(entry);
+    if ("url" in parsed) {
+      validated.push(parsed.url);
+      return;
+    }
+    // Names the entry's position and the reason only: the entry itself can carry a token.
+    log("warn", "config.source_repos.entry_dropped", {
+      position: index + 1,
+      reason: parsed.reason
+    });
+  });
 
   return validated.length > 0 ? validated : [...DEFAULTS.sourceRepos];
 }
@@ -143,16 +149,27 @@ function parseBoolean(envValue: string | undefined, fallback: boolean): boolean 
   return fallback;
 }
 
-function parseRepoUrl(raw: string): string | undefined {
+function parseRepoUrl(raw: string): { url: string } | { reason: string } {
+  let parsed: URL;
   try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return undefined;
-    }
-    return raw;
+    parsed = new URL(raw);
   } catch {
-    return undefined;
+    return { reason: "is not an http(s) URL" };
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { reason: "is not an http(s) URL" };
+  }
+  if (parsed.username || parsed.password) {
+    return { reason: "carries credentials" };
+  }
+  // `search` and `hash` are empty for a bare `?` or `#`, but the artifact path would still land after it.
+  if (raw.includes("?")) {
+    return { reason: "has a query string" };
+  }
+  if (raw.includes("#")) {
+    return { reason: "has a fragment" };
+  }
+  return { url: raw };
 }
 
 function parseMappingSourcePriority(
