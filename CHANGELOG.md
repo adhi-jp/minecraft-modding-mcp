@@ -15,6 +15,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Fixed
 
 - A repository URL in `MCP_SOURCE_REPOS` that carries credentials (`https://user:token@host/...`), a query string or a fragment is now ignored at startup, like an entry that is not an http(s) URL. Such an entry never worked, but it was kept, and the full URL, token included, could appear in the server's repository-failover log line and in the `mappingArtifact` provenance of `symbol-map` items at `detail: "full"`. The server now logs one warning per ignored entry with its position in the list and the reason, never the URL itself; when no entry is left, the default repositories apply as before.
+- `mixin-verify-target` now finds synthetic members. A lambda body such as `lambda$tick$0`, a bridge method, or a compiler-generated field such as `$VALUES` or `this$0` answered `not_found`, while `mixin-validate` resolved the same selector. Without `descriptor`, a regular member with the name still wins, so a bridge sharing a method's name does not make the answer ambiguous; a `descriptor` also matches synthetic members, so the bridge's descriptor selects the bridge. The `accessorAdvice` example snippets for a static target now declare `static`, with a throwing body for `@Accessor` and `@Invoker` as Mixin requires; before, they were always written as instance members.
 
 ## [9.0.0-rc.3] - 2026-12-08
 

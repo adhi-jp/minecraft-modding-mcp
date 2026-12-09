@@ -160,18 +160,24 @@ function buildExampleSnippet(
       const modifiers = isStatic ? "private static" : "private";
       return `${finalTag}${modifiers} <type> ${targetName};`;
     }
-    return `@Shadow\nprivate <returnType> ${targetName}(<params>);`;
+    return `@Shadow\nprivate ${isStatic ? "static " : ""}<returnType> ${targetName}(<params>);`;
   }
   if (annotation === "@Accessor") {
     const accessorName = mixinMemberName ?? `get${targetName.charAt(0).toUpperCase()}${targetName.slice(1)}`;
     const isSetter = mixinMemberName !== undefined && /^set[A-Z]/.test(mixinMemberName);
     if (isSetter) {
-      return `@Accessor("${targetName}")\nvoid ${accessorName}(<type> value);`;
+      return isStatic
+        ? `@Accessor("${targetName}")\nstatic void ${accessorName}(<type> value) {\n    throw new AssertionError();\n}`
+        : `@Accessor("${targetName}")\nvoid ${accessorName}(<type> value);`;
     }
-    return `@Accessor("${targetName}")\n<returnType> ${accessorName}();`;
+    return isStatic
+      ? `@Accessor("${targetName}")\nstatic <returnType> ${accessorName}() {\n    throw new AssertionError();\n}`
+      : `@Accessor("${targetName}")\n<returnType> ${accessorName}();`;
   }
   const invokerName = mixinMemberName ?? `invoke${targetName.charAt(0).toUpperCase()}${targetName.slice(1)}`;
-  return `@Invoker("${targetName}")\n<returnType> ${invokerName}(<params>);`;
+  return isStatic
+    ? `@Invoker("${targetName}")\nstatic <returnType> ${invokerName}(<params>) {\n    throw new AssertionError();\n}`
+    : `@Invoker("${targetName}")\n<returnType> ${invokerName}(<params>);`;
 }
 
 function inferAnnotation(
@@ -356,7 +362,7 @@ export class VerifyMixinTargetService {
         fqn: owner,
         jarPath: resolved.binaryJarPath,
         access: "all",
-        includeSynthetic: false,
+        includeSynthetic: true,
         includeInherited: false
       });
     } catch (error) {
@@ -387,12 +393,18 @@ export class VerifyMixinTargetService {
       member.kind === "method"
         ? [...signature.constructors, ...signature.methods]
         : [...signature.fields];
-    const allMemberNames = memberPool.map((m) => m.name);
-    const exactNameHits = memberPool.filter((m) => m.name === memberName);
+    const nonSyntheticPool = memberPool.filter((m) => !m.isSynthetic);
+    const allMemberNames = nonSyntheticPool.map((m) => m.name);
+    const allNameHits = memberPool.filter((m) => m.name === memberName);
+    // Synthetic members (lambda bodies, bridges, $VALUES, this$0) answer a lookup
+    // only when the name is not also carried by a regular member, so a bridge
+    // sharing a name never turns an unambiguous lookup into an ambiguous one.
+    const nonSyntheticNameHits = allNameHits.filter((m) => !m.isSynthetic);
+    const exactNameHits = nonSyntheticNameHits.length > 0 ? nonSyntheticNameHits : allNameHits;
     let matches: VerifyMixinTargetMatch[];
     let candidates: VerifyMixinTargetCandidate[] = [];
     if (member.descriptor) {
-      const descriptorHits = exactNameHits.filter((m) => m.jvmDescriptor === member.descriptor);
+      const descriptorHits = allNameHits.filter((m) => m.jvmDescriptor === member.descriptor);
       if (descriptorHits.length > 0) {
         matches = descriptorHits.map((m) => buildMatch(m, member.kind));
       } else {
@@ -410,7 +422,7 @@ export class VerifyMixinTargetService {
     if (matches.length === 0 && candidates.length === 0) {
       const suggestions = suggestSimilar(memberName, allMemberNames);
       candidates = suggestions.flatMap((suggestion) =>
-        memberPool
+        nonSyntheticPool
           .filter((m) => m.name === suggestion)
           .map((m) => ({
             name: m.name,

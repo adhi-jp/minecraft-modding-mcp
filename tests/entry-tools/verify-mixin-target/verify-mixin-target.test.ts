@@ -55,12 +55,15 @@ function buildDeps(members: {
         warnings: []
       };
     },
-    getSignature: async () => {
+    // Like the real bytecode reader, drop synthetic members unless asked for them.
+    getSignature: async (request) => {
       if (members.signatureError) throw members.signatureError;
+      const visible = (list: Member[] | undefined) =>
+        (list ?? []).filter((m) => request.includeSynthetic || !m.isSynthetic);
       return {
-        constructors: members.constructors ?? [],
-        methods: members.methods ?? [],
-        fields: members.fields ?? [],
+        constructors: visible(members.constructors),
+        methods: visible(members.methods),
+        fields: visible(members.fields),
         warnings: []
       };
     }
@@ -1100,4 +1103,251 @@ test("C29b: the missing-binary-jar failure stays code_issue when the caller name
       return true;
     }
   );
+});
+
+const ACC_PUBLIC = 0x0001;
+const ACC_PRIVATE = 0x0002;
+const ACC_STATIC = 0x0008;
+const ACC_FINAL = 0x0010;
+const ACC_BRIDGE_SYNTHETIC = 0x1040;
+const ACC_SYNTHETIC = 0x1000;
+
+function member(name: string, jvmDescriptor: string, accessFlags: number, isSynthetic: boolean): Member {
+  return {
+    ownerFqn: "Owner",
+    name,
+    javaSignature: `${name}${jvmDescriptor}`,
+    jvmDescriptor,
+    accessFlags,
+    isSynthetic
+  };
+}
+
+test("a lambda body that only exists as a synthetic method is found by name", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({
+      methods: [
+        member("tick", "()V", ACC_PUBLIC, false),
+        member("lambda$tick$0", "(I)V", ACC_PRIVATE | ACC_SYNTHETIC, true)
+      ]
+    })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "lambda$tick$0" }
+  });
+  assert.equal(result.exists, true);
+  assert.equal(result.matches.length, 1);
+  assert.equal(result.matches[0]!.name, "lambda$tick$0");
+  assert.equal(result.matches[0]!.descriptor, "(I)V");
+});
+
+test("a synthetic field such as $VALUES is found by name", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({
+      fields: [
+        member("NORTH", "LOwner;", ACC_PUBLIC | ACC_STATIC | ACC_FINAL, false),
+        member("$VALUES", "[LOwner;", ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC, true)
+      ]
+    })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "field", name: "$VALUES" }
+  });
+  assert.equal(result.exists, true);
+  assert.equal(result.matches.length, 1);
+  assert.equal(result.matches[0]!.name, "$VALUES");
+  assert.equal(result.matches[0]!.descriptor, "[LOwner;");
+});
+
+const bridgePair = () => [
+  member("apply", "(Ljava/lang/String;)Ljava/lang/String;", ACC_PUBLIC, false),
+  member("apply", "(Ljava/lang/Object;)Ljava/lang/Object;", ACC_PUBLIC | ACC_BRIDGE_SYNTHETIC, true)
+];
+
+test("a real method and a bridge sharing a name, no descriptor, answers with the real method only", async () => {
+  const service = new VerifyMixinTargetService(buildDeps({ methods: bridgePair() }));
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "apply" }
+  });
+  assert.equal(result.exists, true);
+  assert.equal(result.matches.length, 1);
+  assert.equal(result.matches[0]!.descriptor, "(Ljava/lang/String;)Ljava/lang/String;");
+  assert.ok(result.accessorAdvice, "a single match keeps its accessorAdvice");
+});
+
+test("the bridge's descriptor finds the bridge", async () => {
+  const service = new VerifyMixinTargetService(buildDeps({ methods: bridgePair() }));
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "apply", descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;" }
+  });
+  assert.equal(result.exists, true);
+  assert.equal(result.matches.length, 1);
+  assert.equal(result.matches[0]!.descriptor, "(Ljava/lang/Object;)Ljava/lang/Object;");
+  assert.ok(result.matches[0]!.accessFlags.includes("bridge"));
+});
+
+test("the real method's descriptor finds the real method", async () => {
+  const service = new VerifyMixinTargetService(buildDeps({ methods: bridgePair() }));
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "apply", descriptor: "(Ljava/lang/String;)Ljava/lang/String;" }
+  });
+  assert.equal(result.exists, true);
+  assert.equal(result.matches.length, 1);
+  assert.equal(result.matches[0]!.descriptor, "(Ljava/lang/String;)Ljava/lang/String;");
+  assert.equal(result.matches[0]!.accessFlags.includes("bridge"), false);
+});
+
+test("a miss suggests only non-synthetic names", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({
+      methods: [
+        member("tickServer", "()V", ACC_PUBLIC, false),
+        member("lambda$tickServer$0", "()V", ACC_PRIVATE | ACC_SYNTHETIC, true)
+      ]
+    })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "tickServr" }
+  });
+  assert.equal(result.exists, false);
+  assert.equal(result.candidates.some((c) => c.name === "tickServer"), true);
+  assert.equal(
+    result.candidates.some((c) => c.name.startsWith("lambda$")),
+    false,
+    "synthetic names must not appear as suggestions"
+  );
+});
+
+test("a descriptor mismatch on a name shared by a real method and a bridge lists only the real method as a candidate", async () => {
+  const service = new VerifyMixinTargetService(buildDeps({ methods: bridgePair() }));
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "apply", descriptor: "()V" }
+  });
+  assert.equal(result.exists, false);
+  assert.equal(result.candidates.length, 1);
+  assert.equal(result.candidates[0]!.descriptor, "(Ljava/lang/String;)Ljava/lang/String;");
+});
+
+const ACC_PRIVATE_STATIC_SYNTHETIC = ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC;
+
+test("an @Invoker template for a static lambda body is declared static", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({ methods: [member("lambda$tick$0", "(I)V", ACC_PRIVATE_STATIC_SYNTHETIC, true)] })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "lambda$tick$0" },
+    mixinMemberName: "invokeTick"
+  });
+  assert.equal(result.accessorAdvice?.suggestedAnnotation, "@Invoker");
+  assert.equal(
+    result.accessorAdvice?.exampleSnippet,
+    '@Invoker("lambda$tick$0")\nstatic <returnType> invokeTick(<params>) {\n    throw new AssertionError();\n}'
+  );
+});
+
+test("an @Accessor getter template for a static $VALUES field is declared static", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({ fields: [member("$VALUES", "[LOwner;", ACC_PRIVATE_STATIC_SYNTHETIC | ACC_FINAL, true)] })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "field", name: "$VALUES" },
+    mixinMemberName: "getValues"
+  });
+  assert.equal(result.accessorAdvice?.suggestedAnnotation, "@Accessor");
+  assert.equal(
+    result.accessorAdvice?.exampleSnippet,
+    '@Accessor("$VALUES")\nstatic <returnType> getValues() {\n    throw new AssertionError();\n}'
+  );
+});
+
+test("an @Accessor setter template for a static field is declared static", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({ fields: [member("counter", "I", ACC_PRIVATE | ACC_STATIC, false)] })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "field", name: "counter" },
+    mixinMemberName: "setCounter"
+  });
+  assert.equal(result.accessorAdvice?.suggestedAnnotation, "@Accessor");
+  assert.equal(
+    result.accessorAdvice?.exampleSnippet,
+    '@Accessor("counter")\nstatic void setCounter(<type> value) {\n    throw new AssertionError();\n}'
+  );
+});
+
+test("a @Shadow method template for a static private method is declared static", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({ methods: [member("helper", "()V", ACC_PRIVATE | ACC_STATIC, false)] })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "helper" },
+    mixinMemberName: "helperShadow"
+  });
+  assert.equal(result.accessorAdvice?.suggestedAnnotation, "@Shadow");
+  assert.equal(
+    result.accessorAdvice?.exampleSnippet,
+    "@Shadow\nprivate static <returnType> helper(<params>);"
+  );
+});
+
+test("the candidate templates for a static private method without mixinMemberName are declared static", async () => {
+  const service = new VerifyMixinTargetService(
+    buildDeps({ methods: [member("helper", "()V", ACC_PRIVATE | ACC_STATIC, false)] })
+  );
+  const result = await service.execute({
+    ...baseInput,
+    member: { kind: "method", name: "helper" }
+  });
+  const snippets = result.accessorAdvice?.candidates?.map((c) => c.exampleSnippet);
+  assert.deepEqual(snippets, [
+    "@Shadow\nprivate static <returnType> helper(<params>);",
+    '@Invoker("helper")\nstatic <returnType> invokeHelper(<params>) {\n    throw new AssertionError();\n}'
+  ]);
+});
+
+test("the templates for non-static private members keep the instance form", async () => {
+  const methodService = new VerifyMixinTargetService(
+    buildDeps({ methods: [member("helper", "()V", ACC_PRIVATE, false)] })
+  );
+  const invoker = await methodService.execute({
+    ...baseInput,
+    member: { kind: "method", name: "helper" },
+    mixinMemberName: "invokeHelper"
+  });
+  assert.equal(
+    invoker.accessorAdvice?.exampleSnippet,
+    '@Invoker("helper")\n<returnType> invokeHelper(<params>);'
+  );
+  const shadow = await methodService.execute({
+    ...baseInput,
+    member: { kind: "method", name: "helper" },
+    mixinMemberName: "helperShadow"
+  });
+  assert.equal(shadow.accessorAdvice?.exampleSnippet, "@Shadow\nprivate <returnType> helper(<params>);");
+  const fieldService = new VerifyMixinTargetService(
+    buildDeps({ fields: [member("counter", "I", ACC_PRIVATE, false)] })
+  );
+  const getter = await fieldService.execute({
+    ...baseInput,
+    member: { kind: "field", name: "counter" },
+    mixinMemberName: "getCounter"
+  });
+  assert.equal(getter.accessorAdvice?.exampleSnippet, '@Accessor("counter")\n<returnType> getCounter();');
+  const setter = await fieldService.execute({
+    ...baseInput,
+    member: { kind: "field", name: "counter" },
+    mixinMemberName: "setCounter"
+  });
+  assert.equal(setter.accessorAdvice?.exampleSnippet, '@Accessor("counter")\nvoid setCounter(<type> value);');
 });
