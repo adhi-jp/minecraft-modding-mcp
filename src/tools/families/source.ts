@@ -829,6 +829,14 @@ function summaryMembers(block: MembersBlock, input: MemberListInput): MembersBlo
   };
 }
 
+function withoutMappingType(context: GetClassMembersOutput["context"] | undefined) {
+  if (context === undefined) {
+    return undefined;
+  }
+  const { mappingType: _placeholder, ...rest } = context;
+  return rest;
+}
+
 function summaryFallback(fallback: NonNullable<GetClassMembersOutput["decompiledFallback"]>) {
   const reduce = (member: { name: string }) => ({ name: member.name });
   return {
@@ -1047,7 +1055,8 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
           decompiledMemberCounts: output.decompiledMemberCounts,
           unavailableReason: output.unavailableReason
         }),
-        context: output.context,
+        // The services fill `mappingType` with the placeholder "unknown"; the catalog does not publish it.
+        context: withoutMappingType(output.context),
         ...itemContext(shared, artifact.mappingApplied, output, output.returnedNamespace),
         provenance: output.provenance,
         qualityFlags: output.qualityFlags,

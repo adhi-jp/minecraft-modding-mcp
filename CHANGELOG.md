@@ -10,6 +10,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Changed
 
 - The `minecraft-mod-development` skill's description now also asks agents to load it before writing a prompt that hands Minecraft mod work or its review to another agent, such as a subagent or Codex.
+- `member-list` no longer returns `context.mappingType` at `detail: "full"`. The field always held the placeholder `"unknown"`; the namespace of the returned names is the item's `mappingApplied`. The other `context` fields are unchanged, and the deprecated 8.x `get-class-members` still returns it.
 
 ### Fixed
 

@@ -1521,6 +1521,17 @@ test("member-list keeps every item's class name and status at every detail level
   assert.ok(levels.summary![1]!.error);
 });
 
+test("member-list leaves the placeholder mappingType out of the full-detail context and keeps the other context fields", async () => {
+  const { envelope } = await catalog("member-list", { target: jarTarget(), classes: ["com.example.Widget"], detail: "full" });
+  const context = envelope.result!.items![0]!.context;
+  assert.ok(context, "full keeps the context");
+  assert.equal("mappingType" in context, false, JSON.stringify(context));
+  assert.deepEqual(
+    Object.keys(context).sort(),
+    ["generatedAt", "jarSignature", "mappingNamespace", "minecraftVersion"]
+  );
+});
+
 test("withDescriptors and withAnnotations hold at every detail level, and withProvenance adds the diagnostics", async () => {
   for (const detail of DETAIL_LEVELS) {
     const plain = await catalog("member-list", { target: jarTarget(), classes: ["com.example.Gadget"], detail });
