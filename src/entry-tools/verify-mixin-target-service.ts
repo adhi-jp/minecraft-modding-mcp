@@ -160,7 +160,9 @@ function buildExampleSnippet(
       const modifiers = isStatic ? "private static" : "private";
       return `${finalTag}${modifiers} <type> ${targetName};`;
     }
-    return `@Shadow\nprivate ${isStatic ? "static " : ""}<returnType> ${targetName}(<params>);`;
+    return isStatic
+      ? `@Shadow\nprivate static <returnType> ${targetName}(<params>) {\n    throw new AssertionError();\n}`
+      : `@Shadow\nprivate <returnType> ${targetName}(<params>);`;
   }
   if (annotation === "@Accessor") {
     const accessorName = mixinMemberName ?? `get${targetName.charAt(0).toUpperCase()}${targetName.slice(1)}`;

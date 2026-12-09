@@ -1297,7 +1297,7 @@ test("a @Shadow method template for a static private method is declared static",
   assert.equal(result.accessorAdvice?.suggestedAnnotation, "@Shadow");
   assert.equal(
     result.accessorAdvice?.exampleSnippet,
-    "@Shadow\nprivate static <returnType> helper(<params>);"
+    "@Shadow\nprivate static <returnType> helper(<params>) {\n    throw new AssertionError();\n}"
   );
 });
 
@@ -1311,7 +1311,7 @@ test("the candidate templates for a static private method without mixinMemberNam
   });
   const snippets = result.accessorAdvice?.candidates?.map((c) => c.exampleSnippet);
   assert.deepEqual(snippets, [
-    "@Shadow\nprivate static <returnType> helper(<params>);",
+    "@Shadow\nprivate static <returnType> helper(<params>) {\n    throw new AssertionError();\n}",
     '@Invoker("helper")\nstatic <returnType> invokeHelper(<params>) {\n    throw new AssertionError();\n}'
   ]);
 });
