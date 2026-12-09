@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -218,6 +218,52 @@ test("detectProjectMinecraftVersion returns undefined for whitespace-only values
   await writeFile(join(root, "gradle.properties"), "minecraft_version=   \n", "utf8");
   const service = new WorkspaceMappingService();
   assert.equal(await service.detectProjectMinecraftVersion(root), undefined);
+});
+
+// --- listDeclaredMinecraftVersions -------------------------------------------
+
+test("listDeclaredMinecraftVersions lists every module's declared version under each key, skipping build output", async () => {
+  const { WorkspaceMappingService } = await import("../../src/workspace-mapping-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "mc-ver-list-"));
+  await writeFile(join(root, "gradle.properties"), "minecraft_version=26.1\norg.gradle.jvmargs=-Xmx1G\n", "utf8");
+  for (const [dir, content] of [
+    ["legacy", "mc_version = 1.21.11 \nminecraftVersion=1.21.10\n"],
+    ["spaced", "  minecraft_version: 1.21.9\n\tmc_version : 1.20.4\n"],
+    ["blank", "minecraft_version=\nmc_version=\n"],
+    ["build", "minecraft_version=1.20.1\n"],
+    [join("nested", ".gradle"), "minecraft_version=1.19.4\n"]
+  ]) {
+    await mkdir(join(root, dir), { recursive: true });
+    await writeFile(join(root, dir, "gradle.properties"), content, "utf8");
+  }
+  const service = new WorkspaceMappingService();
+  assert.deepEqual(
+    (await service.listDeclaredMinecraftVersions(root)).sort(),
+    ["1.20.4", "1.21.10", "1.21.11", "1.21.9", "26.1"]
+  );
+});
+
+test("listDeclaredMinecraftVersions reads a root gradle.properties that is a symbolic link, once", async (t) => {
+  const { WorkspaceMappingService } = await import("../../src/workspace-mapping-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "mc-ver-list-link-"));
+  await writeFile(join(root, "versions.properties"), "minecraft_version=1.21.11\n", "utf8");
+  try {
+    await symlink(join(root, "versions.properties"), join(root, "gradle.properties"));
+  } catch {
+    t.skip("symbolic links cannot be created here");
+    return;
+  }
+  const service = new WorkspaceMappingService();
+  assert.deepEqual(await service.listDeclaredMinecraftVersions(root), ["1.21.11"]);
+});
+
+test("listDeclaredMinecraftVersions returns nothing when no gradle.properties names a version", async () => {
+  const { WorkspaceMappingService } = await import("../../src/workspace-mapping-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "mc-ver-list-none-"));
+  const service = new WorkspaceMappingService();
+  assert.deepEqual(await service.listDeclaredMinecraftVersions(root), [], "no gradle.properties at all");
+  await writeFile(join(root, "gradle.properties"), "org.gradle.jvmargs=-Xmx1G\n", "utf8");
+  assert.deepEqual(await service.listDeclaredMinecraftVersions(root), [], "a gradle.properties without a version key");
 });
 
 // --- isSafeMavenVersionToken -------------------------------------------------

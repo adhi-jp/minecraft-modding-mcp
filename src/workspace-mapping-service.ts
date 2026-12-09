@@ -597,6 +597,38 @@ export class WorkspaceMappingService {
     return undefined;
   }
 
+  /**
+   * Every Minecraft version that a gradle.properties under `projectPath` declares
+   * (`minecraft_version`, `mc_version` or `minecraftVersion`, with `=` or `:`,
+   * each value of each file), in the modules the build-script scan reaches. The
+   * root file is read as `detectProjectMinecraftVersion` reads it, through a
+   * symbolic link too; module files are found without following links.
+   * Unreadable files are skipped.
+   */
+  async listDeclaredMinecraftVersions(projectPath: string): Promise<string[]> {
+    const root = resolve(projectPath);
+    const rootFile = resolve(root, "gradle.properties");
+    const moduleFiles = (await fastGlob.glob(["**/gradle.properties"], {
+      ...PROJECT_TREE_GLOB_OPTIONS,
+      cwd: root,
+      absolute: true,
+      onlyFiles: true,
+      ignore: GRADLE_PROJECT_GLOB_IGNORE
+    })).filter((filePath) => resolve(filePath) !== rootFile);
+    const versions = await mapWithConcurrencyLimit([rootFile, ...moduleFiles], WORKSPACE_FILE_READ_CONCURRENCY, async (filePath) => {
+      let content: string;
+      try {
+        content = await readFile(filePath, "utf8");
+      } catch {
+        return [];
+      }
+      return [...content.matchAll(/^[ \t]*(?:minecraft_version|mc_version|minecraftVersion)[ \t]*[=:][ \t]*(.*)$/gm)]
+        .map((match) => match[1]!.trim())
+        .filter((value) => value.length > 0);
+    });
+    return versions.flat();
+  }
+
   async detectDependencyVersion(
     projectPath: string,
     group: string,

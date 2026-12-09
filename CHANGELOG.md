@@ -11,6 +11,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 - The `minecraft-mod-development` skill's description now also asks agents to load it before writing a prompt that hands Minecraft mod work or its review to another agent, such as a subagent or Codex.
 - `member-list` no longer returns `context.mappingType` at `detail: "full"`. The field always held the placeholder `"unknown"`; the namespace of the returned names is the item's `mappingApplied`. The other `context` fields are unchanged, and the deprecated 8.x `get-class-members` still returns it.
+- `mixin-validate` and `project-validate` now validate a Minecraft 26.1 or later project whose build declares no mapping, instead of blocking. A Loom build for these releases has no `mappings` line because they ship Mojang names, so when you omit `mapping` and pass `projectPath`, the tools use `mojang` and add a `mapping-inferred` info warning; before, such a call returned `status: "blocked"` with a `mapping-unresolved` warning. An access widener with a `named` header in such a project is now read as Mojang names rather than Yarn names. The call still blocks as before when the version is before 26.1 or unknown, when the build scripts declare mappings that disagree, when the project has no readable `build.gradle(.kts)`, or when any `gradle.properties` in the project names a version before 26.1 in `minecraft_version`, `mc_version` or `minecraftVersion`, such as an older module whose mapping is set in a convention plugin. An explicit `mapping` is always used as given.
 
 ### Fixed
 

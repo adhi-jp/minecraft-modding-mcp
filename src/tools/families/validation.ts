@@ -32,6 +32,7 @@ import type {
 } from "../../source-service.js";
 import type { StageEmitter } from "../../stage-emitter.js";
 import type { AccessTransformerNamespace, SourceMapping } from "../../types.js";
+import { isUnobfuscatedVersion } from "../../version-service.js";
 import {
   defaultNamespaceFailure,
   describeResolvedArtifact,
@@ -241,18 +242,43 @@ async function readProjectVersion(services: CatalogServices, projectPath: string
   return detected?.trim() || undefined;
 }
 
-/** The mapping the project's build declares, or why none could be read. */
+/**
+ * The mapping the project's build declares, or why none could be read;
+ * `undeclared` when the build scripts hold no mapping declaration at all.
+ */
 async function readProjectMapping(
   services: CatalogServices,
   projectPath: string
-): Promise<{ mapping?: SourceMapping; reason?: string }> {
+): Promise<{ mapping?: SourceMapping; reason?: string; undeclared: boolean }> {
   try {
     const detection = await services.workspaceMappingService.detectCompileMapping({ projectPath });
-    if (detection.resolved && detection.mappingApplied !== undefined) return { mapping: detection.mappingApplied };
-    return { reason: detection.warnings[0] };
+    if (detection.resolved && detection.mappingApplied !== undefined) {
+      return { mapping: detection.mappingApplied, undeclared: false };
+    }
+    return { reason: detection.warnings[0], undeclared: !detection.resolved && detection.evidence.length === 0 };
   } catch (caught) {
-    return { reason: caught instanceof Error ? caught.message : String(caught) };
+    return { reason: caught instanceof Error ? caught.message : String(caught), undeclared: false };
   }
+}
+
+/**
+ * Whether an omitted mapping is `mojang`: the build scripts declare none, the
+ * Minecraft version ships Mojang names (26.1 on), and there is a build to read,
+ * as the symbol tools decide for a workspace. Every gradle.properties under the
+ * project must also name such a version, because project-validate checks every
+ * module's mixin configs and an older module may declare its mapping where the
+ * build-script scan does not look, such as a convention plugin.
+ */
+async function infersMojang(
+  services: CatalogServices,
+  projectPath: string,
+  version: string | undefined,
+  read: { undeclared: boolean }
+): Promise<boolean> {
+  if (!read.undeclared || version === undefined || !isUnobfuscatedVersion(version)) return false;
+  const workspace = services.workspaceMappingService;
+  if (!(await workspace.hasReadableBuildScript(projectPath))) return false;
+  return (await workspace.listDeclaredMinecraftVersions(projectPath)).every(isUnobfuscatedVersion);
 }
 
 function versionReadWarning(version: string, projectPath: string): CatalogWarning {
@@ -265,6 +291,16 @@ function versionReadWarning(version: string, projectPath: string): CatalogWarnin
 
 function mappingReadWarning(mapping: string): CatalogWarning {
   return { code: "mapping-from-project", severity: "info", message: `Read mapping ${mapping} from the project's build script.` };
+}
+
+function mappingInferredWarning(version: string): CatalogWarning {
+  return {
+    code: "mapping-inferred",
+    severity: "info",
+    message:
+      `No mapping was given and the build scripts declare none; Minecraft ${version} ships Mojang names, ` +
+      "so mapping mojang is used."
+  };
 }
 
 function versionMissingWarning(projectPath: string): CatalogWarning {
@@ -316,7 +352,12 @@ const mixinValidateInput = z
       .optional()
       .describe("Loom project: jar lookup, config source roots, default version and mapping."),
     version: nonEmptyString.optional().describe("Minecraft version; required without projectPath."),
-    mapping: mappingSchema.optional().describe("Namespace of the mixin's names; required without projectPath."),
+    mapping: mappingSchema
+      .optional()
+      .describe(
+        "Namespace of the mixin's names; required without projectPath; with it, default read from the build " +
+          "(can be mojang for a 26.1+ build declaring none)."
+      ),
     scope: z.enum(ARTIFACT_SCOPES).optional().describe("vanilla (default), merged or loader; the latter two need projectPath."),
     detail: detailSchema("summary").describe("standard adds explanations and next actions; full adds all evidence.")
   })
@@ -456,8 +497,9 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
   description:
     "Validate Mixin classes against a Minecraft version's bytecode. Pass exactly one of source, paths, configPaths " +
     "or discover:true (each *.mixins.json under projectPath). Without projectPath, version and mapping are required; " +
-    "with it, an omitted one is read from the project, else the call is blocked. " +
-    'Example: {"configPaths":["/p/src/main/resources/m.mixins.json"],"projectPath":"/p"}',
+    "with it, an omitted one is read from the project (a 26.1+ build declaring none can mean mojang), " +
+    "else the call is blocked. " +
+    'Example: {"discover":true,"projectPath":"/p"}',
   annotations: { readOnlyHint: true },
   inputSchema: mixinValidateInput,
   examples: [
@@ -493,7 +535,10 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
       const read = await readProjectMapping(services, projectPath);
       mapping = read.mapping;
       if (mapping !== undefined) warnings.push(mappingReadWarning(mapping));
-      else {
+      else if (await infersMojang(services, projectPath, version, read)) {
+        mapping = "mojang";
+        warnings.push(mappingInferredWarning(version!));
+      } else {
         missing.push("mapping");
         warnings.push(mappingMissingWarning(read.reason));
       }
@@ -594,7 +639,9 @@ type DiscoverKind = (typeof DISCOVER_KINDS)[number];
 const projectValidateInput = z.strictObject({
   projectPath: nonEmptyString.describe("Root of the Loom workspace to search."),
   version: nonEmptyString.optional().describe("Minecraft version; default read from gradle.properties."),
-  mapping: mappingSchema.optional().describe("Namespace of the mixins' names; default read from the build."),
+  mapping: mappingSchema
+    .optional()
+    .describe("Namespace of the mixins' names; default read from the build (can be mojang for a 26.1+ build declaring none)."),
   discover: z
     .array(z.enum(DISCOVER_KINDS))
     .min(1)
@@ -866,7 +913,8 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
   name: "project-validate",
   description:
     "Find and validate a Loom workspace's mixin configs and access wideners (access transformers on request) and " +
-    "report each file's status. version and mapping default to the project's (gradle.properties, build script); " +
+    "report each file's status. version and mapping default to the project's (gradle.properties, build script; " +
+    "a 26.1+ build that declares no mapping can mean mojang); " +
     "when one is needed and cannot be read, the call is blocked. Long-running. " +
     'Example: {"projectPath":"/path/to/project"}',
   annotations: { readOnlyHint: true },
@@ -890,8 +938,12 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
     if (mapping === undefined) {
       const read = await readProjectMapping(services, projectPath);
       mapping = read.mapping;
+      const version = mapping === undefined ? input.version ?? (await readProjectVersion(services, projectPath)) : undefined;
       if (mapping !== undefined) {
         warnings.push(mappingReadWarning(mapping));
+      } else if (await infersMojang(services, projectPath, version, read)) {
+        mapping = "mojang";
+        warnings.push(mappingInferredWarning(version!));
       } else {
         const discovered = await discoverFiles(projectPath, input.discover);
         initialDiscovery = discovered;
@@ -899,7 +951,7 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
           // Mixin names cannot be looked up without their namespace.
           const missing: Array<keyof typeof PLACEHOLDERS> = ["mapping"];
           const blockedWarnings: Array<string | CatalogWarning> = [mappingMissingWarning(read.reason)];
-          if (input.version === undefined && (await readProjectVersion(services, projectPath)) === undefined) {
+          if (version === undefined) {
             missing.unshift("version");
             blockedWarnings.unshift(versionMissingWarning(projectPath));
           }

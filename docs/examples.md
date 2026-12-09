@@ -463,7 +463,7 @@ The preview writes nothing: it reports the `outputJar` the remap would write and
 }
 ```
 
-The version comes from `gradle.properties` and the mapping from the build scripts unless you pass `version` or `mapping`. `result.project.items` names every mixin config and access widener found, each with its `status` and `errors`; when one is not `ok`, `meta.nextActions` holds the same call with `"detail": "standard"`, which adds each file's issues. When a needed version or mapping cannot be read, `status` is `"blocked"` and the next action is a template with `"<minecraft-version>"` or `"<mapping>"` to fill in. Add `"discover": ["mixins", "access-wideners", "access-transformers"]` to include access transformers. The call has the server's long-running deadline and runs alone.
+The version comes from `gradle.properties` and the mapping from the build scripts unless you pass `version` or `mapping`; on 26.1 and later a build that declares no mapping can be validated as `mojang`, with a `mapping-inferred` warning (the [tool reference](tool-reference.md#mixin-validate) lists the conditions). `result.project.items` names every mixin config and access widener found, each with its `status` and `errors`; when one is not `ok`, `meta.nextActions` holds the same call with `"detail": "standard"`, which adds each file's issues. When a needed version or mapping is still unknown, `status` is `"blocked"` and the next action is a template with `"<minecraft-version>"` or `"<mapping>"` to fill in. Add `"discover": ["mixins", "access-wideners", "access-transformers"]` to include access transformers. The call has the server's long-running deadline and runs alone.
 
 ### Validate mixin configs
 

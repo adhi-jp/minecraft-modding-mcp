@@ -16,7 +16,10 @@
  *    config and mixin sources (one valid mixin, one with a missing method and
  *    field, one with a missing target class), some with a fabric.mod.json and
  *    an access widener; the projects differ in what they declare: version and
- *    mapping, only one of them, neither, or no files to validate;
+ *    mapping, only one of them, neither, or no files to validate; and 26.1
+ *    projects without a mapping declaration, which take Mojang names unless
+ *    their declarations conflict, a build script is missing or a module names
+ *    an older version;
  *  - access wideners checked with `mapping: "intermediary"` on 1.21.10, whose
  *    mapping files cannot be downloaded here, so their class names cannot be
  *    mapped (the uncertain entries of access-validate);
@@ -162,6 +165,8 @@ type ProjectSpec = {
   mojangMappings?: boolean;
   mixins?: readonly string[];
   accessWidener?: "valid" | "invalid";
+  /** The access widener's header namespace; default `official`, the jar's own names. */
+  widenerHeader?: string;
   accessTransformer?: boolean;
 };
 
@@ -198,7 +203,7 @@ function writeProject(name: string, spec: ProjectSpec): string {
     const field = spec.accessWidener === "valid" ? "d" : "nope";
     writeFileSync(
       join(dir, RESOURCES, "example.accesswidener"),
-      `accessWidener v2 official\naccessible class a/b/C\naccessible field a/b/C ${field} I\n`
+      `accessWidener v2 ${spec.widenerHeader ?? "official"}\naccessible class a/b/C\naccessible field a/b/C ${field} I\n`
     );
   }
   if (spec.accessTransformer === true) {
@@ -236,6 +241,27 @@ const NO_METHOD = writeProject("no-method", { version: OBF_VERSION, mixins: ["No
 const TWO_NO_METHOD = writeProject("two-no-method", { version: OBF_VERSION, mixins: ["NoMethodMixin", "OtherNoMethodMixin"] });
 /** Version and mapping declared, nothing to validate. */
 const EMPTY = writeProject("empty", { version: MOJ_VERSION, mojangMappings: true });
+/** 26.1, whose build declares no mapping (26.1 ships Mojang names), with the valid mixin. */
+const UNDECLARED = writeProject("undeclared", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+/** As UNDECLARED, with only a valid access widener under a `named` header. */
+const UNDECLARED_NAMED = writeProject("undeclared-named", { version: MOJ_VERSION, accessWidener: "valid", widenerHeader: "named" });
+/** 1.21.10, no mapping declared, the valid mixin. */
+const UNDECLARED_LEGACY = writeProject("undeclared-legacy", { version: OBF_VERSION, mixins: ["GoodMixin"] });
+/** 26.1 with Mojang mappings in the root build and Yarn in a module's. */
+const CONFLICTING = writeProject("conflicting", { version: MOJ_VERSION, mojangMappings: true, mixins: ["GoodMixin"] });
+mkdirSync(join(CONFLICTING, "module"), { recursive: true });
+writeFileSync(join(CONFLICTING, "module", "build.gradle"), 'dependencies {\n  mappings "net.fabricmc:yarn:26.1+build.1:v2"\n}\n');
+/** 26.1 and the valid mixin, but no build script. */
+const NO_BUILD = writeProject("no-build", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+unlinkSync(join(NO_BUILD, "build.gradle"));
+/** 26.1 at the root, no mapping declared, and a module whose gradle.properties names 1.21.11. */
+const MIXED_VERSIONS = writeProject("mixed-versions", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+mkdirSync(join(MIXED_VERSIONS, "legacy"), { recursive: true });
+writeFileSync(join(MIXED_VERSIONS, "legacy", "gradle.properties"), "minecraft_version=1.21.11\n");
+/** As MIXED_VERSIONS, the module naming 1.21.11 with leading whitespace and a `:` separator. */
+const MIXED_VERSIONS_COLON = writeProject("mixed-versions-colon", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+mkdirSync(join(MIXED_VERSIONS_COLON, "legacy"), { recursive: true });
+writeFileSync(join(MIXED_VERSIONS_COLON, "legacy", "gradle.properties"), "  minecraft_version: 1.21.11\n");
 
 /** One project with three access wideners the service rejects without a failing entry, or with a legality issue. */
 const WIDENER_CASES = join(root, "projects", "widener-cases");
@@ -762,6 +788,87 @@ test("mixin-validate is blocked with a template when the project declares no ver
     mapping: "obfuscated"
   });
   assert.equal(filled.envelope.result!.validation.status, "ok", "the template with its placeholder filled in validates");
+});
+
+const inferredMessage = (version: string) =>
+  `No mapping was given and the build scripts declare none; Minecraft ${version} ships Mojang names, so mapping mojang is used.`;
+const warningsOf = (envelope: Envelope, code: string) => (envelope.meta.warnings ?? []).filter((warning) => warning.code === code);
+
+test("mixin-validate uses mojang for a 26.1+ build that declares no mapping, as if mapping mojang were given", async () => {
+  const request = { configPaths: [configOf(UNDECLARED)], projectPath: UNDECLARED };
+  const inferred = await catalog("mixin-validate", request);
+  assert.equal(inferred.envelope.result!.validation.status, "ok");
+  assert.equal(inferred.envelope.result!.validation.provenance.requestedMapping, "mojang");
+  assert.deepEqual(warningsOf(inferred.envelope, "mapping-inferred"), [
+    { code: "mapping-inferred", severity: "info", message: inferredMessage(MOJ_VERSION) }
+  ]);
+  assert.deepEqual(warningsOf(inferred.envelope, "mapping-unresolved"), []);
+  assert.deepEqual(inferred.envelope.meta.nextActions ?? [], []);
+
+  const explicit = await catalog("mixin-validate", { ...request, mapping: "mojang" });
+  assert.deepEqual(withoutTimings(inferred.envelope.result), withoutTimings(explicit.envelope.result), "the same result as mapping mojang");
+  assert.deepEqual(
+    inferred.envelope.meta.warnings?.filter((warning) => warning.code !== "mapping-inferred"),
+    explicit.envelope.meta.warnings,
+    "the same warnings besides the inference"
+  );
+
+  const given = await catalog("mixin-validate", { ...request, mapping: "obfuscated" });
+  assert.equal(given.envelope.result!.validation.provenance.requestedMapping, "obfuscated", "an explicit mapping is used as given");
+  assert.deepEqual(warningsOf(given.envelope, "mapping-inferred"), []);
+
+  const versionGiven = await catalog("mixin-validate", { configPaths: [configOf(BARE)], projectPath: BARE, version: MOJ_VERSION });
+  assert.equal(versionGiven.envelope.result!.validation.status, "ok", "a given 26.1 version counts as the project's");
+  assert.deepEqual(warningsOf(versionGiven.envelope, "mapping-inferred").map((warning) => warning.message), [inferredMessage(MOJ_VERSION)]);
+});
+
+/** Projects without a mapping declaration that must still block: what each lacks for the inference. */
+const STILL_BLOCKED: ReadonlyArray<[string, string]> = [
+  ["a version before 26.1", UNDECLARED_LEGACY],
+  ["no version", BARE],
+  ["conflicting mapping declarations", CONFLICTING],
+  ["no build script", NO_BUILD],
+  ["a module whose gradle.properties names a version before 26.1", MIXED_VERSIONS],
+  ["a module naming a version before 26.1 as `  key: value`", MIXED_VERSIONS_COLON]
+];
+
+/**
+ * A project without a mapping declaration whose root gradle.properties is a
+ * symbolic link to an in-tree file naming 1.21.11; undefined where links cannot be made.
+ */
+function linkedRootProject(): string | undefined {
+  const dir = writeProject("linked-root", { mixins: ["GoodMixin"] });
+  unlinkSync(join(dir, "gradle.properties"));
+  writeFileSync(join(dir, "versions.properties"), "minecraft_version=1.21.11\n");
+  try {
+    symlinkSync(join(dir, "versions.properties"), join(dir, "gradle.properties"));
+  } catch {
+    return undefined;
+  }
+  return dir;
+}
+
+test("both validators stay blocked when a linked root gradle.properties names a version before 26.1", async (t) => {
+  const projectPath = linkedRootProject();
+  if (projectPath === undefined) {
+    t.skip("symbolic links cannot be created here");
+    return;
+  }
+  const mixin = await catalog("mixin-validate", { discover: true, projectPath, version: MOJ_VERSION });
+  assert.equal(mixin.envelope.result!.validation.status, "blocked", "mixin-validate");
+  assert.deepEqual(warningsOf(mixin.envelope, "mapping-inferred"), []);
+  const project = await catalog("project-validate", { projectPath, version: MOJ_VERSION });
+  assert.equal(project.envelope.result!.project.status, "blocked", "project-validate");
+  assert.deepEqual(warningsOf(project.envelope, "mapping-inferred"), []);
+});
+
+test("mixin-validate stays blocked without a mapping unless the inference's every condition holds", async () => {
+  for (const [label, projectPath] of STILL_BLOCKED) {
+    const { envelope } = await catalog("mixin-validate", { discover: true, projectPath });
+    assert.equal(envelope.result!.validation.status, "blocked", label);
+    assert.deepEqual(warningsOf(envelope, "mapping-inferred"), [], `${label}: no inference`);
+    assert.equal(warningsOf(envelope, "mapping-unresolved").length, 1, `${label}: the mapping is reported missing`);
+  }
 });
 
 test("mixin-validate requires exactly one input form and the inputs that form needs", async () => {
@@ -1383,6 +1490,54 @@ test("project-validate is blocked with a template when a mixin's version or mapp
 
   const filled = await catalog("project-validate", { ...version.envelope.meta.nextActions![0]!.params, version: MOJ_VERSION });
   assert.equal(filled.envelope.result!.project.status, "ok", "the template with its placeholder filled in validates");
+});
+
+test("project-validate uses mojang for a 26.1+ build that declares no mapping, as if mapping mojang were given", async () => {
+  const inferred = await catalog("project-validate", { projectPath: UNDECLARED, detail: "full" });
+  const project = inferred.envelope.result!.project;
+  assert.equal(project.status, "ok");
+  assert.deepEqual(project.items.map((item: Record<string, any>) => [item.kind, item.status]), [["mixin-config", "ok"]]);
+  assert.equal(project.items[0].provenance.requestedMapping, "mojang");
+  assert.notEqual(project.tasks["minecraft.artifact.resolved"].status, "skipped", "the artifact check runs");
+  assert.deepEqual(warningsOf(inferred.envelope, "mapping-inferred"), [
+    { code: "mapping-inferred", severity: "info", message: inferredMessage(MOJ_VERSION) }
+  ]);
+  assert.deepEqual(warningsOf(inferred.envelope, "mapping-unresolved"), []);
+
+  const explicit = await catalog("project-validate", { projectPath: UNDECLARED, mapping: "mojang", detail: "full" });
+  assert.deepEqual(
+    project.items.map((item: Record<string, any>) => [item.status, item.provenance]),
+    explicit.envelope.result!.project.items.map((item: Record<string, any>) => [item.status, item.provenance]),
+    "the same items as mapping mojang"
+  );
+  assert.equal(project.tasks["minecraft.artifact.resolved"].status, explicit.envelope.result!.project.tasks["minecraft.artifact.resolved"].status);
+
+  const given = await catalog("project-validate", { projectPath: UNDECLARED, mapping: "obfuscated", detail: "full" });
+  assert.equal(given.envelope.result!.project.items[0].provenance.requestedMapping, "obfuscated", "an explicit mapping is used as given");
+  assert.deepEqual(warningsOf(given.envelope, "mapping-inferred"), []);
+});
+
+test("project-validate reads a named widener of a 26.1+ build that declares no mapping as Mojang names", async () => {
+  const request = { projectPath: UNDECLARED_NAMED, scope: "vanilla", detail: "full" };
+  const { envelope } = await catalog("project-validate", request);
+  const project = envelope.result!.project;
+  assert.deepEqual(project.items.map((item: Record<string, any>) => [item.kind, item.status]), [["access-widener", "ok"]]);
+  assert.equal(project.items[0].provenance.requestedMapping, "mojang", "a named header takes the inferred mapping");
+  assert.deepEqual(warningsOf(envelope, "namespace_fallback"), [], "no name is translated from Yarn");
+  assert.notEqual(project.tasks["minecraft.artifact.resolved"].status, "skipped", "the artifact check runs");
+  assert.deepEqual(warningsOf(envelope, "mapping-inferred").map((warning) => warning.message), [inferredMessage(MOJ_VERSION)]);
+
+  const yarn = await catalog("project-validate", { ...request, mapping: "yarn" });
+  assert.ok(warningsOf(yarn.envelope, "namespace_fallback").length > 0, "positive control: read as Yarn names, the widener's names are translated");
+});
+
+test("project-validate stays blocked without a mapping unless the inference's every condition holds", async () => {
+  for (const [label, projectPath] of STILL_BLOCKED) {
+    const { envelope } = await catalog("project-validate", { projectPath });
+    assert.equal(envelope.result!.project.status, "blocked", label);
+    assert.deepEqual(warningsOf(envelope, "mapping-inferred"), [], `${label}: no inference`);
+    assert.equal(warningsOf(envelope, "mapping-unresolved").length, 1, `${label}: the mapping is reported missing`);
+  }
 });
 
 test("project-validate reports an access transformer it cannot read as an error item in catalog terms", async () => {

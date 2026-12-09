@@ -65,6 +65,13 @@ are in `references/failure-handling.md`.
   values from the project, reports inferred values with info warnings, and
   returns `validation.status: "blocked"` with a `template: true` next action
   if either value is still missing.
+- On 26.1 and later, an omitted mapping can be taken as `mojang` for a
+  build that declares none, with a `mapping-inferred` warning; the tool
+  reference lists the conditions. When the call needs a mapping, it still
+  blocks if two declarations disagree, there is no readable
+  `build.gradle(.kts)`, or any module's `gradle.properties` names an older
+  version. `project-validate` that found only access wideners continues with
+  `mapping-unresolved` instead.
 - `project-validate` also reads omitted `version` and `mapping` from the
   project. A missing version blocks the call when discovery found any files.
   A missing mapping blocks it when discovery found mixin configs. A blocked
