@@ -562,23 +562,78 @@ export function applyDisambiguationHints(
   return filtered;
 }
 
+/**
+ * What a method lookup knows about its query descriptor, used to restate a candidate's
+ * stored descriptor in the target namespace.
+ */
+export type CandidateDescriptorProjection = {
+  /** The query descriptor as written, in source-namespace coordinates. */
+  source: string;
+  /**
+   * The query descriptor and its projections into the other namespaces a stored record
+   * may carry its descriptor in (see `acceptedDescriptorForms`).
+   */
+  sourceForms: ReadonlySet<string>;
+  /** The query descriptor projected into the target namespace, when one is available. */
+  target: string | undefined;
+  /** Source-namespace internal names the target projection could not map and left as written. */
+  unprojected: ReadonlySet<string>;
+};
+
+/**
+ * Whether a candidate carried along a mapping path matched its query exactly at EVERY hop.
+ *
+ * `matchKind` names only the last hop, so a class reached through a simple-name match on
+ * an earlier hop (`java.nio.file.Path` -> Minecraft's pathfinding `Path`) still reads
+ * `exact`. `confidence` is the product of the per-hop confidences and only an exact match
+ * scores 1, so a confidence of 1 means no hop fell back to a looser match.
+ */
+export function isExactAtEveryHop(candidate: Pick<MappingLookupCandidate, "matchKind" | "confidence">): boolean {
+  return candidate.matchKind === "exact" && candidate.confidence === 1;
+}
+
+function descriptorClassReferences(descriptor: string): string[] {
+  return [...descriptor.matchAll(/L([^;]+);/g)].map((match) => match[1]!);
+}
+
 export function projectLookupCandidateDescriptor(
   candidate: MappingLookupCandidate,
-  sourceDescriptor: string,
-  targetDescriptor: string | undefined
+  projection: CandidateDescriptorProjection
 ): MappingLookupCandidate {
-  // Tiny mappings preserve method descriptors verbatim, so single-hop tiny paths often
-  // return the source descriptor even though the final symbol is already in the target
-  // namespace. Multi-hop paths that already produced a target-side descriptor are left
-  // unchanged by design.
+  // Tiny v2 writes one descriptor per method row, in the file's FIRST namespace, and
+  // shares it across every column; that form rides along every hop. So a candidate whose
+  // owner and name are already in the target namespace can still carry the source
+  // descriptor (single-hop tiny) or an obfuscated / intermediary form picked up on a
+  // multi-hop path. Any of those forms is the query's own descriptor in another
+  // namespace, so it is restated as the target projection.
+  const target = projection.target;
   if (
     candidate.kind !== "method" ||
     !candidate.owner ||
     !candidate.descriptor ||
-    !targetDescriptor ||
-    candidate.descriptor !== sourceDescriptor
+    !target ||
+    candidate.descriptor === target ||
+    !projection.sourceForms.has(candidate.descriptor)
   ) {
     return candidate;
+  }
+  // A class the target projection could not map stays in its source-namespace name.
+  // That is right for a class no mapping renames (JDK and library types), but when the
+  // stored form names the same class differently, the class IS renamed and the source
+  // name would be wrong in the target namespace. Keep the stored form then rather than
+  // mix namespaces inside one descriptor.
+  if (projection.unprojected.size > 0) {
+    const sourceReferences = descriptorClassReferences(projection.source);
+    const storedReferences = descriptorClassReferences(candidate.descriptor);
+    if (storedReferences.length !== sourceReferences.length) {
+      return candidate;
+    }
+    for (let index = 0; index < sourceReferences.length; index += 1) {
+      const sourceReference = sourceReferences[index]!;
+      if (projection.unprojected.has(sourceReference) && storedReferences[index] !== sourceReference) {
+        return candidate;
+      }
+    }
   }
   // `symbol` embeds the descriptor, so replacing only the `descriptor` field left the
   // SOURCE-namespace descriptor inside an otherwise target-namespace symbol — one
@@ -586,8 +641,8 @@ export function projectLookupCandidateDescriptor(
   // owner + name + descriptor with the same helper the parsers use.
   return {
     ...candidate,
-    descriptor: targetDescriptor,
-    symbol: createMethodSymbolRecord(candidate.owner, candidate.name, targetDescriptor).symbol
+    descriptor: target,
+    symbol: createMethodSymbolRecord(candidate.owner, candidate.name, target).symbol
   };
 }
 

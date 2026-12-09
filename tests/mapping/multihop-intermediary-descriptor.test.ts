@@ -33,24 +33,39 @@ const MAPPINGS_URL = "https://example.test/mappings/client.txt";
 // mojang <-> obfuscated
 const SPLIT_MOJANG_CLIENT_MAPPINGS = [
   "net.minecraft.core.BlockPos -> a:",
+  "net.minecraft.core.Direction -> d:",
+  "net.minecraft.world.level.pathfinder.Path -> g:",
   "net.minecraft.world.level.Level -> b:",
-  "    4:4:boolean setBlock(net.minecraft.core.BlockPos) -> c"
+  "    4:4:boolean setBlock(net.minecraft.core.BlockPos) -> c",
+  "    5:5:boolean rename(java.lang.String,net.minecraft.core.BlockPos) -> f",
+  "    6:6:boolean faces(net.minecraft.core.Direction) -> e",
+  "    7:7:java.nio.file.Path getFile(java.lang.String) -> h"
 ].join("\n");
 
 // obfuscated <-> intermediary, descriptors in official (obfuscated) coordinates.
 const SPLIT_OFFICIAL_INTERMEDIARY_TINY = [
   "tiny\t2\t0\tofficial\tintermediary",
   "c\ta\tnet/minecraft/class_2338",
+  "c\td\tnet/minecraft/class_2350",
+  "c\tg\tnet/minecraft/class_11",
   "c\tb\tnet/minecraft/class_1937",
-  "\tm\t(La;)Z\tc\tmethod_1725"
+  "\tm\t(La;)Z\tc\tmethod_1725",
+  "\tm\t(Ljava/lang/String;La;)Z\tf\tmethod_1726",
+  "\tm\t(Ld;)Z\te\tmethod_1727",
+  "\tm\t(Ljava/lang/String;)Ljava/nio/file/Path;\th\tmethod_1728"
 ].join("\n");
 
-// intermediary <-> yarn, descriptors in INTERMEDIARY coordinates.
+// intermediary <-> yarn, descriptors in INTERMEDIARY coordinates. class_2350 has no row
+// here, so it cannot be projected into yarn.
 const SPLIT_INTERMEDIARY_NAMED_TINY = [
   "tiny\t2\t0\tintermediary\tnamed",
   "c\tnet/minecraft/class_2338\tnet/minecraft/util/math/BlockPos",
+  "c\tnet/minecraft/class_11\tnet/minecraft/entity/ai/pathing/Path",
   "c\tnet/minecraft/class_1937\tnet/minecraft/world/World",
-  "\tm\t(Lnet/minecraft/class_2338;)Z\tmethod_1725\tsetBlockState"
+  "\tm\t(Lnet/minecraft/class_2338;)Z\tmethod_1725\tsetBlockState",
+  "\tm\t(Ljava/lang/String;Lnet/minecraft/class_2338;)Z\tmethod_1726\trenameAt",
+  "\tm\t(Lnet/minecraft/class_2350;)Z\tmethod_1727\tfaces",
+  "\tm\t(Ljava/lang/String;)Ljava/nio/file/Path;\tmethod_1728\tgetFile"
 ].join("\n");
 
 const MOJANG_DESCRIPTOR = "(Lnet/minecraft/core/BlockPos;)Z";
@@ -131,3 +146,146 @@ test("MappingService resolveMethodMappingExact resolves mojang->yarn across sepa
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// The method's descriptor names a Minecraft class that is renamed in every namespace, so
+// each namespace has its own descriptor form. The answer must state the descriptor in the
+// TARGET namespace, matching its target owner and name, never a form from a hop on the way.
+const TARGET_METHODS = [
+  {
+    targetMapping: "intermediary",
+    owner: "net.minecraft.class_1937",
+    name: "method_1725",
+    descriptor: "(Lnet/minecraft/class_2338;)Z"
+  },
+  {
+    targetMapping: "yarn",
+    owner: "net.minecraft.world.World",
+    name: "setBlockState",
+    descriptor: "(Lnet/minecraft/util/math/BlockPos;)Z"
+  }
+] as const;
+
+for (const expected of TARGET_METHODS) {
+  for (const api of ["findMapping", "resolveMethodMappingExact"] as const) {
+    test(`MappingService ${api} answers a mojang->${expected.targetMapping} method with the ${expected.targetMapping} descriptor`, async () => {
+      const { root, service } = await createSplitMappingService(`split-mapping-descriptor-${api}-`);
+      try {
+        const query = {
+          version: "1.21.10",
+          owner: "net.minecraft.world.level.Level",
+          name: "setBlock",
+          descriptor: MOJANG_DESCRIPTOR,
+          sourceMapping: "mojang",
+          targetMapping: expected.targetMapping
+        } as const;
+        const mapped = await withCwd(root, () =>
+          api === "findMapping"
+            ? service.findMapping({ ...query, kind: "method", signatureMode: "exact" })
+            : service.resolveMethodMappingExact(query)
+        );
+
+        assert.equal(mapped.status, "resolved", `expected a resolved lookup, got ${JSON.stringify(mapped)}`);
+        assert.equal(mapped.resolvedSymbol?.owner, expected.owner);
+        assert.equal(mapped.resolvedSymbol?.name, expected.name);
+        assert.equal(mapped.resolvedSymbol?.descriptor, expected.descriptor);
+        assert.equal(mapped.resolvedSymbol?.symbol, `${expected.owner}.${expected.name}${expected.descriptor}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+async function lookupMojangToYarn(
+  api: "findMapping" | "resolveMethodMappingExact",
+  name: string,
+  descriptor: string
+) {
+  const { root, service } = await createSplitMappingService(`split-mapping-descriptor-${api}-${name}-`);
+  try {
+    const query = {
+      version: "1.21.10",
+      owner: "net.minecraft.world.level.Level",
+      name,
+      descriptor,
+      sourceMapping: "mojang",
+      targetMapping: "yarn"
+    } as const;
+    return await withCwd(root, () =>
+      api === "findMapping"
+        ? service.findMapping({ ...query, kind: "method", signatureMode: "exact" })
+        : service.resolveMethodMappingExact(query)
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+for (const api of ["findMapping", "resolveMethodMappingExact"] as const) {
+  test(`MappingService ${api} restates a descriptor that also names a JDK class in the target namespace`, async () => {
+    const mapped = await lookupMojangToYarn(
+      api,
+      "rename",
+      "(Ljava/lang/String;Lnet/minecraft/core/BlockPos;)Z"
+    );
+
+    assert.equal(mapped.status, "resolved", `expected a resolved lookup, got ${JSON.stringify(mapped)}`);
+    assert.equal(mapped.resolvedSymbol?.name, "renameAt");
+    assert.equal(mapped.resolvedSymbol?.descriptor, "(Ljava/lang/String;Lnet/minecraft/util/math/BlockPos;)Z");
+    assert.equal(
+      mapped.resolvedSymbol?.symbol,
+      "net.minecraft.world.World.renameAt(Ljava/lang/String;Lnet/minecraft/util/math/BlockPos;)Z"
+    );
+  });
+
+  test(`MappingService ${api} keeps the stored descriptor when a renamed class in it cannot be projected`, async () => {
+    // Direction is renamed on the way (d, class_2350) but has no yarn name, so restating
+    // the descriptor would put the Mojang name inside a yarn answer.
+    const mapped = await lookupMojangToYarn(api, "faces", "(Lnet/minecraft/core/Direction;)Z");
+
+    assert.equal(mapped.status, "resolved", `expected a resolved lookup, got ${JSON.stringify(mapped)}`);
+    assert.equal(mapped.resolvedSymbol?.name, "faces");
+    assert.equal(mapped.resolvedSymbol?.descriptor, "(Lnet/minecraft/class_2350;)Z");
+  });
+}
+
+// java.nio.file.Path shares its simple name with Minecraft's pathfinding Path. A class
+// in a descriptor is only translated through a qualified match, so the JDK type must stay
+// as written in every namespace instead of turning into the Minecraft class.
+const JDK_PATH_DESCRIPTOR = "(Ljava/lang/String;)Ljava/nio/file/Path;";
+const GET_FILE_TARGETS = [
+  { targetMapping: "obfuscated", owner: "b", name: "h" },
+  { targetMapping: "intermediary", owner: "net.minecraft.class_1937", name: "method_1728" },
+  { targetMapping: "yarn", owner: "net.minecraft.world.World", name: "getFile" }
+] as const;
+
+for (const expected of GET_FILE_TARGETS) {
+  for (const api of ["findMapping", "resolveMethodMappingExact"] as const) {
+    test(`MappingService ${api} leaves a JDK class that shares a Minecraft class's simple name unchanged (mojang->${expected.targetMapping})`, async () => {
+      const { root, service } = await createSplitMappingService(`split-mapping-jdk-path-${api}-`);
+      try {
+        const query = {
+          version: "1.21.10",
+          owner: "net.minecraft.world.level.Level",
+          name: "getFile",
+          descriptor: JDK_PATH_DESCRIPTOR,
+          sourceMapping: "mojang",
+          targetMapping: expected.targetMapping
+        } as const;
+        const mapped = await withCwd(root, () =>
+          api === "findMapping"
+            ? service.findMapping({ ...query, kind: "method", signatureMode: "exact" })
+            : service.resolveMethodMappingExact(query)
+        );
+
+        assert.equal(mapped.status, "resolved", `expected a resolved lookup, got ${JSON.stringify(mapped)}`);
+        assert.equal(mapped.resolvedSymbol?.owner, expected.owner);
+        assert.equal(mapped.resolvedSymbol?.name, expected.name);
+        assert.equal(mapped.resolvedSymbol?.descriptor, JDK_PATH_DESCRIPTOR);
+        assert.equal(mapped.resolvedSymbol?.symbol, `${expected.owner}.${expected.name}${JDK_PATH_DESCRIPTOR}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+}

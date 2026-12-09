@@ -47,6 +47,7 @@ import {
   effectiveLoomSearchProjectPath,
   inferAmbiguityReasons,
   invalidInputError,
+  isExactAtEveryHop,
   limitResolutionCandidates,
   lookupCandidates,
   lookupExactClassBySimpleName,
@@ -300,11 +301,25 @@ export class MappingService {
     // false negatives for the very common mixed MC + JDK descriptor shape.
     const projectedDescriptor =
       descriptorProjection?.hadClassReferences ? descriptorProjection.descriptor : undefined;
+    const candidateDescriptorProjection =
+      queryRecord.kind === "method" && queryRecord.descriptor && descriptorProjection && projectedDescriptor
+        ? {
+            source: queryRecord.descriptor,
+            sourceForms: this.acceptedDescriptorForms(
+              graph,
+              sourceMapping,
+              queryRecord.descriptor,
+              queryRecord.descriptor
+            ),
+            target: projectedDescriptor,
+            unprojected: descriptorProjection.unprojected
+          }
+        : undefined;
     let rawCandidates = this
       .mapCandidatesAlongPath(graph, path, queryRecord)
       .map((candidate) =>
-        queryRecord.kind === "method" && queryRecord.descriptor
-          ? projectLookupCandidateDescriptor(candidate, queryRecord.descriptor, projectedDescriptor)
+        candidateDescriptorProjection
+          ? projectLookupCandidateDescriptor(candidate, candidateDescriptorProjection)
           : candidate
       );
     // Seeded from the graph so loader-level warnings (a truncated Loom index, a tiny
@@ -337,12 +352,9 @@ export class MappingService {
       // projection, or a base-namespace projection — the forms that actually appear in
       // the mapping graph.
       const strictDescriptor = projectedDescriptor ?? queryRecord.descriptor;
-      const acceptedDescriptors = this.acceptedDescriptorForms(
-        graph,
-        sourceMapping,
-        queryRecord.descriptor,
-        strictDescriptor
-      );
+      const acceptedDescriptors = candidateDescriptorProjection
+        ? new Set([...candidateDescriptorProjection.sourceForms, strictDescriptor])
+        : this.acceptedDescriptorForms(graph, sourceMapping, queryRecord.descriptor, strictDescriptor);
       rawCandidates = rawCandidates.filter(
         (candidate) =>
           candidate.descriptor !== undefined && acceptedDescriptors.has(candidate.descriptor)
@@ -581,13 +593,6 @@ export class MappingService {
     const descriptorProjection = this.projectMethodDescriptorToTarget(graph, path, descriptor);
     const projectedDescriptor =
       descriptorProjection.complete ? descriptorProjection.descriptor : undefined;
-    const rawCandidates = this
-      .mapCandidatesAlongPath(graph, path, queryRecord)
-      .filter((candidate) => candidate.kind === "method")
-      .map((candidate) => projectLookupCandidateDescriptor(candidate, descriptor, projectedDescriptor));
-    const candidates = rawCandidates.map(toResolutionCandidate);
-    const limitedCandidates = limitResolutionCandidates(candidates, input.maxCandidates);
-
     const strictDescriptor = projectedDescriptor ?? descriptor;
     const acceptedDescriptors = this.acceptedDescriptorForms(
       graph,
@@ -595,14 +600,33 @@ export class MappingService {
       descriptor,
       strictDescriptor
     );
+    const storedCandidates = this
+      .mapCandidatesAlongPath(graph, path, queryRecord)
+      .filter((candidate) => candidate.kind === "method");
+    // The answer states its descriptor in the target namespace. A partial projection is
+    // good enough for that (classes no mapping renames pass through unchanged, and
+    // projectLookupCandidateDescriptor keeps the stored form when a renamed class could
+    // not be projected), but the descriptor gate below still judges each candidate by the
+    // descriptor it was stored with, so the restatement widens nothing.
+    const rawCandidates = storedCandidates.map((candidate) =>
+      projectLookupCandidateDescriptor(candidate, {
+        source: descriptor,
+        sourceForms: acceptedDescriptors,
+        target: descriptorProjection.hadClassReferences ? descriptorProjection.descriptor : undefined,
+        unprojected: descriptorProjection.unprojected
+      })
+    );
+    const candidates = rawCandidates.map(toResolutionCandidate);
+    const limitedCandidates = limitResolutionCandidates(candidates, input.maxCandidates);
     // "Strict" is the query's full advertised triple: owner + name + descriptor. The
     // descriptor alone is not enough, because `lookupCandidates` also indexes methods
     // under the OWNERLESS `<name><descriptor>` simple-name key — so a same-signature
     // method on an unrelated class used to survive the filter and force an `ambiguous`
     // verdict next to the one exact, confidence-1 candidate that answered the question.
-    const descriptorMatched = rawCandidates.filter(
-      (candidate) => candidate.descriptor !== undefined && acceptedDescriptors.has(candidate.descriptor)
-    );
+    const descriptorMatched = rawCandidates.filter((_candidate, index) => {
+      const storedDescriptor = storedCandidates[index]!.descriptor;
+      return storedDescriptor !== undefined && acceptedDescriptors.has(storedDescriptor);
+    });
     const acceptedOwners = this.acceptedOwnersAlongPath(graph, path, owner);
     const strictCandidates = descriptorMatched.filter(
       (candidate) => candidate.owner !== undefined && acceptedOwners.has(candidate.owner)
@@ -1391,9 +1415,10 @@ export class MappingService {
     graph: LoadedGraph,
     path: SourceMapping[],
     descriptor: string
-  ): DescriptorProjection {
+  ): DescriptorProjection & { unprojected: Set<string> } {
     let hadClassReferences = false;
     let complete = true;
+    const unprojected = new Set<string>();
     // Class-to-class projection depends only on (graph, path, internalName) — not on
     // the descriptor — so memoize it on the graph and share it across every member
     // lookup on this graph instead of rebuilding a fresh cache per call. A `null`
@@ -1409,17 +1434,23 @@ export class MappingService {
       if (cached !== undefined) {
         if (cached === null) {
           complete = false;
+          unprojected.add(internalName);
           return fullMatch;
         }
         return `L${cached};`;
       }
 
       this.classProjectionComputes += 1;
+      // Only a qualified match at every hop translates a class. A simple-name match is
+      // some other class that shares the name (`java/nio/file/Path` would become
+      // Minecraft's pathfinding `Path`), so a class without a qualified match is left as
+      // written — which is right for JDK and library types — and counts as unprojected.
       const projectedClassCandidates = this
         .mapCandidatesAlongPath(graph, path, createClassSymbolRecord(internalName.replace(/\//g, ".")))
-        .filter((candidate) => candidate.kind === "class");
+        .filter((candidate) => candidate.kind === "class" && isExactAtEveryHop(candidate));
       if (projectedClassCandidates.length !== 1) {
         complete = false;
+        unprojected.add(internalName);
         classProjectionCache.set(cacheKey, null);
         return fullMatch;
       }
@@ -1432,7 +1463,8 @@ export class MappingService {
     return {
       descriptor: projectedDescriptor,
       hadClassReferences,
-      complete
+      complete,
+      unprojected
     };
   }
 
