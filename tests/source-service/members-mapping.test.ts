@@ -59,7 +59,14 @@ test("SourceService getClassMembers with mojang mapping remaps className and mem
     async findMapping(input: { kind: string; name: string; sourceMapping: string; targetMapping: string }) {
       // Class mapping: mojang -> obfuscated
       if (input.kind === "class" && input.name === "net.minecraft.server.MojangMain" && input.targetMapping === "obfuscated") {
-        return { resolved: true, resolvedSymbol: { name: "net.minecraft.server.Main" }, warnings: [] };
+        return {
+          resolved: true,
+          status: "resolved" as const,
+          resolvedSymbol: { kind: "class", name: "net.minecraft.server.Main", symbol: "net.minecraft.server.Main" },
+          candidates: [{ kind: "class", name: "net.minecraft.server.Main", symbol: "net.minecraft.server.Main", matchKind: "exact" as const, confidence: 1 }],
+          candidateCount: 1,
+          warnings: []
+        };
       }
       // Field mapping: obfuscated -> mojang
       if (input.kind === "field" && input.name === "f_1234" && input.targetMapping === "mojang") {
@@ -71,7 +78,14 @@ test("SourceService getClassMembers with mojang mapping remaps className and mem
       }
       // Owner class mapping: obfuscated -> mojang
       if (input.kind === "class" && input.name === "net.minecraft.server.Main" && input.targetMapping === "mojang") {
-        return { resolved: true, resolvedSymbol: { name: "net.minecraft.server.MojangMain" }, warnings: [] };
+        return {
+          resolved: true,
+          status: "resolved" as const,
+          resolvedSymbol: { kind: "class", name: "net.minecraft.server.MojangMain", symbol: "net.minecraft.server.MojangMain" },
+          candidates: [{ kind: "class", name: "net.minecraft.server.MojangMain", symbol: "net.minecraft.server.MojangMain", matchKind: "exact" as const, confidence: 1 }],
+          candidateCount: 1,
+          warnings: []
+        };
       }
       return { resolved: false, candidates: [], warnings: [] };
     }

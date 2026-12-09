@@ -60,10 +60,24 @@ test("SourceService diffClassSignatures with non-obfuscated mapping remaps membe
   (service as unknown as { mappingService: unknown }).mappingService = {
     async findMapping(input: { kind: string; name: string; sourceMapping: string; targetMapping: string }) {
       if (input.kind === "class" && input.name === "net.minecraft.server.IntermediaryMain" && input.targetMapping === "obfuscated") {
-        return { resolved: true, resolvedSymbol: { name: "net.minecraft.server.Main" }, warnings: [] };
+        return {
+          resolved: true,
+          status: "resolved" as const,
+          resolvedSymbol: { kind: "class", name: "net.minecraft.server.Main", symbol: "net.minecraft.server.Main" },
+          candidates: [{ kind: "class", name: "net.minecraft.server.Main", symbol: "net.minecraft.server.Main", matchKind: "exact" as const, confidence: 1 }],
+          candidateCount: 1,
+          warnings: []
+        };
       }
       if (input.kind === "class" && input.name === "net.minecraft.server.Main" && input.targetMapping === "intermediary") {
-        return { resolved: true, resolvedSymbol: { name: "net.minecraft.server.IntermediaryMain" }, warnings: [] };
+        return {
+          resolved: true,
+          status: "resolved" as const,
+          resolvedSymbol: { kind: "class", name: "net.minecraft.server.IntermediaryMain", symbol: "net.minecraft.server.IntermediaryMain" },
+          candidates: [{ kind: "class", name: "net.minecraft.server.IntermediaryMain", symbol: "net.minecraft.server.IntermediaryMain", matchKind: "exact" as const, confidence: 1 }],
+          candidateCount: 1,
+          warnings: []
+        };
       }
       if (input.kind === "field" && input.name === "f_old" && input.targetMapping === "intermediary") {
         return { resolved: true, resolvedSymbol: { name: "field_1234" }, warnings: [] };

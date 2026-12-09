@@ -4,6 +4,8 @@ import type { SignatureMember } from "../../minecraft-explorer-service.js";
 import type { SourceService } from "../../source-service.js";
 import type { MappingSourcePriority, SourceMapping } from "../../types.js";
 import { isUnobfuscatedVersion } from "../../version-service.js";
+import { isExactAtEveryHop } from "../../mapping/lookup.js";
+import type { FindMappingOutput } from "../../mapping/types.js";
 import { rebuildJavaSignature, remapJvmDescriptor } from "../descriptor-utils.js";
 
 /**
@@ -223,6 +225,22 @@ export async function resolveToObfuscatedMemberName(
   };
 }
 
+/**
+ * The target-namespace name of a class lookup, or undefined when the class did not map.
+ * Only the one candidate that matched exactly at every hop is the class itself. A lone
+ * candidate reached by simple name still answers `resolved` (`java.nio.file.Path` ->
+ * Minecraft's pathfinding `Path`), and a class whose simple name is shared by another
+ * class (player `Input` and dialog `Input`) answers `ambiguous`, with the twin reached by
+ * simple name.
+ */
+function remappedClassName(mapped: FindMappingOutput): string | undefined {
+  if (mapped.status !== "resolved" && mapped.status !== "ambiguous") {
+    return undefined;
+  }
+  const exact = mapped.candidates.filter(isExactAtEveryHop);
+  return exact.length === 1 ? exact[0]!.name : undefined;
+}
+
 export async function remapSignatureMembers(
   svc: SourceService,
   members: SignatureMember[],
@@ -278,8 +296,9 @@ export async function remapSignatureMembers(
           projectPath,
           gradleUserHome
         });
-        if (mapped.resolved && mapped.resolvedSymbol) {
-          ownerToRemapped.set(obfuscatedFqn, mapped.resolvedSymbol.name);
+        const remappedOwner = remappedClassName(mapped);
+        if (remappedOwner) {
+          ownerToRemapped.set(obfuscatedFqn, remappedOwner);
         }
       } catch {
         // keep source FQN as fallback
@@ -314,8 +333,9 @@ export async function remapSignatureMembers(
             projectPath,
             gradleUserHome
           });
-          if (mapped.resolved && mapped.resolvedSymbol) {
-            ownerToRemapped.set(dotFqn, mapped.resolvedSymbol.name);
+          const remappedClass = remappedClassName(mapped);
+          if (remappedClass) {
+            ownerToRemapped.set(dotFqn, remappedClass);
           }
         } catch {
           // keep source name as fallback
@@ -404,10 +424,12 @@ export async function remapSignatureMembers(
             memberDescriptorRemapped.set(key, mapped.resolvedSymbol.descriptor);
           }
         } else if (mapped.status === "ambiguous" && mapped.candidates && mapped.candidates.length > 0) {
-          const ownerMatched = mapped.candidates.filter(
+          // Simple-name candidates can belong to any class. Only a candidate on the
+          // member's own (remapped) owner is a mapping of this member; taking another
+          // class's name would report a selector that does not exist on the target.
+          const best = mapped.candidates.filter(
             (c) => c.owner === targetOwner
           );
-          const best = ownerMatched.length > 0 ? ownerMatched : mapped.candidates;
           if (best.length > 0) {
             memberKeyToRemapped.set(key, best[0]!.name);
             if (best[0]!.confidence < 0.9) {
