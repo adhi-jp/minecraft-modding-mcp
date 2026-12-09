@@ -313,6 +313,17 @@ test("extractAllowlistedContext drops unknown and non-primitive fields", () => {
   assert.deepEqual(context, { artifactId: "mc-1.21.10", queryLength: 42 });
 });
 
+test("extractAllowlistedContext publishes the regex budget reason and budgetMs, and no other reason", () => {
+  assert.deepEqual(
+    extractAllowlistedContext({ reason: "regex-budget-exceeded", budgetMs: 5000, nextAction: "Simplify." }),
+    { reason: "regex-budget-exceeded", budgetMs: 5000 }
+  );
+  // Other throw sites put free text such as an OS error message, with paths, in `reason`.
+  assert.equal(extractAllowlistedContext({ reason: "ENOENT: no such file, open '/secret/path'" }), undefined);
+  // A stage budget error publishes its budgetMs through meta, not context.
+  assert.equal(extractAllowlistedContext({ failedStage: "mapping-health", budgetMs: 1 }), undefined);
+});
+
 test("retryClassForErrorCode classifies the four recovery families", () => {
   assert.equal(retryClassForErrorCode(ERROR_CODES.JAVA_UNAVAILABLE), "environment");
   assert.equal(retryClassForErrorCode(ERROR_CODES.REPO_FETCH_FAILED), "transient");

@@ -176,7 +176,10 @@ entries instead of repeated single calls.
   200 characters; a longer one fails with `ERR_INVALID_INPUT` and no
   `fieldErrors`, so split a long alternation into several searches. Regex
   searches return at most 100 hits per page, and every `mod-search` query is
-  at most 200 characters. `fileGlob` reads exactly one `{a,b}` group as
+  at most 200 characters. A regex that runs longer than 5 seconds in one call
+  fails with `ERR_INVALID_INPUT` (`reason: "regex-budget-exceeded"`): drop
+  nested quantifiers such as `(\w+\s*)+` and a leading `.*`, or narrow the
+  search, then retry. `fileGlob` reads exactly one `{a,b}` group as
   alternation, and only when the glob read literally matches no indexed path;
   a glob with two or more groups, a nested brace, or a group without a comma
   stays literal, so split it into separate searches or use `packagePrefix`.

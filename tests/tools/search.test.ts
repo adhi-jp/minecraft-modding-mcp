@@ -38,6 +38,7 @@ import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
 import { SEARCH_TOOL_SPECS } from "../../src/tools/families/search.ts";
+import { regexBudgetDefaults } from "../../src/regex-budget.ts";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { finalizeNextActions, requestStringValues } from "../../src/tools/next-actions.ts";
 import { runCatalogTool } from "../../src/tools/runner.ts";
@@ -417,6 +418,44 @@ const MANY_MATCHES = {
 const MATCHES_CUT = { field: "hits[].matches", limitedBy: "matchesPerFile" };
 
 /**
+ * `(\w+\s*)+\(` backtracks exponentially over a run of word characters that
+ * no `(` follows: over 26 of them it runs for seconds unaided. The budget
+ * tests lower the regex budget to REGEX_TEST_BUDGET_MS.
+ */
+const CATASTROPHIC_REGEX = "(\\w+\\s*)+\\(";
+const WORD_RUN = "a".repeat(26);
+const REGEX_TEST_BUDGET_MS = 200;
+/** Generous slack over the budget for a loaded test machine. */
+const REGEX_BUDGET_SLACK_MS = 2_000;
+const SLOW_PATH = `budget/${WORD_RUN}/Slow.java`;
+/** The word run in a symbol name, a path segment and a line, with no `(` anywhere. */
+const REGEX_BUDGET_ARTIFACT: ArtifactSeed = {
+  artifactId: "search-regex-budget",
+  origin: "local-jar",
+  requestedMapping: "mojang",
+  mappingApplied: "mojang",
+  qualityFlags: [],
+  files: [{ filePath: SLOW_PATH, content: `package budget;\n\nclass Slow {\n  // ${WORD_RUN}\n}\n` }],
+  symbols: [
+    { filePath: SLOW_PATH, symbolKind: "class", symbolName: "Slow", qualifiedName: "budget.Slow", line: 3 },
+    { filePath: SLOW_PATH, symbolKind: "field", symbolName: WORD_RUN, line: 4 }
+  ]
+};
+/** A file the pattern matches quickly on line 4 (`tick(`), with the word run on the line after. */
+const REGEX_BUDGET_LINES_ARTIFACT: ArtifactSeed = {
+  artifactId: "search-regex-budget-lines",
+  origin: "local-jar",
+  requestedMapping: "mojang",
+  mappingApplied: "mojang",
+  qualityFlags: [],
+  files: [{
+    filePath: "budget/Lines.java",
+    content: `package budget;\n\nclass Lines {\n  void tick() {}\n  // ${WORD_RUN}\n}\n`
+  }],
+  symbols: []
+};
+
+/**
  * A source-search content hit for an 8.x hit of a file that matches on one
  * line: the 8.x line, context and enclosing declaration become its only match.
  */
@@ -466,6 +505,8 @@ before(async () => {
     BUDGET_ARTIFACT,
     SYMBOL_WINDOW_ARTIFACT,
     LINES_ARTIFACT,
+    REGEX_BUDGET_ARTIFACT,
+    REGEX_BUDGET_LINES_ARTIFACT,
     windowArtifact()
   ]) {
     seedIndexedArtifact(sourceService, seed);
@@ -1763,4 +1804,56 @@ test("source-search rejects an overlong regex before resolving the target and ke
   assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
   assert.match(envelope.error!.hints![0]!, /Shorten the regular expression to at most 200 characters/);
   assert.match(envelope.error!.hints![0]!, /Include a declaration modifier such as `public` only when filtering by it/);
+});
+
+/** Runs `body` with the regex budget of each new search call lowered to REGEX_TEST_BUDGET_MS. */
+async function withTestRegexBudget<T>(body: () => Promise<T>): Promise<T> {
+  const saved = regexBudgetDefaults.totalMs;
+  regexBudgetDefaults.totalMs = REGEX_TEST_BUDGET_MS;
+  try {
+    return await body();
+  } finally {
+    regexBudgetDefaults.totalMs = saved;
+  }
+}
+
+function assertRegexBudgetError(reply: { envelope: Envelope; isError: boolean }, elapsedMs: number, label: string): void {
+  const { envelope, isError } = reply;
+  assert.equal(isError, true, `${label}: ${JSON.stringify(envelope)}`);
+  assert.equal(envelope.error?.code, "ERR_INVALID_INPUT", label);
+  assert.equal(envelope.error?.context?.reason, "regex-budget-exceeded", label);
+  assert.equal(envelope.error?.context?.budgetMs, REGEX_TEST_BUDGET_MS, label);
+  assert.deepEqual(envelope.error?.fieldErrors?.map((entry) => entry.path), ["query"], label);
+  assert.match(envelope.error?.detail ?? "", /regular expression/i, label);
+  const hint = envelope.error?.hints?.join(" ") ?? "";
+  assert.match(hint, /\(\\w\+\\s\*\)\+/, `${label}: the hint names a nested quantifier`);
+  assert.match(hint, /packagePrefix/, `${label}: the hint offers packagePrefix`);
+  assert.match(hint, /fileGlob/, `${label}: the hint offers fileGlob`);
+  assert.ok(elapsedMs < REGEX_TEST_BUDGET_MS + REGEX_BUDGET_SLACK_MS, `${label}: stopped after ${elapsedMs.toFixed(0)} ms`);
+}
+
+for (const { label, artifact, intent } of [
+  { label: "symbol names", artifact: REGEX_BUDGET_ARTIFACT, intent: "symbol" },
+  { label: "file paths", artifact: REGEX_BUDGET_ARTIFACT, intent: "path" },
+  { label: "file text", artifact: REGEX_BUDGET_ARTIFACT, intent: "text" },
+  { label: "the matching lines of a returned text hit", artifact: REGEX_BUDGET_LINES_ARTIFACT, intent: "text" }
+]) {
+  test(`source-search fails a regex that exceeds its time budget on ${label} with ERR_INVALID_INPUT`, async () => {
+    await withTestRegexBudget(async () => {
+      const startedAt = performance.now();
+      const reply = await search({ target: artifactTarget(artifact.artifactId), query: CATASTROPHIC_REGEX, intent, match: "regex" });
+      assertRegexBudgetError(reply, performance.now() - startedAt, label);
+    });
+  });
+}
+
+test("a search after one that exhausted its regex budget starts with a fresh budget", async () => {
+  await withTestRegexBudget(async () => {
+    const target = artifactTarget(REGEX_BUDGET_ARTIFACT.artifactId);
+    const failed = await search({ target, query: CATASTROPHIC_REGEX, intent: "text", match: "regex" });
+    assert.equal(failed.envelope.error?.context?.reason, "regex-budget-exceeded");
+    const ordinary = await search({ target, query: "^Slo\\w$", match: "regex" });
+    assert.equal(ordinary.envelope.error, undefined, JSON.stringify(ordinary.envelope));
+    assert.deepEqual(ordinary.envelope.result!.hits!.map((hit) => hit.symbol?.symbolName), ["Slow"]);
+  });
 });

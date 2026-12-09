@@ -41,6 +41,7 @@ import { MOD_TOOL_SPECS } from "../../src/tools/families/mod.ts";
 import { resolveOutputJarPath } from "../../src/mod-remap-service.ts";
 import { finalizeNextActions } from "../../src/tools/next-actions.ts";
 import { buildCatalogWarnings } from "../../src/tools/warnings.ts";
+import { regexBudgetDefaults } from "../../src/regex-budget.ts";
 import { withEnv } from "../helpers/env.ts";
 import { createJar } from "../helpers/zip.ts";
 import { startCatalogSession, type CatalogSession, type SessionFrame } from "./catalog-session.ts";
@@ -71,6 +72,7 @@ const brokenJar = join(MODS, "broken.jar");
 const versionlessJar = join(MODS, "versionless.jar");
 const unclassifiedJar = join(MODS, "unclassified.jar");
 const sourcesJar = join(MODS, "examplemod-1.0.0-sources.jar");
+const slowSourcesJar = join(MODS, "slowmod-1.0.0-sources.jar");
 
 /** Class bytes whose constant pool reads as Mojang names (remapping to mojang copies the jar). */
 const MOJANG_CLASS = Buffer.from(
@@ -200,6 +202,9 @@ before(async () => {
   await createJar(sourcesJar, {
     "com/example/ExampleMod.java": EXAMPLE_MOD_SOURCE,
     "com/example/Registry.java": REGISTRY_SOURCE
+  });
+  await createJar(slowSourcesJar, {
+    [`budget/${WORD_RUN}.java`]: `package budget;\n\nclass ${WORD_RUN} {\n}\n`
   });
   session = await startCatalogSession(CATALOG_TOOL_SPECS);
 });
@@ -469,6 +474,48 @@ test("mod-search reports a cut at limit in meta.truncation and treats no hits as
   assert.deepEqual(none.envelope.result, { hits: [] });
   assert.equal(none.envelope.meta.truncation, undefined);
 });
+
+/**
+ * `(\w+\s*)+\(` backtracks exponentially over a run of word characters that
+ * no `(` follows: over 26 of them it runs for seconds unaided. The slow
+ * sources jar holds one class named by the run, declared on a line that holds it.
+ */
+const CATASTROPHIC_REGEX = "(\\w+\\s*)+\\(";
+const WORD_RUN = "a".repeat(26);
+const REGEX_TEST_BUDGET_MS = 200;
+const REGEX_BUDGET_SLACK_MS = 2_000;
+
+for (const { label, searchType } of [
+  { label: "class names", searchType: "class" },
+  { label: "source lines", searchType: "content" }
+]) {
+  test(`mod-search fails a regex that exceeds its time budget on ${label} with ERR_INVALID_INPUT`, async () => {
+    const saved = regexBudgetDefaults.totalMs;
+    regexBudgetDefaults.totalMs = REGEX_TEST_BUDGET_MS;
+    try {
+      const startedAt = performance.now();
+      const { envelope, isError } = await catalog("mod-search", { jarPath: slowSourcesJar, query: CATASTROPHIC_REGEX, searchType });
+      const elapsedMs = performance.now() - startedAt;
+      assert.equal(isError, true, JSON.stringify(envelope));
+      assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
+      assert.equal(envelope.error?.context?.reason, "regex-budget-exceeded");
+      assert.equal(envelope.error?.context?.budgetMs, REGEX_TEST_BUDGET_MS);
+      assert.deepEqual(envelope.error?.fieldErrors?.map((entry: { path: string }) => entry.path), ["query"]);
+      const hint = (envelope.error?.hints ?? []).join(" ");
+      assert.match(hint, /\(\\w\+\\s\*\)\+/, "the hint names a nested quantifier");
+      if (searchType === "class") {
+        assert.doesNotMatch(hint, /searchType/, "a class search is not told to search classes");
+        assert.doesNotMatch(hint, /\s$/, "the hint has no trailing space");
+      } else {
+        assert.match(hint, /searchType "class"/, "the hint offers the narrowing mod-search has");
+      }
+      assert.doesNotMatch(hint, /packagePrefix|fileGlob/, "mod-search has no packagePrefix or fileGlob");
+      assert.ok(elapsedMs < REGEX_TEST_BUDGET_MS + REGEX_BUDGET_SLACK_MS, `stopped after ${elapsedMs.toFixed(0)} ms`);
+    } finally {
+      regexBudgetDefaults.totalMs = saved;
+    }
+  });
+}
 
 test("mod-search reads a query as literal text when it is not a valid regular expression", async () => {
   const request = { jarPath: sourcesJar, query: "register(\"item", searchType: "content" };

@@ -533,6 +533,12 @@ const CONTEXT_ALLOWLIST = new Set<string>([
   "repoFailureCode"
 ]);
 
+// `reason` is free text at many throw sites (an OS error message, with paths),
+// so it is published only as this fixed code, together with the budget, in
+// milliseconds, that the search's regular expression used up. Other errors
+// that carry a `budgetMs` keep publishing it through their own meta fields.
+const REGEX_BUDGET_REASON = "regex-budget-exceeded";
+
 /**
  * Pick the allowlisted, primitive-valued fields out of an AppError's `details`
  * so the public envelope can carry structured repair context without leaking
@@ -550,6 +556,12 @@ export function extractAllowlistedContext(
     const value = record[key];
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
       out[key] = value;
+    }
+  }
+  if (record.reason === REGEX_BUDGET_REASON) {
+    out.reason = REGEX_BUDGET_REASON;
+    if (typeof record.budgetMs === "number") {
+      out.budgetMs = record.budgetMs;
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;

@@ -2,6 +2,7 @@ import { dependencyTargetsDisabled } from "../config.js";
 import { ERROR_CODES, createError } from "../errors.js";
 import { log } from "../logger.js";
 import { isSafeMavenSegment, isSafeMavenVersionToken } from "../maven-token.js";
+import { RegexBudget } from "../regex-budget.js";
 import { isRawSqliteCorruptionError } from "../storage/sqlite.js";
 import {
   createSearchHitAccumulator,
@@ -44,6 +45,21 @@ export const MAX_REGEX_QUERY_LENGTH = 200;
 const MAX_REGEX_RESULT_LIMIT = 100;
 const GLOB_REGEX_CACHE = new Map<string, RegExp>();
 const GLOB_EXPANSIONS_REGEX_CACHE = new Map<string, RegExp>();
+/** How the regex budget error tells a source-search caller to search less text. */
+const REGEX_BUDGET_NARROWING = "Or narrow the search with packagePrefix or fileGlob so it reads less text.";
+/** Symbol rows matched per regex budget run: one vm call costs about 0.2 ms. */
+const SYMBOL_REGEX_BATCH_SIZE = 2_000;
+
+/** A caller's regular expression and the time budget of the search call running it. */
+type CallerRegex = { pattern: RegExp; budget: RegexBudget };
+
+/**
+ * Runs `batch`, an in-memory loop of exec/test calls, within the call's regex
+ * budget; a search without a caller regex runs it directly.
+ */
+function runRegexBatch<T>(regex: CallerRegex | undefined, batch: () => T): T {
+  return regex ? regex.budget.run(batch) : batch();
+}
 
 function isSymbolKind(value: string): value is SymbolKind {
   return SYMBOL_KINDS.includes(value as SymbolKind);
@@ -711,6 +727,10 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     const regexPattern = match === "regex"
       ? (query === originalQuery ? input.originalRegex : undefined) ?? compileSearchRegex(query, intent)
       : undefined;
+    // One budget for every regex batch of this call, a later page included.
+    const regex: CallerRegex | undefined = regexPattern
+      ? { pattern: regexPattern, budget: new RegexBudget(REGEX_BUDGET_NARROWING) }
+      : undefined;
     const queryMode = input.queryMode ?? "auto";
     svc.metrics.recordSearchQueryMode(queryMode);
     const cursorContext = buildSearchCursorContext({
@@ -763,18 +783,18 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     let indexedWindowFull = false;
     const runFullScan = (): void => {
       if (intent === "path") {
-        searchPathIntent(svc, artifact.artifactId, query, match, searchScope, regexPattern, recordHit);
+        searchPathIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit);
       } else {
-        searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regexPattern, recordHit, recordWarning);
+        searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit, recordWarning);
       }
     };
     if (scopeMatchesNoPath) {
       // Skipped: the page stays empty and records no search-path metrics.
     } else if (intent === "symbol") {
-      indexedWindowFull = searchSymbolIntent(svc, artifact.artifactId, query, match, searchScope, regexPattern, recordHit);
+      indexedWindowFull = searchSymbolIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit);
     } else if (queryMode === "literal" && intent === "text") {
       svc.metrics.recordSearchFallback();
-      searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regexPattern, recordHit, recordWarning);
+      searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit, recordWarning);
     } else if (!indexedSearchEnabled) {
       svc.metrics.recordIndexedDisabled();
       if (!tokenOnlyTextIntent) {
@@ -836,13 +856,26 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     const linePattern = matchesPerFile !== undefined && regexPattern
       ? new RegExp(regexPattern.source, `${regexPattern.flags}g`)
       : undefined;
-    for (const hit of page) {
+    // The whole page is matched in one regex batch; line offsets and contexts
+    // are worked out outside it.
+    let lineScans: Array<MatchingLinesScan | undefined> | undefined;
+    if (matchesPerFile !== undefined && page.length > 0) {
+      const pageContents = page.map((hit) => hitContents.get(hit));
+      const newlines = pageContents.map((content) => (content === undefined ? undefined : newlineOffsets(content)));
+      const starts = runRegexBatch(regex, () => pageContents.map((content, index) =>
+        content === undefined ? undefined : findLineMatchStarts(content, query, match, linePattern, newlines[index]!)
+      ));
+      lineScans = pageContents.map((content, index) =>
+        content === undefined ? undefined : listMatchingLines(content, newlines[index]!, starts[index]!, matchesPerFile)
+      );
+    }
+    for (const [index, hit] of page.entries()) {
       const content = hitContents.get(hit);
       if (content === undefined) {
         continue;
       }
-      if (matchesPerFile !== undefined) {
-        listMatchingLines(hit, content, query, match, linePattern, matchesPerFile, svc.state.declarationLookups);
+      if (lineScans !== undefined) {
+        applyMatchingLines(hit, content, lineScans[index]!, svc.state.declarationLookups);
         continue;
       }
       const enclosingSymbol = findEnclosingSymbol(hit.filePath, content, hit.line!, svc.state.declarationLookups);
@@ -903,10 +936,10 @@ function searchSymbolIntent(
   query: string,
   match: SearchMatch,
   scope: ResolvedScope | undefined,
-  regexPattern: RegExp | undefined,
+  regex: CallerRegex | undefined,
   onHit: (hit: SearchSourceHit) => void
 ): boolean {
-  const { hits: matchedSymbols, windowFull } = findSymbolHits(svc, artifactId, query, match, scope, regexPattern);
+  const { hits: matchedSymbols, windowFull } = findSymbolHits(svc, artifactId, query, match, scope, regex);
 
   for (const item of matchedSymbols) {
     onHit({
@@ -1097,54 +1130,85 @@ function contentMatchScanner(
   return (from) => normalizedContent.indexOf(normalizedQuery, from);
 }
 
+/** The matching lines of one file, as listMatchingLines counts and lists them. */
+type MatchingLinesScan = { count: number; listed: Array<{ line: number; context: string }> };
+
+/** Offsets of every newline in `content`. */
+function newlineOffsets(content: string): number[] {
+  const offsets: number[] = [];
+  for (let newline = content.indexOf("\n"); newline !== -1; newline = content.indexOf("\n", newline + 1)) {
+    offsets.push(newline);
+  }
+  return offsets;
+}
+
 /**
- * Sets `matchCount` and `matches` on a content hit (see `SearchClassSourceRequest`). A
- * match counts on the line where it starts, and the search for the next one resumes at
- * the following line, so a line holding several matches counts once. Each listed line
- * has the line number and context contentMatchLocation gives, and the declarations of
- * the file are analysed once for all of them.
+ * Where the matches of the query that count per line start in `content`
+ * (see `SearchClassSourceRequest`): a match counts on the line where it
+ * starts, and the search for the next one resumes at the following line, so a
+ * line holding several matches counts once. `newlines` are the content's
+ * newline offsets, found beforehand; this runs the query and steps over those
+ * offsets only, so for a regex search its time is regex time.
  */
-function listMatchingLines(
-  hit: SearchHitWithMatches,
+function findLineMatchStarts(
   content: string,
   query: string,
   match: SearchMatch,
   globalPattern: RegExp | undefined,
-  keep: number,
-  declarationLookups: SourceService["state"]["declarationLookups"]
-): void {
+  newlines: readonly number[]
+): number[] {
   const nextMatch = contentMatchScanner(content, query, match, globalPattern);
-  const listed: Array<{ line: number; context: string }> = [];
-  let count = 0;
-  let lineNumber = 1;
-  let lineStart = 0;
-  let previousLineStart = 0;
-  let from = 0;
-  for (let index = nextMatch(from); index >= 0; index = nextMatch(from)) {
-    for (
-      let newline = content.indexOf("\n", lineStart);
-      newline !== -1 && newline < index;
-      newline = content.indexOf("\n", lineStart)
-    ) {
-      lineNumber += 1;
-      previousLineStart = lineStart;
-      lineStart = newline + 1;
+  const starts: number[] = [];
+  let lineEnd = 0;
+  for (let index = nextMatch(0); index >= 0; ) {
+    starts.push(index);
+    while (lineEnd < newlines.length && newlines[lineEnd]! < index) {
+      lineEnd += 1;
     }
-    count += 1;
-    const lineEnd = content.indexOf("\n", lineStart);
-    if (listed.length < keep) {
-      const nextLineEnd = lineEnd === -1 ? -1 : content.indexOf("\n", lineEnd + 1);
-      listed.push({
-        line: lineNumber,
-        context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd)
-      });
-    }
-    if (lineEnd === -1) {
+    if (lineEnd >= newlines.length) {
       break;
     }
-    from = lineEnd + 1;
+    index = nextMatch(newlines[lineEnd]! + 1);
   }
+  return starts;
+}
 
+/**
+ * The count of matching lines and the first `keep` of them, each with its
+ * line number and the context contentMatchLocation gives.
+ */
+function listMatchingLines(
+  content: string,
+  newlines: readonly number[],
+  starts: readonly number[],
+  keep: number
+): MatchingLinesScan {
+  const listed: Array<{ line: number; context: string }> = [];
+  let lineIndex = 0;
+  for (const index of starts.slice(0, keep)) {
+    while (lineIndex < newlines.length && newlines[lineIndex]! < index) {
+      lineIndex += 1;
+    }
+    const previousLineStart = lineIndex <= 1 ? 0 : newlines[lineIndex - 2]! + 1;
+    const nextLineEnd = lineIndex + 1 < newlines.length ? newlines[lineIndex + 1]! : -1;
+    listed.push({
+      line: lineIndex + 1,
+      context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd)
+    });
+  }
+  return { count: starts.length, listed };
+}
+
+/**
+ * Sets `matchCount` and `matches` on a content hit from its scan; the
+ * declarations of the file are analysed once for all listed lines.
+ */
+function applyMatchingLines(
+  hit: SearchHitWithMatches,
+  content: string,
+  { count, listed }: MatchingLinesScan,
+  declarationLookups: SourceService["state"]["declarationLookups"]
+): void {
   const enclosingSymbolAt = enclosingSymbolFinder(hit.filePath, content, listed.at(-1)?.line, declarationLookups);
   hit.matchCount = count;
   hit.matches = listed.map(({ line, context }) => {
@@ -1235,7 +1299,7 @@ function searchTextIntent(
   query: string,
   match: SearchMatch,
   scope: ResolvedScope | undefined,
-  regexPattern: RegExp | undefined,
+  regex: CallerRegex | undefined,
   onHit: (hit: SearchSourceHit, content: string) => void,
   onWarning?: (warning: string) => void
 ): void {
@@ -1247,18 +1311,28 @@ function searchTextIntent(
   const passesScope = (filePath: string): boolean =>
     checkPackagePrefix(filePath, scope?.packagePrefix) && (!glob || glob.test(filePath));
 
-  const emitIfMatch = (filePath: string, content: string): void => {
-    const contentIndex = findContentMatchIndex(content, query, match, regexPattern);
-    if (contentIndex < 0) {
+  // Rows are matched a batch at a time, so a regex search runs one budgeted
+  // batch per page of rows; the hits are recorded after the batch.
+  const emitMatches = (rows: ReadonlyArray<{ filePath: string; content: string }>): void => {
+    if (rows.length === 0) {
       return;
     }
-    onHit({
-      filePath,
-      score: scoreTextMatch(match, contentIndex),
-      matchedIn: "content",
-      reasonCodes: ["content_match", `text_${match}`],
-      ...contentMatchLocation(content, contentIndex)
-    }, content);
+    const contentIndices = runRegexBatch(regex, () =>
+      rows.map((row) => findContentMatchIndex(row.content, query, match, regex?.pattern))
+    );
+    rows.forEach(({ filePath, content }, rowIndex) => {
+      const contentIndex = contentIndices[rowIndex]!;
+      if (contentIndex < 0) {
+        return;
+      }
+      onHit({
+        filePath,
+        score: scoreTextMatch(match, contentIndex),
+        matchedIn: "content",
+        reasonCodes: ["content_match", `text_${match}`],
+        ...contentMatchLocation(content, contentIndex)
+      }, content);
+    });
   };
 
   // A LIKE prefilter reduces content hydration for ASCII literals. When the
@@ -1286,14 +1360,16 @@ function searchTextIntent(
       svc.metrics.recordSearchDbRoundtrip();
       svc.metrics.recordSearchRowsScanned(rows.length);
 
+      const scanned: typeof rows = [];
       for (const row of rows) {
         if (scannedBytes >= byteBudget) {
           truncated = true;
           break;
         }
         scannedBytes += row.contentBytes;
-        emitIfMatch(row.filePath, row.content);
+        scanned.push(row);
       }
+      emitMatches(scanned);
 
       if (truncated) {
         svc.metrics.recordSearchScanTruncated();
@@ -1309,24 +1385,26 @@ function searchTextIntent(
   const pathPrefix = indexedScopePathPrefix(scope);
   let cursor: string | undefined = undefined;
 
-  outer: while (true) {
+  while (true) {
     const page = svc.filesRepo.listFileRows(artifactId, { limit: pageSize, cursor, prefix: pathPrefix });
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(page.items.length);
 
+    const scanned: typeof page.items = [];
     for (const row of page.items) {
       if (!passesScope(row.filePath)) {
         continue;
       }
       if (scannedBytes >= byteBudget) {
         truncated = true;
-        break outer;
+        break;
       }
       scannedBytes += row.contentBytes;
-      emitIfMatch(row.filePath, row.content);
+      scanned.push(row);
     }
+    emitMatches(scanned);
 
-    if (!page.nextCursor) {
+    if (truncated || !page.nextCursor) {
       break;
     }
     cursor = page.nextCursor;
@@ -1344,7 +1422,7 @@ function searchPathIntent(
   query: string,
   match: SearchMatch,
   scope: ResolvedScope | undefined,
-  regexPattern: RegExp | undefined,
+  regex: CallerRegex | undefined,
   onHit: (hit: SearchSourceHit) => void
 ): void {
   const pageSize = Math.max(1, svc.config.searchScanPageSize ?? 250);
@@ -1356,26 +1434,25 @@ function searchPathIntent(
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(page.items.length);
 
-    for (const filePath of page.items) {
-      if (!checkPackagePrefix(filePath, scope?.packagePrefix)) {
-        continue;
-      }
-      if (glob && !glob.test(filePath)) {
-        continue;
-      }
-
-      const pathIndex = findMatchIndex(filePath, query, match, regexPattern);
+    const inScope = page.items.filter((filePath) =>
+      checkPackagePrefix(filePath, scope?.packagePrefix) && (!glob || glob.test(filePath))
+    );
+    // One budgeted batch per page of paths for a regex search.
+    const pathIndices = inScope.length === 0 ? [] : runRegexBatch(regex, () =>
+      inScope.map((filePath) => findMatchIndex(filePath, query, match, regex?.pattern))
+    );
+    inScope.forEach((filePath, pathRow) => {
+      const pathIndex = pathIndices[pathRow]!;
       if (pathIndex < 0) {
-        continue;
+        return;
       }
-
       onHit({
         filePath,
         score: scorePathMatch(match, pathIndex),
         matchedIn: "path",
         reasonCodes: ["path_match", `path_${match}`]
       });
-    }
+    });
 
     if (!page.nextCursor) {
       break;
@@ -1390,7 +1467,7 @@ function findSymbolHits(
   query: string,
   match: SearchMatch,
   scope: ResolvedScope | undefined,
-  regexPattern: RegExp | undefined
+  regex: CallerRegex | undefined
 ): { hits: IndexedSymbolHit[]; windowFull: boolean } {
   if (match !== "regex") {
     const filePathLike =
@@ -1442,6 +1519,27 @@ function findSymbolHits(
   let rowsScanned = 0;
   const result: IndexedSymbolHit[] = [];
   const glob = scopeGlobRegex(scope);
+  type KindedSymbol = IndexedSymbolHit["symbol"] & { symbolKind: SymbolKind };
+  let batch: KindedSymbol[] = [];
+  // The names are read from the database outside the regex budget and matched
+  // SYMBOL_REGEX_BATCH_SIZE at a time within it.
+  const matchBatch = (): void => {
+    const indices = runRegexBatch(regex, () =>
+      batch.map((symbol) => findMatchIndex(symbol.symbolName, query, match, regex?.pattern))
+    );
+    batch.forEach((symbol, row) => {
+      const index = indices[row]!;
+      if (index < 0) {
+        return;
+      }
+      result.push({
+        symbol,
+        score: scoreSymbolMatch(match, index, symbol.symbolKind),
+        matchIndex: index
+      });
+    });
+    batch = [];
+  };
 
   for (const symbol of candidates) {
     rowsScanned += 1;
@@ -1457,16 +1555,13 @@ function findSymbolHits(
       continue;
     }
 
-    const index = findMatchIndex(symbol.symbolName, query, match, regexPattern);
-    if (index < 0) {
-      continue;
+    batch.push(symbol as KindedSymbol);
+    if (batch.length >= SYMBOL_REGEX_BATCH_SIZE) {
+      matchBatch();
     }
-
-    result.push({
-      symbol,
-      score: scoreSymbolMatch(match, index, symbol.symbolKind),
-      matchIndex: index
-    });
+  }
+  if (batch.length > 0) {
+    matchBatch();
   }
   svc.metrics.recordSearchRowsScanned(rowsScanned);
 

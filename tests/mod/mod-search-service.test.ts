@@ -9,6 +9,7 @@ import test from "node:test";
 import { ERROR_CODES } from "../../src/errors.ts";
 import type { DecompileModJarOutput } from "../../src/mod-decompile-service.ts";
 import { ModSearchService } from "../../src/mod-search-service.ts";
+import { regexBudgetDefaults } from "../../src/regex-budget.ts";
 import { createJar } from "../helpers/zip.ts";
 
 test("searchModSource sets truncated at limit and preserves first decompile warnings", async () => {
@@ -88,20 +89,10 @@ test("searchModSource stops scheduling later decompiled files once an earlier ba
   const service = new ModSearchService(decompileStub as any);
   const processedClassNames: string[] = [];
   (service as unknown as {
-    searchDecompiledClassFile: (input: { className: string }) => Promise<{ hits: Array<{ type: "content"; name: string; file: string }> }>;
-  }).searchDecompiledClassFile = async ({ className }) => {
+    readDecompiledClassFile: (outputDir: string, className: string) => Promise<string | undefined>;
+  }).readDecompiledClassFile = async (_outputDir, className) => {
     processedClassNames.push(className);
-    return className === classNames[0]
-      ? {
-          hits: [
-            {
-              type: "content",
-              name: className,
-              file: `${className.replaceAll(".", "/")}.java`
-            }
-          ]
-        }
-      : { hits: [] };
+    return className === classNames[0] ? '  String value = "needle";' : "";
   };
 
   const result = await service.searchModSource({
@@ -590,4 +581,122 @@ test("searchModSource rejects empty queries with INVALID_INPUT", async () => {
     () => service.searchModSource({ jarPath, query: "   " }),
     expectAppErrorCode(ERROR_CODES.INVALID_INPUT)
   );
+});
+
+/**
+ * `(\w+\s*)+\(` backtracks exponentially over a run of word characters that
+ * no `(` follows: over 26 of them it runs for seconds unaided.
+ */
+const CATASTROPHIC_REGEX = "(\\w+\\s*)+\\(";
+const WORD_RUN = "a".repeat(26);
+const REGEX_TEST_BUDGET_MS = 200;
+const REGEX_BUDGET_SLACK_MS = 2_000;
+
+for (const searchType of ["class", "content"] as const) {
+  test(`searchModSource fails a regex that exceeds its time budget on a decompiled jar (searchType ${searchType})`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "mod-search-regex-budget-"));
+    const outputDir = join(root, "decompiled");
+    const jarPath = join(root, "demo.jar");
+    await mkdir(join(outputDir, "budget"), { recursive: true });
+    await createJar(jarPath, { [`budget/${WORD_RUN}.class`]: Buffer.alloc(4) });
+    await writeFile(join(outputDir, `budget/${WORD_RUN}.java`), `package budget;\n\nclass ${WORD_RUN} {\n}\n`, "utf8");
+
+    const saved = regexBudgetDefaults.totalMs;
+    regexBudgetDefaults.totalMs = REGEX_TEST_BUDGET_MS;
+    try {
+      const service = new ModSearchService(buildDecompiledStub(outputDir, [`budget.${WORD_RUN}`]) as any);
+      const startedAt = performance.now();
+      await assert.rejects(
+        () => service.searchModSource({ jarPath, query: CATASTROPHIC_REGEX, searchType }),
+        expectAppErrorCode(ERROR_CODES.INVALID_INPUT, { reason: "regex-budget-exceeded", budgetMs: REGEX_TEST_BUDGET_MS })
+      );
+      const elapsedMs = performance.now() - startedAt;
+      assert.ok(elapsedMs < REGEX_TEST_BUDGET_MS + REGEX_BUDGET_SLACK_MS, `stopped after ${elapsedMs.toFixed(0)} ms`);
+    } finally {
+      regexBudgetDefaults.totalMs = saved;
+    }
+  });
+}
+
+/** A class whose fourth line, `void tick() {}`, the catastrophic pattern matches at once. */
+const QUICK_MATCH_SOURCE = "package budget;\n\nclass First {\n  void tick() {}\n}\n";
+const SLOW_SOURCE = `package budget;\n\nclass ${WORD_RUN} {\n}\n`;
+
+test("searchModSource stops a decompiled batch at the limit before a later file can exhaust the regex budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-regex-budget-stop-"));
+  const outputDir = join(root, "decompiled");
+  const jarPath = join(root, "demo.jar");
+  await mkdir(join(outputDir, "budget"), { recursive: true });
+  await createJar(jarPath, { "budget/First.class": Buffer.alloc(4) });
+  await writeFile(join(outputDir, "budget/First.java"), QUICK_MATCH_SOURCE, "utf8");
+  await writeFile(join(outputDir, `budget/${WORD_RUN}.java`), SLOW_SOURCE, "utf8");
+
+  const saved = regexBudgetDefaults.totalMs;
+  regexBudgetDefaults.totalMs = REGEX_TEST_BUDGET_MS;
+  try {
+    // Both files fall in the same read batch; the slow one comes second.
+    const service = new ModSearchService(buildDecompiledStub(outputDir, ["budget.First", `budget.${WORD_RUN}`]) as any);
+    const result = await service.searchModSource({ jarPath, query: CATASTROPHIC_REGEX, searchType: "content", limit: 1 });
+    assert.deepEqual(result.hits.map((hit) => [hit.file, hit.line]), [["budget/First.java", 4]]);
+    assert.equal(result.truncated, true);
+  } finally {
+    regexBudgetDefaults.totalMs = saved;
+  }
+});
+
+test("searchModSource stops a sources-jar batch at the limit before a later entry can exhaust the regex budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-regex-budget-stop-src-"));
+  const jarPath = join(root, "demo-sources.jar");
+  await createJar(jarPath, {
+    "budget/First.java": QUICK_MATCH_SOURCE,
+    [`budget/${WORD_RUN}.java`]: SLOW_SOURCE
+  });
+
+  const saved = regexBudgetDefaults.totalMs;
+  regexBudgetDefaults.totalMs = REGEX_TEST_BUDGET_MS;
+  try {
+    const service = new ModSearchService({ config: { maxContentBytes: 1_000_000 } } as any);
+    const result = await service.searchModSource({ jarPath, query: CATASTROPHIC_REGEX, searchType: "content", limit: 1 });
+    assert.deepEqual(result.hits.map((hit) => [hit.file, hit.line]), [["budget/First.java", 4]]);
+    assert.equal(result.truncated, true);
+  } finally {
+    regexBudgetDefaults.totalMs = saved;
+  }
+});
+
+/** Lines the query `tick` matches, in this order: content, method, content (no access modifier), method, method. */
+const MIXED_TICK_SOURCE = [
+  "package mixed;",
+  "class Mixed {",
+  "  // tick counter",
+  "  public void tick() {}",
+  "  int tickCount = 0;",
+  "  public void tickLater() {}",
+  "  public void tickLast() {}",
+  "}"
+].join("\n");
+
+test("searchModSource skips matches of another line type and still stops at the limit (decompiled and sources jar)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-mixed-types-"));
+  const outputDir = join(root, "decompiled");
+  const jarPath = join(root, "demo.jar");
+  const sourcesPath = join(root, "demo-sources.jar");
+  await mkdir(join(outputDir, "mixed"), { recursive: true });
+  await createJar(jarPath, { "mixed/Mixed.class": Buffer.alloc(4) });
+  await writeFile(join(outputDir, "mixed/Mixed.java"), MIXED_TICK_SOURCE, "utf8");
+  await createJar(sourcesPath, { "mixed/Mixed.java": MIXED_TICK_SOURCE });
+
+  const decompiled = new ModSearchService(buildDecompiledStub(outputDir, ["mixed.Mixed"]) as any);
+  const sources = new ModSearchService({ config: { maxContentBytes: 1_000_000 } } as any);
+  for (const service of [decompiled, sources]) {
+    const jar = service === decompiled ? jarPath : sourcesPath;
+    const two = await service.searchModSource({ jarPath: jar, query: "tick", searchType: "method", limit: 2 });
+    assert.deepEqual(two.hits.map((hit) => [hit.name, hit.line]), [["tick", 4], ["tickLater", 6]]);
+    assert.equal(two.truncated, true);
+    const all = await service.searchModSource({ jarPath: jar, query: "tick", searchType: "method", limit: 10 });
+    assert.deepEqual(all.hits.map((hit) => [hit.name, hit.line]), [["tick", 4], ["tickLater", 6], ["tickLast", 7]]);
+    assert.equal(all.truncated, false);
+    const content = await service.searchModSource({ jarPath: jar, query: "tick", searchType: "content", limit: 10 });
+    assert.deepEqual(content.hits.map((hit) => hit.line), [3, 5]);
+  }
 });
