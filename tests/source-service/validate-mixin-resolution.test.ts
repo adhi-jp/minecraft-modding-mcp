@@ -1627,3 +1627,69 @@ test("SourceService validateMixin config mode keeps the whole-file result for a 
     "the whole-file fallback must preserve the parser's no-target warning"
   );
 });
+
+test("SourceService validateMixin checks a target whose signature fails in the mapping graph of the caller's project", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-existence-project-"));
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {});
+
+  const service = new SourceService(buildTestConfig(root));
+  (service as any).versionService = {
+    async resolveVersionJar(version: string) {
+      return { version, jarPath };
+    }
+  };
+  const existenceProbes: Array<{ projectPath?: string }> = [];
+  (service as any).mappingService = {
+    async checkMappingHealth() {
+      return { mojangMappingsAvailable: true, tinyMappingsAvailable: true, memberRemapAvailable: true, degradations: [] };
+    },
+    async findMapping(input: { kind?: string; name?: string }) {
+      const symbol = { kind: "class", name: "a", symbol: "a" };
+      return {
+        resolved: true,
+        status: "resolved",
+        resolvedSymbol: symbol,
+        candidates: [{ ...symbol, matchKind: "exact", confidence: 1 }],
+        candidateCount: 1,
+        warnings: []
+      };
+    },
+    async checkSymbolExists(input: { projectPath?: string }) {
+      existenceProbes.push(input);
+      return { resolved: true, status: "resolved", candidates: [], warnings: [] };
+    }
+  };
+  (service as any).explorerService = {
+    async getSignature(input: { fqn: string }) {
+      throw new Error(`missing bytecode for ${input.fqn}`);
+    }
+  };
+
+  await service.validateMixin({
+    input: {
+      mode: "inline",
+      source: [
+        "import net.minecraft.server.Main;",
+        "import org.spongepowered.asm.mixin.Mixin;",
+        "import org.spongepowered.asm.mixin.injection.Inject;",
+        "import org.spongepowered.asm.mixin.injection.At;",
+        "@Mixin(Main.class)",
+        "public abstract class MainMixin {",
+        '  @Inject(method = "tick", at = @At("HEAD"))',
+        "  private void onTick() {}",
+        "}"
+      ].join("\n")
+    },
+    projectPath: root,
+    version: "1.21",
+    mapping: "mojang",
+    reportMode: "full"
+  } as never);
+
+  assert.ok(existenceProbes.length > 0, "a target whose signature fails is checked in the mapping graph");
+  for (const probe of existenceProbes) {
+    assert.equal(probe.projectPath, root);
+  }
+});

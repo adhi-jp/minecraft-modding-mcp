@@ -34,7 +34,8 @@ export async function runMappingHealthStage(svc: SourceService, ctx: MutableMixi
       version: ctx.version,
       requestedMapping: ctx.requestedMapping,
       sourcePriority: ctx.currentSourcePriority,
-      gradleUserHome: ctx.input.gradleUserHome
+      gradleUserHome: ctx.input.gradleUserHome,
+      projectPath: ctx.input.projectPath
     });
     const jarAvailable = existsSync(ctx.jarPath);
     ctx.healthReport = {

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { getHeapStatistics } from "node:v8";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
 import { assertVersionPathSegment } from "./path-resolver.js";
@@ -133,6 +134,41 @@ const SUPPORTED_MAPPINGS: ReadonlySet<SourceMapping> = new Set([
  */
 const MAX_REPORTED_DECLARING_OWNERS = 5;
 
+/**
+ * Retained heap per mapping record of a built graph, counted over the records
+ * of every namespace pair. Measured on Node 24 for Mojang-only graphs of
+ * 1.14.4 through 1.21.11: 1366-1429 bytes per record (167-391 MB per graph).
+ * A parsed Yarn tiny file retains about 2085 bytes per record, so the estimate
+ * runs low for the tiny half of a full-mode graph.
+ */
+const GRAPH_BYTES_PER_MAPPING_RECORD = 1400;
+
+/**
+ * Share of the V8 heap limit that cached mapping graphs may fill by estimate.
+ * The rest leaves room for the server's other caches and for one graph build
+ * in flight, whose peak exceeds the graph it leaves behind.
+ */
+const GRAPH_CACHE_HEAP_SHARE = 1 / 3;
+
+type CachedGraph = {
+  graph: LoadedGraph;
+  /** Retained heap estimated once, when the graph was built. */
+  estimatedBytes: number;
+};
+
+export type MappingServiceOptions = {
+  /** Test seam: replaces the V8 heap limit the graph-cache budget derives from. */
+  heapSizeLimitBytes?: number;
+};
+
+function estimateGraphRetainedBytes(graph: LoadedGraph): number {
+  let records = 0;
+  for (const pair of graph.pairs.values()) {
+    records += pair.index.records.size;
+  }
+  return records * GRAPH_BYTES_PER_MAPPING_RECORD;
+}
+
 
 /* parsers extracted to src/mapping/parsers/{symbol-records,normalize,proguard,tiny}.ts */
 
@@ -141,7 +177,10 @@ export class MappingService {
   private readonly config: Config;
   private readonly versionService: VersionMappingsResolver;
   private readonly fetchFn: typeof fetch;
-  private readonly graphCache = new Map<string, LoadedGraph>();
+  // Least recently used first. Bounded by entry count and by the summed size
+  // estimates against graphCacheBudgetBytes.
+  private readonly graphCache = new Map<string, CachedGraph>();
+  private readonly graphCacheBudgetBytes: number;
   private readonly buildLocks = new Map<string, Promise<LoadedGraph>>();
   // One cold graph build runs at a time across keys: a build holds every
   // mapping file of its version in memory while it parses. Each new build
@@ -176,11 +215,14 @@ export class MappingService {
   constructor(
     config: Config,
     versionService: VersionMappingsResolver = new VersionService(config),
-    fetchFn: typeof fetch = globalThis.fetch
+    fetchFn: typeof fetch = globalThis.fetch,
+    options: MappingServiceOptions = {}
   ) {
     this.config = config;
     this.versionService = versionService;
     this.fetchFn = fetchFn;
+    const heapSizeLimit = options.heapSizeLimitBytes ?? getHeapStatistics().heap_size_limit;
+    this.graphCacheBudgetBytes = Math.floor(heapSizeLimit * GRAPH_CACHE_HEAP_SHARE);
   }
 
   async findMapping(input: FindMappingInput): Promise<FindMappingOutput> {
@@ -1500,6 +1542,11 @@ export class MappingService {
     requestedMapping: SourceMapping;
     sourcePriority?: MappingSourcePriority;
     gradleUserHome?: string;
+    /**
+     * The project the caller's later lookups pass, so the probe loads the graph
+     * those lookups use instead of a second one keyed by the working directory.
+     */
+    projectPath?: string;
   }): Promise<{
     mojangMappingsAvailable: boolean;
     tinyMappingsAvailable: boolean;
@@ -1533,7 +1580,7 @@ export class MappingService {
         input.version,
         priority,
         needsTinyMappings ? "full" : "obfuscated-mojang-only",
-        undefined,
+        input.projectPath,
         input.gradleUserHome
       );
     } catch {
@@ -1598,7 +1645,7 @@ export class MappingService {
     if (cached) {
       this.graphCache.delete(cacheKey);
       this.graphCache.set(cacheKey, cached);
-      return cached;
+      return cached.graph;
     }
 
     const existingLock = this.buildLocks.get(cacheKey);
@@ -1615,8 +1662,8 @@ export class MappingService {
       // A graph built around a transient source failure serves this call and
       // its joined callers only; the next lookup builds it again.
       if (!built.transient) {
-        this.graphCache.set(cacheKey, built);
-        this.trimGraphCache();
+        this.graphCache.set(cacheKey, { graph: built, estimatedBytes: estimateGraphRetainedBytes(built) });
+        this.trimGraphCache(cacheKey);
       }
       return built;
     } finally {
@@ -1783,14 +1830,25 @@ export class MappingService {
     };
   }
 
-  private trimGraphCache(): void {
+  // Evicts least recently used graphs, never the one just inserted, until both
+  // the entry-count cap and the size budget hold. The sum uses the estimates
+  // recorded at build time, not the live heap: used_heap_size still counts the
+  // garbage of graphs evicted a moment ago and would evict far too much.
+  private trimGraphCache(insertedKey: string): void {
     const maxEntries = Math.max(1, this.config.maxMappingGraphCache ?? 16);
-    while (this.graphCache.size > maxEntries) {
-      const oldestKey = this.graphCache.keys().next().value as string | undefined;
-      if (!oldestKey) {
+    let estimatedBytes = 0;
+    for (const entry of this.graphCache.values()) {
+      estimatedBytes += entry.estimatedBytes;
+    }
+    for (const [key, entry] of this.graphCache) {
+      if (this.graphCache.size <= maxEntries && estimatedBytes <= this.graphCacheBudgetBytes) {
         return;
       }
-      this.graphCache.delete(oldestKey);
+      if (key === insertedKey) {
+        continue;
+      }
+      this.graphCache.delete(key);
+      estimatedBytes -= entry.estimatedBytes;
     }
   }
 

@@ -224,7 +224,7 @@ async function processSingleMixinTarget(
       const existenceCheck = await svc.mappingService.checkSymbolExists({
         version: ctx.version, kind: "class", name: resolvedClassName,
         sourceMapping: ctx.requestedMapping, nameMode: "auto", sourcePriority: ctx.currentSourcePriority,
-        gradleUserHome: ctx.input.gradleUserHome
+        projectPath: ctx.input.projectPath, gradleUserHome: ctx.input.gradleUserHome
       });
       if (existenceCheck.resolved) {
         ctx.symbolExistsButSignatureFailed.add(target.className);
