@@ -419,6 +419,135 @@ test("searchModSource classifies and names field hits", async () => {
   assert.equal(result.hits[0]?.name, "fieldValue");
 });
 
+async function searchDeclarationLine(
+  declaration: string,
+  query: string,
+  searchType: "method" | "field" | "content" | "all"
+) {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-decl-"));
+  const outputDir = join(root, "decompiled");
+  const jarPath = join(root, "demo.jar");
+  await mkdir(join(outputDir, "com/example"), { recursive: true });
+  await createJar(jarPath, { "com/example/Foo.class": Buffer.alloc(4) });
+  await writeFile(
+    join(outputDir, "com/example/Foo.java"),
+    ["package com.example;", "public class Foo {", declaration, "}"].join("\n"),
+    "utf8"
+  );
+  const service = new ModSearchService(buildDecompiledStub(outputDir, ["com.example.Foo"]) as any);
+  return service.searchModSource({ jarPath, query, searchType, limit: 10 });
+}
+
+const FIELD_DECLARATIONS: Array<{ label: string; line: string; name: string }> = [
+  {
+    label: "a multi-argument generic type with an initializer",
+    line: "  private final Map<String, Integer> cache = new HashMap<>();",
+    name: "cache"
+  },
+  {
+    label: "a multi-argument generic type without an initializer",
+    line: "  private final Map<String, Integer> cache;",
+    name: "cache"
+  },
+  {
+    label: "a nested generic type with a lambda initializer",
+    line: "  public static final Supplier<Map<ResourceLocation, Block>> BLOCKS = () -> null;",
+    name: "BLOCKS"
+  },
+  {
+    label: "a qualified generic type with array pairs",
+    line: "  protected java.util.Map<String, int[]>[] tables;",
+    name: "tables"
+  },
+  {
+    label: "a volatile modifier",
+    line: "  private volatile int counter;",
+    name: "counter"
+  },
+  {
+    label: "a transient modifier",
+    line: "  private transient String label = null;",
+    name: "label"
+  },
+  {
+    label: "an anonymous class initializer",
+    line: "  private final Runnable task = new Runnable() {",
+    name: "task"
+  }
+];
+
+for (const { label, line, name } of FIELD_DECLARATIONS) {
+  test(`searchModSource classifies a field declaration with ${label}`, async () => {
+    const asField = await searchDeclarationLine(line, name, "field");
+    assert.equal(asField.hits.length, 1);
+    assert.equal(asField.hits[0]?.type, "field");
+    assert.equal(asField.hits[0]?.name, name);
+
+    const asMethod = await searchDeclarationLine(line, name, "method");
+    assert.equal(asMethod.hits.length, 0);
+  });
+}
+
+const METHOD_DECLARATIONS: Array<{ label: string; line: string; name: string }> = [
+  {
+    label: "a generic return type",
+    line: "  public Map<A, B> get() {",
+    name: "get"
+  },
+  {
+    label: "a generic method with type parameters",
+    line: "  public static <T> List<T> of(T a) {",
+    name: "of"
+  }
+];
+
+for (const { label, line, name } of METHOD_DECLARATIONS) {
+  test(`searchModSource keeps a method declaration with ${label} as a method`, async () => {
+    const asMethod = await searchDeclarationLine(line, name, "method");
+    assert.equal(asMethod.hits.length, 1);
+    assert.equal(asMethod.hits[0]?.type, "method");
+    assert.equal(asMethod.hits[0]?.name, name);
+
+    const asField = await searchDeclarationLine(line, name, "field");
+    assert.equal(asField.hits.length, 0);
+  });
+}
+
+test("searchModSource leaves a declaration that does not start with an access modifier as content", async () => {
+  const line = "  static private final List<String> names;";
+  const asField = await searchDeclarationLine(line, "names", "field");
+  assert.equal(asField.hits.length, 0);
+  const asContent = await searchDeclarationLine(line, "names", "content");
+  assert.equal(asContent.hits.length, 1);
+  assert.equal(asContent.hits[0]?.type, "content");
+});
+
+test("searchModSource leaves a local variable declaration without an access modifier as content", async () => {
+  const line = "    Map<String, Integer> local = new HashMap<>();";
+  const asContent = await searchDeclarationLine(line, "local", "content");
+  assert.equal(asContent.hits.length, 1);
+  assert.equal(asContent.hits[0]?.type, "content");
+  const asField = await searchDeclarationLine(line, "local", "field");
+  assert.equal(asField.hits.length, 0);
+});
+
+test("searchModSource classifies a very long line without catastrophic backtracking", async () => {
+  const words = Array.from({ length: 7000 }, (_, index) => `w${index % 10}`).join(" ");
+  const longLine = `  public ${words} needle`;
+  assert.ok(longLine.length >= 20000);
+
+  // Warm up the jar and stub path so the timing below measures matching only.
+  await searchDeclarationLine("  int warm;", "warm", "all");
+
+  for (const declaration of [longLine, `${longLine}(`]) {
+    const startedAt = performance.now();
+    const result = await searchDeclarationLine(declaration, "needle", "all");
+    const elapsedMs = performance.now() - startedAt;
+    assert.equal(result.hits.length, 1);
+    assert.ok(elapsedMs < 100, `classifying a long line took ${elapsedMs.toFixed(1)} ms`);
+  }
+});
+
 test("searchModSource falls back to literal matching for invalid regex queries", async () => {
   const root = await mkdtemp(join(tmpdir(), "mod-search-bad-regex-"));
   const outputDir = join(root, "decompiled");

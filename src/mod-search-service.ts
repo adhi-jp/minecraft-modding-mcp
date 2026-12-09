@@ -42,7 +42,14 @@ const MAX_QUERY_LENGTH = 200;
 const DECOMPILED_JAVA_READ_CONCURRENCY = 8;
 
 const METHOD_PATTERN = /^\s*(public|private|protected)\s+.*\(/;
-const FIELD_PATTERN = /^\s*(public|private|protected)\s+(?:static\s+)?(?:final\s+)?[\w<>,\[\]?]+\s+\w+\s*[;=]/;
+// A field declaration: a line that starts with an access modifier, then any
+// number of the other modifiers, a qualified type with an optional generic
+// argument list (spaces and commas allowed, no `(`, `)`, `;` or `=`) and `[]`
+// pairs, then the name and `;` or `=`. Every quantified group is a fixed keyword
+// or a single character class followed by a distinct delimiter, so no input
+// backtracks catastrophically.
+const FIELD_PATTERN =
+  /^\s*(?:public|protected|private)\s+(?:(?:static|final|volatile|transient)\s+)*[\w.$]+(?:<[^();=]*>)?(?:\[\])*\s+\w+\s*[;=]/;
 
 function buildRegex(query: string): RegExp {
   try {
