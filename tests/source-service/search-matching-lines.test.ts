@@ -78,6 +78,8 @@ test("matchesPerFile lists every distinct matching line under each matching rule
     { request: { query: "needleToken", match: "exact" }, lines: [3, 7, 9] },
     { request: { query: "needleToken", match: "exact", queryMode: "literal" }, lines: [3, 7, 9] },
     { request: { query: "needleToken\\d", match: "regex" }, lines: [3] },
+    // Overlapping multiline matches count each starting line, including adjacent ones.
+    { request: { query: "[^\\n]+\\n[^\\n]+", match: "regex" }, lines: [1, 2, 3, 4, 5, 6, 7, 8] },
     // A zero-width match still counts its line once and moves on.
     { request: { query: "(?=needleToken)", match: "regex" }, lines: [3, 5, 7, 9] },
     // A match that runs over a line break counts the line it starts on.

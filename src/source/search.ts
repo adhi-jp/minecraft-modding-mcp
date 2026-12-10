@@ -856,19 +856,14 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     const linePattern = matchesPerFile !== undefined && regexPattern
       ? new RegExp(regexPattern.source, `${regexPattern.flags}g`)
       : undefined;
-    // The whole page is matched in one regex batch; line offsets and contexts
-    // are worked out outside it.
-    let lineScans: Array<MatchingLinesScan | undefined> | undefined;
-    if (matchesPerFile !== undefined && page.length > 0) {
-      const pageContents = page.map((hit) => hitContents.get(hit));
-      const newlines = pageContents.map((content) => (content === undefined ? undefined : newlineOffsets(content)));
-      const starts = runRegexBatch(regex, () => pageContents.map((content, index) =>
-        content === undefined ? undefined : findLineMatchStarts(content, query, match, linePattern, newlines[index]!)
-      ));
-      lineScans = pageContents.map((content, index) =>
-        content === undefined ? undefined : listMatchingLines(content, newlines[index]!, starts[index]!, matchesPerFile)
-      );
-    }
+    // Match the page in one regex batch. Build line numbers and contexts
+    // outside the batch from the positions kept for display.
+    const lineScans = matchesPerFile === undefined || page.length === 0 ? undefined : runRegexBatch(regex, () =>
+      page.map((hit) => {
+        const content = hitContents.get(hit);
+        return content === undefined ? undefined : scanMatchingLines(content, query, match, linePattern, matchesPerFile);
+      })
+    );
     for (const [index, hit] of page.entries()) {
       const content = hitContents.get(hit);
       if (content === undefined) {
@@ -1078,25 +1073,24 @@ function searchPathIntentIndexed(
 
 /** Line number and surrounding lines of the match at `contentIndex`, as search-mod-source reports them. */
 export function contentMatchLocation(content: string, contentIndex: number): { line: number; context: string } {
-  let lineIndex = 0;
+  return lineLocator(content)(contentIndex);
+}
+
+/** Locate increasing match offsets in one forward pass through the line breaks. */
+function lineLocator(content: string) {
+  let line = 1;
   let lineStart = 0;
   let previousLineStart = 0;
-  for (
-    let newline = content.indexOf("\n");
-    newline !== -1 && newline < contentIndex;
-    newline = content.indexOf("\n", newline + 1)
-  ) {
-    lineIndex += 1;
-    previousLineStart = lineStart;
-    lineStart = newline + 1;
-  }
-  // Slice the matching line and its neighbours in place instead of splitting the
-  // whole file; the result equals extractLineContext over content.split("\n").
-  const lineEnd = content.indexOf("\n", lineStart);
-  const nextLineEnd = lineEnd === -1 ? -1 : content.indexOf("\n", lineEnd + 1);
-  return {
-    line: lineIndex + 1,
-    context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd)
+  let lineEnd = content.indexOf("\n");
+  return (index: number): { line: number; context: string } => {
+    while (lineEnd !== -1 && lineEnd < index) {
+      line++;
+      previousLineStart = lineStart;
+      lineStart = lineEnd + 1;
+      lineEnd = content.indexOf("\n", lineStart);
+    }
+    const nextLineEnd = lineEnd === -1 ? -1 : content.indexOf("\n", lineEnd + 1);
+    return { line, context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd) };
   };
 }
 
@@ -1130,73 +1124,25 @@ function contentMatchScanner(
   return (from) => normalizedContent.indexOf(normalizedQuery, from);
 }
 
-/** The matching lines of one file, as listMatchingLines counts and lists them. */
-type MatchingLinesScan = { count: number; listed: Array<{ line: number; context: string }> };
-
-/** Offsets of every newline in `content`. */
-function newlineOffsets(content: string): number[] {
-  const offsets: number[] = [];
-  for (let newline = content.indexOf("\n"); newline !== -1; newline = content.indexOf("\n", newline + 1)) {
-    offsets.push(newline);
-  }
-  return offsets;
-}
-
-/**
- * Where the matches of the query that count per line start in `content`
- * (see `SearchClassSourceRequest`): a match counts on the line where it
- * starts, and the search for the next one resumes at the following line, so a
- * line holding several matches counts once. `newlines` are the content's
- * newline offsets, found beforehand; this runs the query and steps over those
- * offsets only, so for a regex search its time is regex time.
- */
-function findLineMatchStarts(
+/** Count matching lines; only the first `keep` positions are needed to build the reply. */
+function scanMatchingLines(
   content: string,
   query: string,
   match: SearchMatch,
   globalPattern: RegExp | undefined,
-  newlines: readonly number[]
-): number[] {
+  keep: number
+): { count: number; starts: number[] } {
   const nextMatch = contentMatchScanner(content, query, match, globalPattern);
   const starts: number[] = [];
-  let lineEnd = 0;
+  let count = 0;
   for (let index = nextMatch(0); index >= 0; ) {
-    starts.push(index);
-    while (lineEnd < newlines.length && newlines[lineEnd]! < index) {
-      lineEnd += 1;
-    }
-    if (lineEnd >= newlines.length) {
-      break;
-    }
-    index = nextMatch(newlines[lineEnd]! + 1);
+    count++;
+    if (starts.length < keep) starts.push(index);
+    const lineEnd = content.indexOf("\n", index);
+    if (lineEnd === -1) break;
+    index = nextMatch(lineEnd + 1);
   }
-  return starts;
-}
-
-/**
- * The count of matching lines and the first `keep` of them, each with its
- * line number and the context contentMatchLocation gives.
- */
-function listMatchingLines(
-  content: string,
-  newlines: readonly number[],
-  starts: readonly number[],
-  keep: number
-): MatchingLinesScan {
-  const listed: Array<{ line: number; context: string }> = [];
-  let lineIndex = 0;
-  for (const index of starts.slice(0, keep)) {
-    while (lineIndex < newlines.length && newlines[lineIndex]! < index) {
-      lineIndex += 1;
-    }
-    const previousLineStart = lineIndex <= 1 ? 0 : newlines[lineIndex - 2]! + 1;
-    const nextLineEnd = lineIndex + 1 < newlines.length ? newlines[lineIndex + 1]! : -1;
-    listed.push({
-      line: lineIndex + 1,
-      context: content.slice(previousLineStart, nextLineEnd === -1 ? content.length : nextLineEnd)
-    });
-  }
-  return { count: starts.length, listed };
+  return { count, starts };
 }
 
 /**
@@ -1206,9 +1152,10 @@ function listMatchingLines(
 function applyMatchingLines(
   hit: SearchHitWithMatches,
   content: string,
-  { count, listed }: MatchingLinesScan,
+  { count, starts }: ReturnType<typeof scanMatchingLines>,
   declarationLookups: SourceService["state"]["declarationLookups"]
 ): void {
+  const listed = starts.map(lineLocator(content));
   const enclosingSymbolAt = enclosingSymbolFinder(hit.filePath, content, listed.at(-1)?.line, declarationLookups);
   hit.matchCount = count;
   hit.matches = listed.map(({ line, context }) => {
