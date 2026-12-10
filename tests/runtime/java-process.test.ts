@@ -106,6 +106,354 @@ test("assertJavaAvailable caches a success that follows a failed probe", async (
   assert.equal(stub.count(), 2);
 });
 
+type ProbeBehavior = "hang" | "success" | "error" | "fail" | "throw";
+type ProbeProc = EventEmitter & {
+  kill: (...args: unknown[]) => boolean;
+  killed: boolean;
+  killArgs: unknown[][];
+};
+
+const LIMIT_MESSAGE = "java was not available within timeout.";
+const SPAWN_FAILURE_MESSAGE = "java command is not available.";
+const EXIT_FAILURE_MESSAGE = "java -version failed.";
+
+/** Stub spawn whose probes can also never answer; records every process, its kill calls and an event log. */
+function stubJavaProbeSpawn(behaviors: ProbeBehavior[]): {
+  spawn: typeof import("node:child_process").spawn;
+  procs: ProbeProc[];
+  events: string[];
+  spawnError: Error;
+  attempts: () => number;
+} {
+  const procs: ProbeProc[] = [];
+  const events: string[] = [];
+  const spawnError = new Error("spawn failed synchronously");
+  let attempts = 0;
+  const spawnStub = (() => {
+    const index = attempts;
+    attempts += 1;
+    const behavior = behaviors[index] ?? behaviors.at(-1) ?? "success";
+    events.push(`spawn:${index}`);
+    if (behavior === "throw") {
+      throw spawnError;
+    }
+    const proc = new EventEmitter() as ProbeProc;
+    proc.killed = false;
+    proc.killArgs = [];
+    proc.kill = (...args: unknown[]) => {
+      proc.killed = true;
+      proc.killArgs.push(args);
+      events.push(`kill:${index}`);
+      return true;
+    };
+    procs.push(proc);
+    if (behavior !== "hang") {
+      queueMicrotask(() => {
+        if (behavior === "error") {
+          proc.emit("error", new Error("java missing"));
+        } else {
+          proc.emit("exit", behavior === "fail" ? 1 : 0);
+        }
+      });
+    }
+    return proc;
+  }) as unknown as typeof import("node:child_process").spawn;
+  return { spawn: spawnStub, procs, events, spawnError, attempts: () => attempts };
+}
+
+/** Lets queued microtasks and promise callbacks run; setImmediate is not mocked. */
+function flushPromises(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+type ProbeOutcome = { status: "pending" } | { status: "resolved" } | { status: "rejected"; error: unknown };
+
+function observeProbe(promise: Promise<void>): () => ProbeOutcome {
+  let outcome: ProbeOutcome = { status: "pending" };
+  promise.then(
+    () => {
+      outcome = { status: "resolved" };
+    },
+    (error: unknown) => {
+      outcome = { status: "rejected", error };
+    }
+  );
+  return () => outcome;
+}
+
+/** Asserts the error carries the unavailable-Java code and exactly this message. */
+function assertJavaUnavailable(error: unknown, message: string): void {
+  assert.equal(expectAppErrorCode(ERROR_CODES.JAVA_UNAVAILABLE)(error), true);
+  assert.equal((error as Error).message, message);
+}
+
+function rejectedError(outcome: ProbeOutcome): unknown {
+  assert.equal(outcome.status, "rejected");
+  return (outcome as { error: unknown }).error;
+}
+
+test("assertJavaAvailable retries once when the first probe reaches the limit and caches the success", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  const outcome = observeProbe(pending);
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await pending;
+
+  assert.equal(outcome().status, "resolved");
+  assert.equal(stub.procs.length, 2);
+  assert.deepEqual(stub.events, ["spawn:0", "kill:0", "spawn:1"]);
+  assert.deepEqual(stub.procs[0].killArgs, [[]]);
+
+  await assertJavaAvailable();
+  assert.equal(stub.procs.length, 2);
+});
+
+test("assertJavaAvailable leaves no timer armed after a retried probe succeeds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await pending;
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+
+  assert.deepEqual(stub.events, ["spawn:0", "kill:0", "spawn:1"]);
+});
+
+test("assertJavaAvailable rejects after two probes reach the limit and does not cache the failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "hang", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  const outcome = observeProbe(pending);
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+
+  await assert.rejects(
+    () => pending,
+    (error: unknown) => {
+      assertJavaUnavailable(error, LIMIT_MESSAGE);
+      return true;
+    }
+  );
+  assert.equal(outcome().status, "rejected");
+  assert.equal(stub.procs.length, 2);
+  assert.deepEqual(stub.procs[0].killArgs, [[]]);
+  assert.deepEqual(stub.procs[1].killArgs, [[]]);
+
+  await assertJavaAvailable();
+  assert.equal(stub.procs.length, 3);
+});
+
+test("assertJavaAvailable does not retry when java cannot be spawned", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["error", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  await assert.rejects(
+    () => assertJavaAvailable(),
+    (error: unknown) => {
+      assertJavaUnavailable(error, SPAWN_FAILURE_MESSAGE);
+      return true;
+    }
+  );
+  assert.equal(stub.procs.length, 1);
+
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+  assert.deepEqual(stub.events, ["spawn:0"]);
+});
+
+test("assertJavaAvailable does not retry when java -version exits with a failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["fail", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  await assert.rejects(
+    () => assertJavaAvailable(),
+    (error: unknown) => {
+      assertJavaUnavailable(error, EXIT_FAILURE_MESSAGE);
+      return true;
+    }
+  );
+  assert.equal(stub.procs.length, 1);
+
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+  assert.deepEqual(stub.events, ["spawn:0"]);
+});
+
+for (const [behavior, message, description] of [
+  ["error", SPAWN_FAILURE_MESSAGE, "cannot be spawned"],
+  ["fail", EXIT_FAILURE_MESSAGE, "exits with a failure"]
+] as const) {
+  test(`assertJavaAvailable reports a retried probe at once when java ${description}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stub = stubJavaProbeSpawn(["hang", behavior, "success"]);
+    resetJavaAvailabilityCacheForTests(stub.spawn);
+    t.after(() => resetJavaAvailabilityCacheForTests());
+
+    const pending = assertJavaAvailable();
+    const outcome = observeProbe(pending);
+    await flushPromises();
+    t.mock.timers.tick(10_000);
+    await flushPromises();
+
+    assertJavaUnavailable(rejectedError(outcome()), message);
+    assert.equal(stub.procs.length, 2);
+    assert.deepEqual(stub.procs[0].killArgs, [[]]);
+
+    t.mock.timers.tick(10_000);
+    await flushPromises();
+    assert.deepEqual(stub.procs[1].killArgs, []);
+    assert.deepEqual(stub.events, ["spawn:0", "kill:0", "spawn:1"]);
+  });
+}
+
+test("assertJavaAvailable gives each probe 10 seconds before starting the next", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "hang"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  const outcome = observeProbe(pending);
+  await flushPromises();
+  t.mock.timers.tick(9_999);
+  await flushPromises();
+
+  assert.equal(stub.procs.length, 1);
+  assert.equal(outcome().status, "pending");
+
+  t.mock.timers.tick(1);
+  // No flush here: the next attempt starts in the same step as the limit.
+  assert.deepEqual(stub.events, ["spawn:0", "kill:0", "spawn:1"]);
+  await flushPromises();
+  assert.equal(outcome().status, "pending");
+
+  t.mock.timers.tick(9_999);
+  await flushPromises();
+  assert.equal(outcome().status, "pending");
+
+  t.mock.timers.tick(1);
+  await flushPromises();
+  assert.equal(outcome().status, "rejected");
+});
+
+test("assertJavaAvailable ignores late exit and error events from a timed-out probe", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "hang"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  const outcome = observeProbe(pending);
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+  assert.equal(stub.procs.length, 2);
+
+  stub.procs[0].emit("exit", 1);
+  stub.procs[0].emit("error", new Error("late failure"));
+  await flushPromises();
+  assert.equal(outcome().status, "pending");
+
+  stub.procs[1].emit("exit", 0);
+  await pending;
+  assert.equal(outcome().status, "resolved");
+});
+
+test("assertJavaAvailable still times out the second probe after late events from the first", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "hang"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  const outcome = observeProbe(pending);
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+
+  stub.procs[0].emit("exit", 1);
+  stub.procs[0].emit("error", new Error("late failure"));
+  await flushPromises();
+  assert.equal(outcome().status, "pending");
+
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+
+  assertJavaUnavailable(rejectedError(outcome()), LIMIT_MESSAGE);
+  assert.equal(stub.procs.length, 2);
+  assert.deepEqual(stub.procs[1].killArgs, [[]]);
+});
+
+test("assertJavaAvailable rejects with the thrown error when the first spawn throws synchronously", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["throw", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  await assert.rejects(
+    () => assertJavaAvailable(),
+    (error: unknown) => error === stub.spawnError
+  );
+  assert.equal(stub.attempts(), 1);
+});
+
+test("assertJavaAvailable rejects with the thrown error when the second spawn throws synchronously", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "throw"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const pending = assertJavaAvailable();
+  const outcome = observeProbe(pending);
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+
+  assert.equal(rejectedError(outcome()), stub.spawnError);
+  assert.equal(stub.attempts(), 2);
+  assert.equal(stub.procs[0].killed, true);
+  assert.deepEqual(stub.procs[0].killArgs, [[]]);
+});
+
+test("assertJavaAvailable shares one probe with callers that arrive during the retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["hang", "hang"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  const first = assertJavaAvailable();
+  await flushPromises();
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+  assert.equal(stub.procs.length, 2);
+
+  const second = assertJavaAvailable();
+  assert.equal(second, first);
+
+  stub.procs[1].emit("exit", 0);
+  await Promise.all([first, second]);
+  assert.equal(stub.attempts(), 2);
+});
+
 test("assertJavaAvailable resolves when java is installed", async () => {
   // This test will skip gracefully in environments without Java
   try {

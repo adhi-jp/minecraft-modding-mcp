@@ -3,7 +3,9 @@ import { spawn } from "node:child_process";
 import { createError, ERROR_CODES } from "./errors.js";
 import { normalizePathForHost } from "./path-converter.js";
 
-const JAVA_CHECK_TIMEOUT_MS = 2_000;
+// Limit of ONE `java -version` attempt. A loaded machine can take several
+// seconds to start a JVM, so a short limit reports installed Java as missing.
+const JAVA_CHECK_TIMEOUT_MS = 10_000;
 export const MAX_STDIO_SNAPSHOT = 6_240;
 // How long to wait after SIGTERM before escalating to SIGKILL on a timed-out
 // Java process. This is a single leaf process (not a process tree — the
@@ -78,40 +80,64 @@ export function normalizeArgs(args: string[]): string[] {
 
 function probeJavaAvailability(): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proc = javaAvailabilitySpawn("java", ["-version"], { stdio: "ignore" });
-    const timer = setTimeout(() => {
-      proc.kill();
-      reject(
-        createError({
-          code: ERROR_CODES.JAVA_UNAVAILABLE,
-          message: "java was not available within timeout."
-        })
-      );
-    }, JAVA_CHECK_TIMEOUT_MS);
-
-    proc.once("error", () => {
-      clearTimeout(timer);
-      reject(
-        createError({
-          code: ERROR_CODES.JAVA_UNAVAILABLE,
-          message: "java command is not available."
-        })
-      );
-    });
-
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      if (code !== 0 && code !== null) {
+    const startAttempt = (isRetry: boolean): void => {
+      const proc = javaAvailabilitySpawn("java", ["-version"], { stdio: "ignore" });
+      // Set once this attempt has hit its limit, so a late event from the
+      // killed process cannot settle or disturb the attempt that replaced it.
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        proc.kill();
+        if (!isRetry) {
+          // A slow start is not proof that Java is missing: try once more.
+          // This runs in a timer callback, so a synchronous spawn throw would
+          // escape it instead of rejecting the call.
+          try {
+            startAttempt(true);
+          } catch (error) {
+            reject(error);
+          }
+          return;
+        }
         reject(
           createError({
             code: ERROR_CODES.JAVA_UNAVAILABLE,
-            message: "java -version failed."
+            message: "java was not available within timeout."
           })
         );
-        return;
-      }
-      resolve();
-    });
+      }, JAVA_CHECK_TIMEOUT_MS);
+
+      proc.once("error", () => {
+        if (timedOut) {
+          return;
+        }
+        clearTimeout(timer);
+        reject(
+          createError({
+            code: ERROR_CODES.JAVA_UNAVAILABLE,
+            message: "java command is not available."
+          })
+        );
+      });
+
+      proc.once("exit", (code) => {
+        if (timedOut) {
+          return;
+        }
+        clearTimeout(timer);
+        if (code !== 0 && code !== null) {
+          reject(
+            createError({
+              code: ERROR_CODES.JAVA_UNAVAILABLE,
+              message: "java -version failed."
+            })
+          );
+          return;
+        }
+        resolve();
+      });
+    };
+    startAttempt(false);
   });
 }
 

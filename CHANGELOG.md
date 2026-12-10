@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- The check that Java is installed, which runs before a jar is decompiled or remapped, now waits up to 10 seconds for `java -version` and tries once more when that time runs out. Before, it waited 2 seconds, once, so on a busy machine a slow Java start failed the call with `ERR_JAVA_UNAVAILABLE` ("java was not available within timeout.") although Java was installed; a later call could succeed. A missing `java` command and a `java -version` that exits with an error are still reported at once. When Java never answers, the error now comes after about 20 seconds instead of 2.
+
 ## [9.0.0-rc.4] - 2026-12-11
 
 ### Changed
