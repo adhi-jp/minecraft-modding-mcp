@@ -1647,9 +1647,11 @@ export class MappingService {
     gradleUserHome?: string
   ): Promise<LoadedGraph> {
     assertVersionPathSegment(version);
-    const effectiveProjectPath = effectiveLoomSearchProjectPath(projectPath);
-    const effectiveGradleUserHome = resolveGradleUserHomePath(gradleUserHome);
-    const cacheKey = `${version}|${priority}|${mode}|${effectiveProjectPath ?? ""}|${effectiveGradleUserHome}`;
+    // Only full graphs read project or Gradle caches. Mojang's client
+    // mappings are version-wide, including while a graph is being built.
+    const effectiveProjectPath = mode === "full" ? effectiveLoomSearchProjectPath(projectPath) : undefined;
+    const effectiveGradleUserHome = mode === "full" ? resolveGradleUserHomePath(gradleUserHome) : undefined;
+    const cacheKey = `${version}|${priority}|${mode}|${effectiveProjectPath ?? ""}|${effectiveGradleUserHome ?? ""}`;
     const cached = this.graphCache.get(cacheKey);
     if (cached) {
       this.graphCache.delete(cacheKey);

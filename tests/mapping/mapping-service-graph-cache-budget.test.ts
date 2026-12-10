@@ -231,6 +231,23 @@ test("MappingService builds one graph when health probes and lookups of a projec
   });
 });
 
+test("Mojang-only lookups from different workspaces share the same graph build", async () => {
+  await withRoot(async (root) => {
+    let builds = 0;
+    const service = new MappingService(buildTestConfig(root), {
+      async resolveVersionMappings(version: string) {
+        builds += 1;
+        return versionService().resolveVersionMappings(version);
+      }
+    }, downloads().fetchFn);
+    await Promise.all(["a", "b"].map((dir) => service.ensureMappingAvailable({
+      version: "1.0.0", sourceMapping: "obfuscated", targetMapping: "mojang",
+      projectPath: join(root, dir), gradleUserHome: join(root, dir, "gradle")
+    })));
+    assert.equal(builds, 1);
+  });
+});
+
 test("MappingService neither caches nor counts a graph built around a transient download failure", async () => {
   await withRoot(async (root) => {
     const estimate = await smallGraphEstimate(root);

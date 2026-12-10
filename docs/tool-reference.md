@@ -1401,7 +1401,7 @@ Whether a cached jar is re-checked depends on the coordinate's **version**, not 
 | `MCP_LOOM_TINY_MAX_INDEX_ENTRIES` | derived from the live V8 heap limit | Hard cap on index slots one Loom `.tiny` load may accumulate before it stops and warns instead of exhausting the heap. Unset, the budget is derived from free heap (so raising `--max-old-space-size` raises it automatically) and clamped to 1,000,000–64,000,000 slots. An override must be ASCII decimal digits: `1e9`, `2_000_000`, `10M` and `1.9` are ignored and fall back to the derived budget instead of being read as 1, 2, 10 and 1. An accepted override gets no floor — it may be deliberately small. |
 | `MCP_MAX_ARTIFACTS` | `200` | Maximum cached artifacts |
 | `MCP_MAX_CACHE_BYTES` | `2147483648` | Eviction budget for indexed source content, owned binary snapshots and artifact binary remaps. The newest artifact is kept even when it alone exceeds the budget. |
-| `MCP_CACHE_GRAPH_MAX` | `16` | Most mapping graphs kept in memory (a graph is the mapping data of one Minecraft version for one mapping mode and project). Fewer are kept when their estimated size passes a third of the Node.js heap limit; the least recently used is dropped first and loaded again when next needed |
+| `MCP_CACHE_GRAPH_MAX` | `16` | Most mapping graphs kept in memory (Mojang-only graphs of the same version and source priority are shared across projects; Loom mappings remain project-specific). Fewer are kept when their estimated size passes a third of the Node.js heap limit; the least recently used is dropped first and loaded again when next needed |
 | `MCP_CACHE_SIGNATURE_MAX` | `2000` | Signature cache size |
 | `MCP_CACHE_VERSION_DETAIL_MAX` | `256` | Version detail cache size |
 
