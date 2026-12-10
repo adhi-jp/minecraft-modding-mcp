@@ -251,6 +251,8 @@ const CATALOG_MAPPINGS = writeProject("catalog-mappings", { version: MOJ_VERSION
 writeFileSync(join(CATALOG_MAPPINGS, "build.gradle"), "dependencies { mappings(libs.yarn) }\n");
 const ADDED_MAPPINGS = writeProject("added-mappings", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
 writeFileSync(join(ADDED_MAPPINGS, "build.gradle"), 'dependencies { add /* convention */ ("mappings", libs.yarn) }\n');
+const QUOTED_MAPPINGS = writeProject("quoted-mappings", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+writeFileSync(join(QUOTED_MAPPINGS, "build.gradle.kts"), 'dependencies { "mappings"(libs.yarn) }\n');
 /** 26.1 with Mojang mappings in the root build and Yarn in a module's. */
 const CONFLICTING = writeProject("conflicting", { version: MOJ_VERSION, mojangMappings: true, mixins: ["GoodMixin"] });
 mkdirSync(join(CONFLICTING, "module"), { recursive: true });
@@ -833,6 +835,7 @@ const STILL_BLOCKED: ReadonlyArray<[string, string]> = [
   ["conflicting mapping declarations", CONFLICTING],
   ["a mapping declared through a version catalog", CATALOG_MAPPINGS],
   ["a mapping added to the configuration by name", ADDED_MAPPINGS],
+  ["a quoted Kotlin configuration invocation", QUOTED_MAPPINGS],
   ["no build script", NO_BUILD],
   ["a module whose gradle.properties names a version before 26.1", MIXED_VERSIONS],
   ["a module naming a version before 26.1 as `  key: value`", MIXED_VERSIONS_COLON]

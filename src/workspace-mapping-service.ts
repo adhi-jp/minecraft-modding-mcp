@@ -111,7 +111,7 @@ function gradleScriptKind(filePath: string): GradleScriptKind {
 function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
   // In code, a mappings dependency can use an opaque value such as libs.yarn.
   // The scanner skips comments and literal contents before looking for the call.
-  const dependencyCall = /(?:mappings(?:\s*\(|[ \t]+["'\w$])|add\s*\(\s*["']mappings["']\s*,)/y;
+  const dependencyCall = /(?:["']mappings["']\s*\(|mappings(?:\s*\(|[ \t]+["'\w$])|add\s*\(\s*["']mappings["']\s*,)/y;
   const possibleCalls: number[] = [];
   let output = "";
   let index = 0;
@@ -170,6 +170,7 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
     }
     if (char === '"' || char === "'") {
       // Triple-quoted Groovy/Kotlin blocks close only on the matching triple.
+      if (content.startsWith(char + "mappings" + char, index)) possibleCalls.push(output.length);
       const tripled = content.startsWith(char.repeat(3), index);
       const quote = tripled ? char.repeat(3) : char;
       const honorsEscapes = !(tripled && scriptKind === "kotlin");
