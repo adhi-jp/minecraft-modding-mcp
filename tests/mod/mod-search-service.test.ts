@@ -308,6 +308,23 @@ test("searchModSource leaves truncated false when the only source jar hit is on 
   assert.equal(result.truncated, false);
 });
 
+test("a source search preserves a filled page when a later entry is unreadable", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-page-"));
+  const jarPath = join(root, "demo-sources.jar");
+  await createJar(jarPath, {
+    "First.java": "// First",
+    "Second.java": "// Second",
+    "Broken.java": Buffer.from([0xff])
+  });
+  const service = new ModSearchService({ config: { maxContentBytes: 1024 } } as any);
+  for (const searchType of ["class", "content"] as const) {
+    const reply = await service.searchModSource({ jarPath, query: "First", searchType, limit: 1 });
+    assert.deepEqual(reply.hits.map((hit) => hit.file), ["First.java"]);
+    assert.equal(reply.truncated, true);
+    await assert.rejects(service.searchModSource({ jarPath, query: "First", searchType, limit: 2 }), /not valid UTF-8/);
+  }
+});
+
 test("searchModSource skips a source jar entry larger than the configured content limit", async () => {
   const root = await mkdtemp(join(tmpdir(), "mod-search-source-oversized-"));
   const jarPath = join(root, "demo-sources.jar");
@@ -511,6 +528,13 @@ test("searchModSource leaves a declaration that does not start with an access mo
   const asContent = await searchDeclarationLine(line, "names", "content");
   assert.equal(asContent.hits.length, 1);
   assert.equal(asContent.hits[0]?.type, "content");
+});
+
+test("searchModSource preserves dollar signs in mixin field and method names", async () => {
+  const field = await searchDeclarationLine("  private volatile int mod$value = init();", "value", "field");
+  assert.deepEqual(field.hits.map((hit) => hit.name), ["mod$value"]);
+  const method = await searchDeclarationLine("  public void mod$tick() {", "tick", "method");
+  assert.deepEqual(method.hits.map((hit) => hit.name), ["mod$tick"]);
 });
 
 test("searchModSource leaves a local variable declaration without an access modifier as content", async () => {

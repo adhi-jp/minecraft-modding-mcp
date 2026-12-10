@@ -57,7 +57,7 @@ const METHOD_PATTERN = /^\s*(public|private|protected)\s+.*\(/;
 // or a single character class followed by a distinct delimiter, so no input
 // backtracks catastrophically.
 const FIELD_PATTERN =
-  /^\s*(?:public|protected|private)\s+(?:(?:static|final|volatile|transient)\s+)*[\w.$]+(?:<[^();=]*>)?(?:\[\])*\s+\w+\s*[;=]/;
+  /^\s*(?:public|protected|private)\s+(?:(?:static|final|volatile|transient)\s+)*[\w.$]+(?:<[^();=]*>)?(?:\[\])*\s+([\w$]+)\s*[;=]/;
 
 /** The query as a regex; `literal` when it was not a valid one and is matched as escaped text. */
 function buildRegex(query: string): { regex: RegExp; literal: boolean } {
@@ -321,42 +321,40 @@ export class ModSearchService {
     const hits: SearchModSourceHit[] = [];
     let reachedLimit = false;
 
-    // Entries are read and split into lines outside the regex budget, then
-    // matched a batch at a time; the loop below checks the limit before adding an entry.
-    const matchEntries = (entries: Array<{ filePath: string; content: string }>): void => {
-      const files = entries.map((entry) =>
+    let batch: Array<{ filePath: string; content: string }> = [];
+    const flushBatch = (): void => {
+      const files = batch.map((entry) =>
         batchFile(sourcePathToFqcn(entry.filePath), entry.filePath, searchesLines(input.searchType) ? entry.content.split("\n") : undefined)
       );
+      batch = [];
       const { hits: batchHits, filledAt } = collectBatchHits(files, input.searchType, input.regex, input.limit - hits.length, input.runBatch);
       hits.push(...batchHits);
       if (filledAt !== undefined) {
-        // Cut short when the entry has lines left to search, or another entry follows
-        // in this batch; an entry after the batch is checked by the loop below.
         const lines = files[filledAt.file]!.lines;
-        const linesLeft = lines !== undefined && filledAt.line + 1 < lines.length;
-        if (linesLeft || filledAt.file < files.length - 1) {
-          reachedLimit = true;
-        }
+        reachedLimit = filledAt.file < files.length - 1 || (lines !== undefined && filledAt.line + 1 < lines.length);
       }
     };
 
-    // An entry over the server's content limit is skipped, not inflated whole.
+    // Read-ahead amortizes the regex watchdog. An error while reading a later
+    // entry must not discard a page already known to be truncated.
     const maxEntryBytes = this.modDecompileService.config.maxContentBytes;
-    let batch: Array<{ filePath: string; content: string }> = [];
-    for await (const entry of iterateJavaEntriesAsUtf8(input.jarPath, maxEntryBytes)) {
-      if (hits.length >= input.limit) {
-        reachedLimit = true;
-        break;
+    try {
+      for await (const entry of iterateJavaEntriesAsUtf8(input.jarPath, maxEntryBytes)) {
+        if (hits.length >= input.limit) {
+          reachedLimit = true;
+          break;
+        }
+        batch.push(entry);
+        if (batch.length === REGEX_FILE_BATCH_SIZE) {
+          flushBatch();
+          if (reachedLimit) break;
+        }
       }
-      batch.push(entry);
-      if (batch.length >= REGEX_FILE_BATCH_SIZE) {
-        matchEntries(batch);
-        batch = [];
-      }
+    } catch (error) {
+      if (batch.length > 0) flushBatch();
+      if (!reachedLimit) throw error;
     }
-    if (batch.length > 0) {
-      matchEntries(batch);
-    }
+    if (batch.length > 0) flushBatch();
 
     return {
       hits,
@@ -379,10 +377,10 @@ function extractSymbolName(line: string, type: "method" | "field"): string {
   const trimmed = line.trim();
   if (type === "method") {
     // Extract method name: last identifier before '('
-    const match = trimmed.match(/(\w+)\s*\(/);
+    const match = trimmed.match(/(?<![\w$])([\w$]+)\s*\(/);
     return match?.[1] ?? trimmed.slice(0, 60);
   }
   // Extract field name: last identifier before '=' or ';'
-  const match = trimmed.match(/(\w+)\s*[;=]/);
+  const match = FIELD_PATTERN.exec(trimmed);
   return match?.[1] ?? trimmed.slice(0, 60);
 }
