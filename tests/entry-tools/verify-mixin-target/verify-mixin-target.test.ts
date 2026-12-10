@@ -1334,7 +1334,7 @@ test("the templates for non-static private members keep the instance form", asyn
     member: { kind: "method", name: "helper" },
     mixinMemberName: "helperShadow"
   });
-  assert.equal(shadow.accessorAdvice?.exampleSnippet, "@Shadow\nprivate <returnType> helper(<params>);");
+  assert.equal(shadow.accessorAdvice?.exampleSnippet, "@Shadow\nprivate <returnType> helper(<params>) {\n    throw new AssertionError();\n}");
   const fieldService = new VerifyMixinTargetService(
     buildDeps({ fields: [member("counter", "I", ACC_PRIVATE, false)] })
   );

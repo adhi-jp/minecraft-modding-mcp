@@ -160,9 +160,8 @@ function buildExampleSnippet(
       const modifiers = isStatic ? "private static" : "private";
       return `${finalTag}${modifiers} <type> ${targetName};`;
     }
-    return isStatic
-      ? `@Shadow\nprivate static <returnType> ${targetName}(<params>) {\n    throw new AssertionError();\n}`
-      : `@Shadow\nprivate <returnType> ${targetName}(<params>);`;
+    const modifiers = isStatic ? "private static" : "private";
+    return `@Shadow\n${modifiers} <returnType> ${targetName}(<params>) {\n    throw new AssertionError();\n}`;
   }
   if (annotation === "@Accessor") {
     const accessorName = mixinMemberName ?? `get${targetName.charAt(0).toUpperCase()}${targetName.slice(1)}`;
@@ -234,12 +233,12 @@ function inferAnnotation(
   }
   return {
     suggestedAnnotation: null,
-    reasoning: `Target method "${member.name}" is ${visibility} and no mixinMemberName was supplied; cannot decide between @Shadow and @Invoker. Choose @Shadow when the mixin overrides the method, @Invoker when it only needs to call it.`,
+    reasoning: `Target method "${member.name}" is ${visibility} and no mixinMemberName was supplied; cannot decide between @Shadow and @Invoker. Use @Shadow to call the existing method from mixin code, or @Invoker to expose a callable bridge.`,
     exampleSnippet: "// Provide mixinMemberName to receive a concrete @Shadow or @Invoker template.",
     candidates: [
       {
         annotation: "@Shadow",
-        reasoning: `Use @Shadow to override or read the ${visibility} method body from the mixin.`,
+        reasoning: `Use @Shadow to call the existing ${visibility} method from mixin code.`,
         exampleSnippet: buildExampleSnippet("@Shadow", member, match, mixinMemberName)
       },
       {
