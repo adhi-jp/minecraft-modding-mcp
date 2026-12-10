@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
+import { exactClassMapping } from "../helpers/source-service-fixtures.ts";
 import { withGradleUserHome } from "../helpers/env.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
@@ -268,7 +269,7 @@ test("SourceService validateAccessWidener resolves merged runtime artifacts and 
         input.sourceMapping === "yarn" &&
         input.targetMapping === "intermediary"
       ) {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: "net.minecraft.server.Main" }, candidates: [], candidateCount: 1, warnings: [] };
+        return exactClassMapping("net.minecraft.server.Main");
       }
       if (
         input.kind === "class" &&
@@ -276,7 +277,7 @@ test("SourceService validateAccessWidener resolves merged runtime artifacts and 
         input.sourceMapping === "intermediary" &&
         input.targetMapping === "yarn"
       ) {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: "net.minecraft.server.MinecraftServer" }, candidates: [], candidateCount: 1, warnings: [] };
+        return exactClassMapping("net.minecraft.server.MinecraftServer");
       }
       if (
         input.kind === "method" &&
@@ -628,14 +629,14 @@ test("SourceService validateAccessWidener remaps class references inside method 
       };
       if (input.kind === "class") {
         if (input.sourceMapping === "yarn" && input.targetMapping === "intermediary" && reverseClassMappings[input.name]) {
-          return { resolved: true, status: "resolved", resolvedSymbol: { name: reverseClassMappings[input.name] }, candidates: [], candidateCount: 1, warnings: [] };
+          return exactClassMapping(reverseClassMappings[input.name]);
         }
         if (input.sourceMapping === "intermediary" && input.targetMapping === "yarn" && classMappings[input.name]) {
-          return { resolved: true, status: "resolved", resolvedSymbol: { name: classMappings[input.name] }, candidates: [], candidateCount: 1, warnings: [] };
+          return exactClassMapping(classMappings[input.name]);
         }
       }
       if (input.kind === "field" && input.name === "field_9236" && input.sourceMapping === "intermediary" && input.targetMapping === "yarn") {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: "isClientSide", descriptor: "Z" }, candidates: [], candidateCount: 1, warnings: [] };
+        return { resolved: true, status: "resolved", resolvedSymbol: { name: "isClientSide", owner: "net.minecraft.world.level.Level", descriptor: "Z" }, candidates: [], candidateCount: 1, warnings: [] };
       }
       return { resolved: false, status: "not_found", candidates: [], candidateCount: 0, warnings: [] };
     },
@@ -727,13 +728,13 @@ test("SourceService validateAccessTransformer remaps class references inside met
         "a.f": "net.minecraft.world.level.block.state.BlockState"
       };
       if (input.kind === "class" && input.sourceMapping === "mojang" && input.targetMapping === "obfuscated" && classMappings[input.name]) {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: classMappings[input.name] }, candidates: [], candidateCount: 1, warnings: [] };
+        return exactClassMapping(classMappings[input.name]);
       }
       if (input.kind === "class" && input.sourceMapping === "obfuscated" && input.targetMapping === "mojang" && reverseClassMappings[input.name]) {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: reverseClassMappings[input.name] }, candidates: [], candidateCount: 1, warnings: [] };
+        return exactClassMapping(reverseClassMappings[input.name]);
       }
       if (input.kind === "field" && input.name === "c" && input.sourceMapping === "obfuscated" && input.targetMapping === "mojang") {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: "isClientSide", descriptor: "Z" }, candidates: [], candidateCount: 1, warnings: [] };
+        return { resolved: true, status: "resolved", resolvedSymbol: { name: "isClientSide", owner: "net.minecraft.world.level.Level", descriptor: "Z" }, candidates: [], candidateCount: 1, warnings: [] };
       }
       return { resolved: false, status: "not_found", candidates: [], candidateCount: 0, warnings: [] };
     },
@@ -891,10 +892,10 @@ test("SourceService validateAccessWidener runtime-aware namespace detection warn
   (service as unknown as { mappingService: unknown }).mappingService = {
     async findMapping(input: { kind: string; name: string; sourceMapping: string; targetMapping: string }) {
       if (input.kind === "class" && input.name === "net.minecraft.server.Main" && input.sourceMapping === "intermediary" && input.targetMapping === "yarn") {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: "net.minecraft.server.MinecraftServer" }, candidates: [], candidateCount: 1, warnings: [] };
+        return exactClassMapping("net.minecraft.server.MinecraftServer");
       }
       if (input.kind === "class" && input.name === "net.minecraft.server.MinecraftServer" && input.sourceMapping === "yarn" && input.targetMapping === "intermediary") {
-        return { resolved: true, status: "resolved", resolvedSymbol: { name: "net.minecraft.server.Main" }, candidates: [], candidateCount: 1, warnings: [] };
+        return exactClassMapping("net.minecraft.server.Main");
       }
       return { resolved: false, status: "not_found", candidates: [], candidateCount: 0, warnings: [] };
     }

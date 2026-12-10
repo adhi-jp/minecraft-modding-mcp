@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
-import { stubVersionService } from "../helpers/source-service-fixtures.ts";
+import { exactClassMapping, stubVersionService } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 
 test("SourceService diffClassSignatures with non-obfuscated mapping remaps member deltas", async () => {
@@ -80,10 +80,10 @@ test("SourceService diffClassSignatures with non-obfuscated mapping remaps membe
         };
       }
       if (input.kind === "field" && input.name === "f_old" && input.targetMapping === "intermediary") {
-        return { resolved: true, resolvedSymbol: { name: "field_1234" }, warnings: [] };
+        return { resolved: true, resolvedSymbol: { name: "field_1234", owner: "net.minecraft.server.IntermediaryMain" }, warnings: [] };
       }
       if (input.kind === "field" && input.name === "f_new" && input.targetMapping === "intermediary") {
-        return { resolved: true, resolvedSymbol: { name: "field_5678" }, warnings: [] };
+        return { resolved: true, resolvedSymbol: { name: "field_5678", owner: "net.minecraft.server.IntermediaryMain" }, warnings: [] };
       }
       return { resolved: false, candidates: [], warnings: [] };
     }
@@ -350,17 +350,17 @@ test("SourceService diffClassSignatures matches members by their mapped names wh
       const shape = obfuscated[input.version]!;
       if (input.kind === "class") {
         if (input.name === "com.example.Named" && input.targetMapping === "obfuscated") {
-          return { resolved: true, resolvedSymbol: { name: shape.className }, warnings: [] };
+          return exactClassMapping(shape.className);
         }
         if (input.name === shape.className && input.targetMapping === "mojang") {
-          return { resolved: true, resolvedSymbol: { name: "com.example.Named" }, warnings: [] };
+          return exactClassMapping("com.example.Named");
         }
       } else if (input.sourceMapping === "obfuscated" && input.targetMapping === "mojang") {
         const mappedName = named[input.version]![input.name];
         if (mappedName) {
           return {
             resolved: true,
-            resolvedSymbol: { name: mappedName, ...(input.descriptor ? { descriptor: input.descriptor } : {}) },
+            resolvedSymbol: { name: mappedName, owner: "com.example.Named", ...(input.descriptor ? { descriptor: input.descriptor } : {}) },
             warnings: []
           };
         }

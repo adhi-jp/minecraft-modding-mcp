@@ -217,6 +217,34 @@ async function remapFieldsMojangToIntermediary(members: SignatureMember[]) {
   }
 }
 
+test("a field absent from its declaring class keeps its name when only another class maps it", async () => {
+  const { result } = await remapFieldsMojangToIntermediary([
+    field(PLAYER_INPUT, "last", "Ljava/lang/Object;", "Object")
+  ]);
+  assert.equal(result.members[0]!.name, "last");
+  assert.ok(result.failedNames.has("last"));
+});
+
+test("only virtual methods can take a unique inherited mapping", async () => {
+  const c = candidate(UNRELATED_OWNER, "inheritedName", 0.75);
+  const service = ambiguousMemberMappingService([c]);
+  const mappingService = {
+    ...service,
+    async findMapping(input: { version: string; kind: string; name: string }) {
+      const mapped = await service.findMapping(input);
+      return input.kind === "method" ? { ...mapped, resolved: true, status: "resolved", resolvedSymbol: c } : mapped;
+    }
+  };
+  for (const flags of [0x0002, 0x0008, 0x0001]) {
+    const { members, failedNames } = await remapSignatureMembers(
+      { mappingService } as never, [{ ...LAMBDA, accessFlags: flags }], "method",
+      "1.21.10", "intermediary", "yarn", undefined, []
+    );
+    assert.equal(members[0]!.name, flags === 0x0001 ? "inheritedName" : LAMBDA.name);
+    assert.equal(failedNames.has(LAMBDA.name), flags !== 0x0001);
+  }
+});
+
 test("a member whose owner has a same-simple-name twin is remapped through the owner's own mapping", async () => {
   const { result, warnings } = await remapFieldsMojangToIntermediary([
     field(PLAYER_INPUT, "backward", "Z", "boolean")

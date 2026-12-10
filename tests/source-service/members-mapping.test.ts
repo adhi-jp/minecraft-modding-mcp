@@ -70,11 +70,11 @@ test("SourceService getClassMembers with mojang mapping remaps className and mem
       }
       // Field mapping: obfuscated -> mojang
       if (input.kind === "field" && input.name === "f_1234" && input.targetMapping === "mojang") {
-        return { resolved: true, resolvedSymbol: { name: "serverPort" }, warnings: [] };
+        return { resolved: true, resolvedSymbol: { name: "serverPort", owner: "net.minecraft.server.MojangMain" }, warnings: [] };
       }
       // Method mapping: obfuscated -> mojang
       if (input.kind === "method" && input.name === "m_5678" && input.targetMapping === "mojang") {
-        return { resolved: true, resolvedSymbol: { name: "tickServer" }, warnings: [] };
+        return { resolved: true, resolvedSymbol: { name: "tickServer", owner: "net.minecraft.server.MojangMain" }, warnings: [] };
       }
       // Owner class mapping: obfuscated -> mojang
       if (input.kind === "class" && input.name === "net.minecraft.server.Main" && input.targetMapping === "mojang") {
@@ -198,7 +198,7 @@ test("SourceService getClassMembers with non-obfuscated mapping applies memberPa
         return { resolved: true, resolvedSymbol: { name: input.name }, warnings: [] };
       }
       if (input.kind === "method" && input.name === "m_1111" && input.targetMapping === "mojang") {
-        return { resolved: true, resolvedSymbol: { name: "tickServer" }, warnings: [] };
+        return { resolved: true, resolvedSymbol: { name: "tickServer", owner: "net.minecraft.server.MojangMain" }, warnings: [] };
       }
       if (input.kind === "method" && input.name === "m_2222" && input.targetMapping === "mojang") {
         return { resolved: true, resolvedSymbol: { name: "saveWorld" }, warnings: [] };

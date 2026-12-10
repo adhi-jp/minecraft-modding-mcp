@@ -12,6 +12,11 @@ import { withEnv, withGlobalFetch } from "./env.ts";
 import { buildTestConfig } from "./test-config.ts";
 import { createJar } from "./zip.ts";
 
+export function exactClassMapping(name: string) {
+  const candidate = { kind: "class", name, symbol: name, matchKind: "exact", confidence: 1 } as const;
+  return { resolved: true, status: "resolved", resolvedSymbol: candidate, candidates: [candidate], candidateCount: 1, warnings: [] } as const;
+}
+
 export type SourceServiceFixture = InstanceType<
   (typeof import("../../src/source-service.ts"))["SourceService"]
 >;

@@ -23,7 +23,7 @@ import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { withEnv } from "../helpers/env.ts";
-import { withVersionManifestStub } from "../helpers/source-service-fixtures.ts";
+import { exactClassMapping, withVersionManifestStub } from "../helpers/source-service-fixtures.ts";
 import { seedIndexedArtifact, stubExplorer } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
@@ -338,8 +338,8 @@ test("source tools default to the served artifact namespace, with explicit mappi
           assert.equal(input.sourceMapping, mappingApplied);
           assert.equal(input.targetMapping, requestedMapping);
         }
-        const name = input.kind === "class" ? translatedName : "serverPort";
-        return { resolved: true, status: "resolved", resolvedSymbol: { kind: input.kind, name }, candidates: [], warnings: [] };
+        if (input.kind === "class") return exactClassMapping(translatedName);
+        return { resolved: true, status: "resolved", resolvedSymbol: { kind: input.kind, name: "serverPort", owner: translatedName }, candidates: [], warnings: [] };
       }
     };
     stubExplorer(service, {

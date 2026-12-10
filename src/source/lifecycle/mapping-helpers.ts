@@ -268,15 +268,14 @@ export async function remapSignatureMembers(
     return { members, failedNames };
   }
 
+  const uniqueMembers = new Map<string, SignatureMember>();
   const memberKeyToRemapped = new Map<string, string>();
   const memberDescriptorRemapped = new Map<string, string>();
   const ownerToRemapped = new Map<string, string>();
 
   for (const member of members) {
     const memberKey = `${member.ownerFqn}\0${member.name}\0${member.jvmDescriptor}`;
-    if (!memberKeyToRemapped.has(memberKey)) {
-      memberKeyToRemapped.set(memberKey, member.name);
-    }
+    uniqueMembers.set(memberKey, member);
     if (!ownerToRemapped.has(member.ownerFqn)) {
       ownerToRemapped.set(member.ownerFqn, member.ownerFqn);
     }
@@ -356,7 +355,7 @@ export async function remapSignatureMembers(
     "resolveMethodMappingExact" in svc.mappingService &&
     typeof svc.mappingService.resolveMethodMappingExact === "function";
 
-  const memberEntries = [...memberKeyToRemapped.entries()];
+  const memberEntries = [...uniqueMembers.entries()];
   // Collect per-member remap failures and emit a SINGLE aggregated warning each
   // after the loop instead of one line per member. On namespace mismatches a large
   // class can fail to remap every one of its ~150 members, which previously flooded
@@ -365,17 +364,17 @@ export async function remapSignatureMembers(
   const unremappedNames: string[] = [];
   const remapErrorNames: string[] = [];
   await Promise.all(
-    memberEntries.map(async ([key, _sourceName]) => {
-      const [ownerFqn, name, descriptor] = key.split("\0");
+    memberEntries.map(async ([key, member]) => {
+      const { ownerFqn, name, jvmDescriptor: descriptor } = member;
       try {
-        const targetOwner = ownerToRemapped.get(ownerFqn!) ?? ownerFqn;
+        const targetOwner = ownerToRemapped.get(ownerFqn) ?? ownerFqn;
 
         if (canResolveMethodExactly && descriptor) {
           try {
             const exactResult = await svc.mappingService.resolveMethodMappingExact({
               version,
-              owner: ownerFqn!,
-              name: name!,
+              owner: ownerFqn,
+              name: name,
               descriptor,
               sourceMapping,
               targetMapping,
@@ -418,7 +417,10 @@ export async function remapSignatureMembers(
             descriptorHint: remappedDescriptorHint
           }
         });
-        if (mapped.resolved && mapped.resolvedSymbol) {
+        // Only virtual methods can inherit a name from their first declaration.
+        const mayOverride = kind === "method" && (member.accessFlags & (0x0002 | 0x0008)) === 0 &&
+          name !== "<init>" && name !== "<clinit>";
+        if (mapped.resolved && mapped.resolvedSymbol && (mapped.resolvedSymbol.owner === targetOwner || mayOverride)) {
           memberKeyToRemapped.set(key, mapped.resolvedSymbol.name);
           if (kind === "method" && mapped.resolvedSymbol.descriptor) {
             memberDescriptorRemapped.set(key, mapped.resolvedSymbol.descriptor);
@@ -433,19 +435,19 @@ export async function remapSignatureMembers(
           if (best.length > 0) {
             memberKeyToRemapped.set(key, best[0]!.name);
             if (best[0]!.confidence < 0.9) {
-              failedNames.add(name!);
+              failedNames.add(name);
             }
           } else {
-            unremappedNames.push(name!);
-            failedNames.add(name!);
+            unremappedNames.push(name);
+            failedNames.add(name);
           }
         } else {
-          unremappedNames.push(name!);
-          failedNames.add(name!);
+          unremappedNames.push(name);
+          failedNames.add(name);
         }
       } catch {
-        remapErrorNames.push(name!);
-        failedNames.add(name!);
+        remapErrorNames.push(name);
+        failedNames.add(name);
       }
     })
   );
