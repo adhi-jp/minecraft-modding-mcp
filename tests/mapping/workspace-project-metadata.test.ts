@@ -198,7 +198,7 @@ test("detectProjectMinecraftVersion prefers minecraft_version over mc_version wh
   const root = await mkdtemp(join(tmpdir(), "mc-ver-pri-"));
   await writeFile(
     join(root, "gradle.properties"),
-    ["minecraft_version=1.21.10", "mc_version=1.20.4", "minecraftVersion=1.21"].join("\n"),
+    ["  minecraft_version : 1.21.10", "mc_version=1.20.4", "minecraftVersion=1.21"].join("\n"),
     "utf8"
   );
   const service = new WorkspaceMappingService();
@@ -229,6 +229,7 @@ test("listDeclaredMinecraftVersions lists every module's declared version under 
   for (const [dir, content] of [
     ["legacy", "mc_version = 1.21.11 \nminecraftVersion=1.21.10\n"],
     ["spaced", "  minecraft_version: 1.21.9\n\tmc_version : 1.20.4\n"],
+    ["whitespace", "minecraftVersion 1.19.1\n"],
     ["blank", "minecraft_version=\nmc_version=\n"],
     ["build", "minecraft_version=1.20.1\n"],
     [join("nested", ".gradle"), "minecraft_version=1.19.4\n"]
@@ -239,7 +240,7 @@ test("listDeclaredMinecraftVersions lists every module's declared version under 
   const service = new WorkspaceMappingService();
   assert.deepEqual(
     (await service.listDeclaredMinecraftVersions(root)).sort(),
-    ["1.20.4", "1.21.10", "1.21.11", "1.21.9", "26.1"]
+    ["1.19.1", "1.20.4", "1.21.10", "1.21.11", "1.21.9", "26.1"]
   );
 });
 

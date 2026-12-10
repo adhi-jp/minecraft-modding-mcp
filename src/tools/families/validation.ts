@@ -251,11 +251,11 @@ async function readProjectMapping(
   projectPath: string
 ): Promise<{ mapping?: SourceMapping; reason?: string; undeclared: boolean }> {
   try {
-    const detection = await services.workspaceMappingService.detectCompileMapping({ projectPath });
+    const { detection, undeclared } = await services.workspaceMappingService.inspectCompileMapping({ projectPath });
     if (detection.resolved && detection.mappingApplied !== undefined) {
       return { mapping: detection.mappingApplied, undeclared: false };
     }
-    return { reason: detection.warnings[0], undeclared: !detection.resolved && detection.evidence.length === 0 };
+    return { reason: detection.warnings[0], undeclared };
   } catch (caught) {
     return { reason: caught instanceof Error ? caught.message : String(caught), undeclared: false };
   }
@@ -277,7 +277,6 @@ async function infersMojang(
 ): Promise<boolean> {
   if (!read.undeclared || version === undefined || !isUnobfuscatedVersion(version)) return false;
   const workspace = services.workspaceMappingService;
-  if (!(await workspace.hasReadableBuildScript(projectPath))) return false;
   return (await workspace.listDeclaredMinecraftVersions(projectPath)).every(isUnobfuscatedVersion);
 }
 

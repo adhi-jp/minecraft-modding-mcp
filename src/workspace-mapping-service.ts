@@ -13,6 +13,12 @@ import type { SourceMapping } from "./types.js";
 
 const WORKSPACE_FILE_READ_CONCURRENCY = 4;
 
+function minecraftVersionProperties(content: string): Array<{ key: string; value: string }> {
+  const pattern = /^[ \t\f]*(minecraft_version|mc_version|minecraftVersion)(?:[ \t\f]*[=:][ \t\f]*|[ \t\f]+)(.*)$/gm;
+  return Array.from(content.matchAll(pattern), (match) => ({ key: match[1]!, value: match[2]!.trim() }))
+    .filter(({ value }) => value.length > 0);
+}
+
 type WorkspaceCompileMappingInput = {
   projectPath: string;
 };
@@ -102,7 +108,11 @@ function gradleScriptKind(filePath: string): GradleScriptKind {
  * false mapping conflict is a smaller failure than a declaration that never reaches
  * the detectors.
  */
-function stripGradleComments(content: string, scriptKind: GradleScriptKind): string {
+function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
+  // In code, a mappings dependency can use an opaque value such as libs.yarn.
+  // The scanner skips comments and literal contents before looking for the call.
+  const dependencyCall = /(?:mappings(?:\s*\(|[ \t]+["'\w$])|add\s*\(\s*["']mappings["']\s*,)/y;
+  const possibleCalls: number[] = [];
   let output = "";
   let index = 0;
   while (index < content.length) {
@@ -114,6 +124,7 @@ function stripGradleComments(content: string, scriptKind: GradleScriptKind): str
       continue;
     }
     if (char === "/" && content[index + 1] === "*") {
+      output += " ";
       let depth = 1;
       index += 2;
       while (index < content.length && depth > 0) {
@@ -180,14 +191,21 @@ function stripGradleComments(content: string, scriptKind: GradleScriptKind): str
       }
       continue;
     }
+    if ((content.startsWith("mappings", index) || content.startsWith("add", index)) &&
+        !/[\w$]/.test(content[index - 1] ?? "")) {
+      possibleCalls.push(output.length);
+    }
     output += char;
     index += 1;
   }
-  return output;
+  const hasMappingsCall = possibleCalls.some((offset) => {
+    dependencyCall.lastIndex = offset;
+    return dependencyCall.test(output);
+  });
+  return { content: output, hasMappingsCall };
 }
 
-function detectMappingsFromContent(rawContent: string, scriptKind: GradleScriptKind): MappingDetection[] {
-  const content = stripGradleComments(rawContent, scriptKind);
+function detectMappingsFromContent(content: string): MappingDetection[] {
   const detections: MappingDetection[] = [];
   if (/officialMojangMappings\s*\(/i.test(content)) {
     detections.push({
@@ -432,7 +450,7 @@ function compareSemverDescending(left: string, right: string): number {
 }
 
 function detectLoadersFromContent(rawContent: string, scriptKind: GradleScriptKind): LoaderDetection[] {
-  const content = stripGradleComments(rawContent, scriptKind);
+  const { content } = scanGradleScript(rawContent, scriptKind);
   const detections: LoaderDetection[] = [];
   if (/\bid\s*(?:\(\s*)?["']net\.neoforged\.moddev["']\s*\)?/i.test(content)) {
     detections.push({
@@ -490,6 +508,14 @@ export class WorkspaceMappingService {
   async detectCompileMapping(
     input: WorkspaceCompileMappingInput
   ): Promise<WorkspaceCompileMappingOutput> {
+    const { detection } = await this.inspectCompileMapping(input);
+    return detection;
+  }
+
+  async inspectCompileMapping(input: WorkspaceCompileMappingInput): Promise<{
+    detection: WorkspaceCompileMappingOutput;
+    undeclared: boolean;
+  }> {
     const projectPath = input.projectPath?.trim();
     if (!projectPath) {
       throw createError({
@@ -504,6 +530,8 @@ export class WorkspaceMappingService {
     const root = resolve(projectPath);
     const files = await listCompileMappingBuildScripts(root);
 
+    let readableBuild = false;
+    let hasMappingsCall = false;
     const evidence = (await mapWithConcurrencyLimit(
       files,
       WORKSPACE_FILE_READ_CONCURRENCY,
@@ -514,7 +542,10 @@ export class WorkspaceMappingService {
         } catch {
           return [];
         }
-        return detectMappingsFromContent(content, gradleScriptKind(filePath)).map((detection) => ({
+        readableBuild = true;
+        const script = scanGradleScript(content, gradleScriptKind(filePath));
+        hasMappingsCall ||= script.hasMappingsCall;
+        return detectMappingsFromContent(script.content).map((detection) => ({
           filePath,
           mapping: detection.mapping,
           reason: detection.reason
@@ -522,30 +553,19 @@ export class WorkspaceMappingService {
       }
     )).flat();
 
-    if (evidence.length === 0) {
-      return {
-        resolved: false,
-        evidence,
-        warnings: ["No compile-time mapping declaration was detected in build.gradle(.kts) files."]
-      };
-    }
-
     const mappingSet = new Set(evidence.map((entry) => entry.mapping));
-    if (mappingSet.size > 1) {
-      return {
-        resolved: false,
-        evidence,
-        warnings: [
-          `Multiple compile mappings were detected across the workspace: ${[...mappingSet].join(", ")}.`
-        ]
-      };
+    const [mappingApplied] = mappingSet;
+    if (mappingSet.size === 1) {
+      return { detection: { resolved: true, mappingApplied, evidence, warnings: [] }, undeclared: false };
     }
-
+    const warning = mappingSet.size > 1
+      ? `Multiple compile mappings were detected across the workspace: ${[...mappingSet].join(", ")}.`
+      : hasMappingsCall
+        ? "A mappings dependency was declared in build.gradle(.kts), but its namespace could not be identified."
+        : "No compile-time mapping declaration was detected in build.gradle(.kts) files.";
     return {
-      resolved: true,
-      mappingApplied: evidence[0]!.mapping,
-      evidence,
-      warnings: []
+      detection: { resolved: false, evidence, warnings: [warning] },
+      undeclared: readableBuild && !hasMappingsCall && evidence.length === 0
     };
   }
 
@@ -582,24 +602,17 @@ export class WorkspaceMappingService {
       return undefined;
     }
 
-    // Search for common MC version property patterns
-    const patterns = [
-      /^minecraft_version\s*=\s*(.+)$/m,
-      /^mc_version\s*=\s*(.+)$/m,
-      /^minecraftVersion\s*=\s*(.+)$/m
-    ];
-    for (const pattern of patterns) {
-      const match = content.match(pattern);
-      if (match?.[1]?.trim()) {
-        return match[1].trim();
-      }
+    const versions = minecraftVersionProperties(content);
+    for (const key of ["minecraft_version", "mc_version", "minecraftVersion"]) {
+      const property = versions.find((entry) => entry.key === key);
+      if (property) return property.value;
     }
     return undefined;
   }
 
   /**
    * Every Minecraft version that a gradle.properties under `projectPath` declares
-   * (`minecraft_version`, `mc_version` or `minecraftVersion`, with `=` or `:`,
+   * (`minecraft_version`, `mc_version` or `minecraftVersion`, with `=`, `:` or whitespace,
    * each value of each file), in the modules the build-script scan reaches. The
    * root file is read as `detectProjectMinecraftVersion` reads it, through a
    * symbolic link too; module files are found without following links.
@@ -622,9 +635,7 @@ export class WorkspaceMappingService {
       } catch {
         return [];
       }
-      return [...content.matchAll(/^[ \t]*(?:minecraft_version|mc_version|minecraftVersion)[ \t]*[=:][ \t]*(.*)$/gm)]
-        .map((match) => match[1]!.trim())
-        .filter((value) => value.length > 0);
+      return minecraftVersionProperties(content).map(({ value }) => value);
     });
     return versions.flat();
   }

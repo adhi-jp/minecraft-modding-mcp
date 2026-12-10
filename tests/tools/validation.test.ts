@@ -247,6 +247,10 @@ const UNDECLARED = writeProject("undeclared", { version: MOJ_VERSION, mixins: ["
 const UNDECLARED_NAMED = writeProject("undeclared-named", { version: MOJ_VERSION, accessWidener: "valid", widenerHeader: "named" });
 /** 1.21.10, no mapping declared, the valid mixin. */
 const UNDECLARED_LEGACY = writeProject("undeclared-legacy", { version: OBF_VERSION, mixins: ["GoodMixin"] });
+const CATALOG_MAPPINGS = writeProject("catalog-mappings", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+writeFileSync(join(CATALOG_MAPPINGS, "build.gradle"), "dependencies { mappings(libs.yarn) }\n");
+const ADDED_MAPPINGS = writeProject("added-mappings", { version: MOJ_VERSION, mixins: ["GoodMixin"] });
+writeFileSync(join(ADDED_MAPPINGS, "build.gradle"), 'dependencies { add /* convention */ ("mappings", libs.yarn) }\n');
 /** 26.1 with Mojang mappings in the root build and Yarn in a module's. */
 const CONFLICTING = writeProject("conflicting", { version: MOJ_VERSION, mojangMappings: true, mixins: ["GoodMixin"] });
 mkdirSync(join(CONFLICTING, "module"), { recursive: true });
@@ -827,6 +831,8 @@ const STILL_BLOCKED: ReadonlyArray<[string, string]> = [
   ["a version before 26.1", UNDECLARED_LEGACY],
   ["no version", BARE],
   ["conflicting mapping declarations", CONFLICTING],
+  ["a mapping declared through a version catalog", CATALOG_MAPPINGS],
+  ["a mapping added to the configuration by name", ADDED_MAPPINGS],
   ["no build script", NO_BUILD],
   ["a module whose gradle.properties names a version before 26.1", MIXED_VERSIONS],
   ["a module naming a version before 26.1 as `  key: value`", MIXED_VERSIONS_COLON]
@@ -1101,7 +1107,7 @@ function stubRuntime(output: Record<string, unknown>) {
     validateMixin: async () => output,
     workspaceMappingService: {
       detectProjectMinecraftVersion: async () => undefined,
-      detectCompileMapping: async () => ({ resolved: false, evidence: [], warnings: [] })
+      inspectCompileMapping: async () => ({ detection: { resolved: false, evidence: [], warnings: [] }, undeclared: false })
     }
   } as unknown as CatalogServices;
   return {
@@ -1211,7 +1217,7 @@ test("a project-validate mixin config lists only definite failures under errors"
       probeMinecraftArtifact: async () => ({ artifactId: "stub", mappingApplied: "mojang", warnings: [] }),
       workspaceMappingService: {
         detectProjectMinecraftVersion: async () => MOJ_VERSION,
-        detectCompileMapping: async () => ({ resolved: true, mappingApplied: "mojang", evidence: [], warnings: [] })
+        inspectCompileMapping: async () => ({ detection: { resolved: true, mappingApplied: "mojang", evidence: [], warnings: [] }, undeclared: false })
       }
     } as unknown as CatalogServices;
     const reply = await runCatalogTool(projectValidateSpec, { projectPath: GOOD, discover: ["mixins"], detail }, { ...stubRuntime({}), services });
@@ -1757,7 +1763,7 @@ test("an access widener checked against another version's jar is partial with a 
   const services = {
     workspaceMappingService: {
       detectProjectMinecraftVersion: async () => OBF_VERSION,
-      detectCompileMapping: async () => ({ resolved: false, evidence: [], warnings: [] })
+      inspectCompileMapping: async () => ({ detection: { resolved: false, evidence: [], warnings: [] }, undeclared: false })
     },
     validateAccessWidener: async () => ({
       headerVersion: "v2",
@@ -1811,7 +1817,7 @@ test("project-validate hands its stages to the call's stage emitter", async () =
   const services = {
     workspaceMappingService: {
       detectProjectMinecraftVersion: async () => MOJ_VERSION,
-      detectCompileMapping: async () => ({ resolved: true, mappingApplied: "mojang", evidence: [], warnings: [] })
+      inspectCompileMapping: async () => ({ detection: { resolved: true, mappingApplied: "mojang", evidence: [], warnings: [] }, undeclared: false })
     },
     validateMixin: async (_input: unknown, options?: { stageEmitter?: (stage: string) => Promise<void> }) => {
       await options?.stageEmitter?.("target-lookup");
