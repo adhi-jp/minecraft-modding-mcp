@@ -322,7 +322,21 @@ test("a source search preserves a filled page when a later entry is unreadable",
     assert.deepEqual(reply.hits.map((hit) => hit.file), ["First.java"]);
     assert.equal(reply.truncated, true);
     await assert.rejects(service.searchModSource({ jarPath, query: "First", searchType, limit: 2 }), /not valid UTF-8/);
+    const last = await service.searchModSource({ jarPath, query: "Second", searchType, limit: 1 });
+    assert.deepEqual(last.hits.map((hit) => hit.file), ["Second.java"]);
+    assert.equal(last.truncated, true);
   }
+});
+
+test("a source page filled at the batch boundary survives a failed next read", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-last-in-batch-"));
+  const jarPath = join(root, "demo-sources.jar");
+  const entries = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`File${i}.java`, "// valid"]));
+  await createJar(jarPath, { ...entries, "Broken.java": Buffer.from([0xff]) });
+  const service = new ModSearchService({ config: { maxContentBytes: 1024 } } as any);
+  const reply = await service.searchModSource({ jarPath, query: "File7", searchType: "class", limit: 1 });
+  assert.deepEqual(reply.hits.map((hit) => hit.file), ["File7.java"]);
+  assert.equal(reply.truncated, true);
 });
 
 test("searchModSource skips a source jar entry larger than the configured content limit", async () => {

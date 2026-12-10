@@ -73,12 +73,6 @@ function buildRegex(query: string): { regex: RegExp; literal: boolean } {
 /** Runs a batch of regex matching, within the call's budget when the query is a regex. */
 type RegexBatchRunner = <T>(batch: () => T) => T;
 
-function classifyLine(line: string): "method" | "field" | "content" {
-  if (FIELD_PATTERN.test(line)) return "field";
-  if (METHOD_PATTERN.test(line)) return "method";
-  return "content";
-}
-
 /** One file of a match batch: its class names and, when its lines are searched, its lines. */
 type BatchFile = { className: string; simpleClassName: string; filePath: string; lines: string[] | undefined };
 
@@ -90,7 +84,7 @@ function batchFile(className: string, filePath: string, lines: string[] | undefi
  * A hit position in a batch: the class name of file `file` (line -1), or its
  * line `line` (0-based) with the line's type.
  */
-type BatchMatch = { file: number; line: number; lineType?: "method" | "field" | "content" };
+type BatchMatch = { file: number; line: number; lineType?: "method" | "field" | "content"; fieldName?: string };
 
 /**
  * Runs the caller's regex over the batch in order: each file's simple class
@@ -127,11 +121,13 @@ function findBatchMatches(
       if (!regex.test(lines[line]!)) {
         continue;
       }
-      const lineType = classifyLine(lines[line]!);
+      const text = lines[line]!;
+      const fieldName = FIELD_PATTERN.exec(text)?.[1];
+      const lineType = fieldName !== undefined ? "field" : METHOD_PATTERN.test(text) ? "method" : "content";
       if (searchType !== "all" && searchType !== lineType) {
         continue;
       }
-      matches.push({ file, line, lineType });
+      matches.push({ file, line, lineType, fieldName });
       if (matches.length >= maxHits) {
         return matches;
       }
@@ -148,7 +144,7 @@ function batchMatchHit(file: BatchFile, match: BatchMatch): SearchModSourceHit {
   const lines = file.lines!;
   return {
     type: match.lineType,
-    name: match.lineType === "content" ? file.className : extractSymbolName(lines[match.line]!, match.lineType),
+    name: match.fieldName ?? (match.lineType === "method" ? extractMethodName(lines[match.line]!) : file.className),
     file: file.filePath,
     line: match.line + 1,
     context: extractLineContext(lines, match.line)
@@ -336,7 +332,7 @@ export class ModSearchService {
     };
 
     // Read-ahead amortizes the regex watchdog. An error while reading a later
-    // entry must not discard a page already known to be truncated.
+    // entry must not discard a page that already contains the requested hits.
     const maxEntryBytes = this.modDecompileService.config.maxContentBytes;
     try {
       for await (const entry of iterateJavaEntriesAsUtf8(input.jarPath, maxEntryBytes)) {
@@ -352,7 +348,8 @@ export class ModSearchService {
       }
     } catch (error) {
       if (batch.length > 0) flushBatch();
-      if (!reachedLimit) throw error;
+      if (hits.length < input.limit) throw error;
+      reachedLimit = true;
     }
     if (batch.length > 0) flushBatch();
 
@@ -373,14 +370,8 @@ export class ModSearchService {
   }
 }
 
-function extractSymbolName(line: string, type: "method" | "field"): string {
+function extractMethodName(line: string): string {
   const trimmed = line.trim();
-  if (type === "method") {
-    // Extract method name: last identifier before '('
-    const match = trimmed.match(/(?<![\w$])([\w$]+)\s*\(/);
-    return match?.[1] ?? trimmed.slice(0, 60);
-  }
-  // Extract field name: last identifier before '=' or ';'
-  const match = FIELD_PATTERN.exec(trimmed);
+  const match = trimmed.match(/(?<![\w$])([\w$]+)\s*\(/);
   return match?.[1] ?? trimmed.slice(0, 60);
 }
