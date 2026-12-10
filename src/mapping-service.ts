@@ -173,6 +173,17 @@ function estimateGraphRetainedBytes(graph: LoadedGraph): number {
 /* parsers extracted to src/mapping/parsers/{symbol-records,normalize,proguard,tiny}.ts */
 
 
+/** Projection can give two differently stored descriptors the same target symbol.
+ * Path candidates are already ordered by confidence, so keep the first one. */
+function distinctTargetMethods(candidates: MappingLookupCandidate[]): MappingLookupCandidate[] {
+  const seen = new Set<string>();
+  return candidates.filter(({ symbol }) => {
+    if (seen.has(symbol)) return false;
+    seen.add(symbol);
+    return true;
+  });
+}
+
 export class MappingService {
   private readonly config: Config;
   private readonly versionService: VersionMappingsResolver;
@@ -401,6 +412,9 @@ export class MappingService {
         (candidate) =>
           candidate.descriptor !== undefined && acceptedDescriptors.has(candidate.descriptor)
       );
+    }
+    if (candidateDescriptorProjection && rawCandidates.length > 1) {
+      rawCandidates = distinctTargetMethods(rawCandidates);
     }
     const disambiguatedCandidates = applyDisambiguationHints(rawCandidates, input.disambiguation, warnings);
     if (rawCandidates.length > disambiguatedCandidates.length) {
@@ -643,39 +657,28 @@ export class MappingService {
       strictDescriptor
     );
     const storedCandidates = this
-      .mapCandidatesAlongPath(graph, path, queryRecord)
+      .mapCandidatesAlongPath(graph, path, queryRecord, { requireQualifiedIntermediateMembers: true })
       .filter((candidate) => candidate.kind === "method");
-    // The answer states its descriptor in the target namespace. A partial projection is
-    // good enough for that (classes no mapping renames pass through unchanged, and
-    // projectLookupCandidateDescriptor keeps the stored form when a renamed class could
-    // not be projected), but the descriptor gate below still judges each candidate by the
-    // descriptor it was stored with, so the restatement widens nothing.
-    const rawCandidates = storedCandidates.map((candidate) =>
-      projectLookupCandidateDescriptor(candidate, {
-        source: descriptor,
-        sourceForms: acceptedDescriptors,
-        target: descriptorProjection.hadClassReferences ? descriptorProjection.descriptor : undefined,
-        unprojected: descriptorProjection.unprojected
-      })
+    const projection = {
+      source: descriptor,
+      sourceForms: acceptedDescriptors,
+      target: descriptorProjection.hadClassReferences ? descriptorProjection.descriptor : undefined,
+      unprojected: descriptorProjection.unprojected
+    };
+    const projectCandidate = (candidate: MappingLookupCandidate) => projectLookupCandidateDescriptor(candidate, projection);
+    // A direct ProGuard row explicitly pairs the source and target method descriptors.
+    // An exact match to its source triple needs no separate class row for a library type.
+    const directProguard = path.length === 2 && pathUsesSource(graph.pairs, path, "mojang-client-mappings");
+    const storedMatches = storedCandidates.filter((candidate) =>
+      candidate.descriptor !== undefined &&
+      (acceptedDescriptors.has(candidate.descriptor) || (directProguard && isExactAtEveryHop(candidate)))
     );
-    const candidates = rawCandidates.map(toResolutionCandidate);
-    const limitedCandidates = limitResolutionCandidates(candidates, input.maxCandidates);
-    // "Strict" is the query's full advertised triple: owner + name + descriptor. The
-    // descriptor alone is not enough, because `lookupCandidates` also indexes methods
-    // under the OWNERLESS `<name><descriptor>` simple-name key — so a same-signature
-    // method on an unrelated class used to survive the filter and force an `ambiguous`
-    // verdict next to the one exact, confidence-1 candidate that answered the question.
-    const descriptorMatched = rawCandidates.filter((_candidate, index) => {
-      const storedDescriptor = storedCandidates[index]!.descriptor;
-      return storedDescriptor !== undefined && acceptedDescriptors.has(storedDescriptor);
-    });
+    const descriptorMatched = distinctTargetMethods(storedMatches.map(projectCandidate));
     const acceptedOwners = this.acceptedOwnersAlongPath(graph, path, owner);
     const strictCandidates = descriptorMatched.filter(
       (candidate) => candidate.owner !== undefined && acceptedOwners.has(candidate.owner)
     );
-    // A candidate is attributed to the FIRST gate it failed, so the two counts partition
-    // the rejected set and never double-count a candidate that fails both.
-    const rejectedByDescriptor = rawCandidates.length - descriptorMatched.length;
+    const rejectedByDescriptor = storedCandidates.length - storedMatches.length;
     const rejectedByOwner = descriptorMatched.length - strictCandidates.length;
     if (strictCandidates.length === 1) {
       const resolved = toResolutionCandidate(strictCandidates[0]!);
@@ -770,6 +773,8 @@ export class MappingService {
       );
     }
 
+    const candidates = distinctTargetMethods(storedCandidates.map(projectCandidate)).map(toResolutionCandidate);
+    const limitedCandidates = limitResolutionCandidates(candidates, input.maxCandidates);
     if (descriptorProjection.hadClassReferences && !descriptorProjection.complete) {
       warnings.push(
         pathUsesSource(graph.pairs, path, "mojang-client-mappings")
@@ -1302,7 +1307,8 @@ export class MappingService {
   private mapCandidatesAlongPath(
     graph: LoadedGraph,
     path: SourceMapping[],
-    query: MappingSymbolRecord
+    query: MappingSymbolRecord,
+    options: { requireQualifiedIntermediateMembers?: boolean } = {}
   ): MappingLookupCandidate[] {
     const queryKey = buildSymbolKey(query);
     let current = new Map<string, CandidateAccumulator>([
@@ -1330,6 +1336,9 @@ export class MappingService {
       for (const candidate of current.values()) {
         const mapped = lookupCandidates(record.index, candidate.record);
         for (const item of mapped) {
+          // A later exact hop cannot restore a member's identity once a short
+          // name has switched to another class. The final owner is checked separately.
+          if (options.requireQualifiedIntermediateMembers && index < path.length - 2 && item.matchKind === "simple-name") continue;
           const mappedRecord: MappingSymbolRecord = {
             kind: item.kind,
             symbol: item.symbol,
@@ -1410,7 +1419,7 @@ export class MappingService {
   ): Set<string> {
     const accepted = new Set<string>([normalizeMappedSymbolOutput(owner)]);
     for (const candidate of this.mapCandidatesAlongPath(graph, path, createClassSymbolRecord(owner))) {
-      if (candidate.kind !== "class" || candidate.matchKind === "simple-name") {
+      if (candidate.kind !== "class" || !isExactAtEveryHop(candidate)) {
         continue;
       }
       accepted.add(normalizeMappedSymbolOutput(candidate.symbol));

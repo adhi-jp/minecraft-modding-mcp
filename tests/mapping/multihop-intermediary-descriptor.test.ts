@@ -21,6 +21,8 @@ import { test } from "node:test";
 
 import {
   installGradleUserHomeIsolation,
+  createLoomService,
+  writeFabricLoomTinyCache,
   buildTestConfig,
   withCwd,
   createVersionServiceStub
@@ -39,7 +41,9 @@ const SPLIT_MOJANG_CLIENT_MAPPINGS = [
   "    4:4:boolean setBlock(net.minecraft.core.BlockPos) -> c",
   "    5:5:boolean rename(java.lang.String,net.minecraft.core.BlockPos) -> f",
   "    6:6:boolean faces(net.minecraft.core.Direction) -> e",
-  "    7:7:java.nio.file.Path getFile(java.lang.String) -> h"
+  "    7:7:java.nio.file.Path getFile(java.lang.String) -> h",
+  "net.minecraft.Other -> i:",
+  "    8:8:boolean other(net.minecraft.core.BlockPos) -> c"
 ].join("\n");
 
 // obfuscated <-> intermediary, descriptors in official (obfuscated) coordinates.
@@ -67,6 +71,70 @@ const SPLIT_INTERMEDIARY_NAMED_TINY = [
   "\tm\t(Lnet/minecraft/class_2350;)Z\tmethod_1727\tfaces",
   "\tm\t(Ljava/lang/String;)Ljava/nio/file/Path;\tmethod_1728\tgetFile"
 ].join("\n");
+
+test("two Tiny files describing the same target method yield one projected candidate", async () => {
+  const { root, service } = await createLoomService("overlapping-tiny-method-", SPLIT_INTERMEDIARY_NAMED_TINY);
+  const gradleUserHome = join(root, "user-home");
+  try {
+    await writeFabricLoomTinyCache(gradleUserHome, [
+      "tiny\t2\t0\tofficial\tintermediary\tnamed",
+      "c\ta\tnet/minecraft/class_2338\tnet/minecraft/util/math/BlockPos",
+      "c\tb\tnet/minecraft/class_1937\tnet/minecraft/world/World",
+      "\tm\t(La;)Z\tc\tmethod_1725\tsetBlockState"
+    ].join("\n"));
+    const query = {
+      version: "1.21.10", sourceMapping: "intermediary", targetMapping: "yarn",
+      owner: "net.minecraft.class_1937", name: "method_1725", descriptor: "(Lnet/minecraft/class_2338;)Z",
+      projectPath: root, gradleUserHome
+    } as const;
+    for (const mapped of [
+      await service.findMapping({ ...query, kind: "method", signatureMode: "exact" }),
+      await service.resolveMethodMappingExact(query)
+    ]) {
+      assert.equal(mapped.status, "resolved", JSON.stringify(mapped.candidates));
+      assert.equal(mapped.candidateCount, 1);
+      assert.equal(mapped.resolvedSymbol?.descriptor, "(Lnet/minecraft/util/math/BlockPos;)Z");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an exact lookup cannot leave the requested owner and rejoin it on a later hop", async () => {
+  const { service, root } = await createSplitMappingService("split-mapping-owner-");
+  try {
+    const mapped = await service.resolveMethodMappingExact({
+      version: "1.21.10", sourceMapping: "mojang", targetMapping: "intermediary", projectPath: root,
+      owner: "net.minecraft.world.level.Level", name: "other", descriptor: "(Lnet/minecraft/core/BlockPos;)Z"
+    });
+    assert.equal(mapped.status, "not_found", JSON.stringify(mapped.resolvedSymbol));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an exact obfuscated method with mixed JDK and Minecraft types returns its proven Mojang descriptor", async () => {
+  const { service, root } = await createSplitMappingService("mixed-mojang-descriptor-");
+  try {
+    const mapped = await service.resolveMethodMappingExact({
+      version: "1.21.10", sourceMapping: "obfuscated", targetMapping: "mojang", projectPath: root,
+      owner: "b", name: "f", descriptor: "(Ljava/lang/String;La;)Z"
+    });
+    assert.equal(mapped.status, "resolved", JSON.stringify(mapped.candidates));
+    assert.equal(mapped.resolvedSymbol?.descriptor, "(Ljava/lang/String;Lnet/minecraft/core/BlockPos;)Z");
+    const reverse = {
+      version: "1.21.10", sourceMapping: "mojang", targetMapping: "obfuscated", projectPath: root,
+      owner: "net.minecraft.world.level.Level", name: "rename"
+    } as const;
+    const back = await service.resolveMethodMappingExact({ ...reverse, descriptor: "(Ljava/lang/String;Lnet/minecraft/core/BlockPos;)Z" });
+    assert.equal(back.status, "resolved");
+    assert.equal(back.resolvedSymbol?.symbol, "b.f(Ljava/lang/String;La;)Z");
+    const wrong = await service.resolveMethodMappingExact({ ...reverse, descriptor: "(Ljava/lang/String;I)Z" });
+    assert.equal(wrong.resolved, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 const MOJANG_DESCRIPTOR = "(Lnet/minecraft/core/BlockPos;)Z";
 
