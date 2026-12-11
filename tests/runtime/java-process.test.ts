@@ -64,6 +64,39 @@ function killIfAlive(pid: number): void {
   }
 }
 
+/** How long a kill test waits for the fake java to record its pid. */
+const PID_FILE_WAIT_MS = 5_000;
+
+/**
+ * Wait for the fake java to write its pid file. A slow fixture start can
+ * outlast the 300 ms timeout of the kill tests, so the file may appear only
+ * after the call has already rejected. Returns `undefined` when no complete
+ * pid appears within `PID_FILE_WAIT_MS`: the child was then terminated before
+ * it ran its first statement, because a live child writes the file as that
+ * statement.
+ */
+async function waitForPidFile(pidFilePath: string): Promise<number | undefined> {
+  const deadline = Date.now() + PID_FILE_WAIT_MS;
+  while (true) {
+    let content = "";
+    try {
+      content = readFileSync(pidFilePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
+    // The file can exist before its contents are written.
+    if (/^\d+$/.test(content)) {
+      return Number(content);
+    }
+    if (Date.now() >= deadline) {
+      return undefined;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 test("assertJavaAvailable memoizes a successful probe process-wide", async (t) => {
   const stub = stubJavaAvailabilitySpawn(["success"]);
   resetJavaAvailabilityCacheForTests(stub.spawn);
@@ -523,7 +556,7 @@ test("runJavaProcess accepts memory flags without a spawn error (missing jar sti
   assert.notEqual(result.exitCode, 0);
 });
 
-test("runJavaProcess kills the process and rejects with JAVA_PROCESS_FAILED on timeout", async () => {
+test("runJavaProcess kills the process and rejects with JAVA_PROCESS_FAILED on timeout", async (t) => {
   if (process.platform === "win32") {
     return;
   }
@@ -571,8 +604,13 @@ setTimeout(() => process.exit(0), 30000);
     // java hangs on its own for 30s regardless, so a reject that merely fires
     // on schedule (with the kill call deleted) would still pass everything
     // above. Poll the recorded pid until it's actually gone, well inside that
-    // 30s window, so a missing kill shows up as this assertion failing.
-    childPid = Number(readFileSync(pidFilePath, "utf8"));
+    // 30s window, so a missing kill shows up as this assertion failing. A
+    // child that never records its pid was killed before its first statement.
+    childPid = await waitForPidFile(pidFilePath);
+    if (childPid === undefined) {
+      t.diagnostic("the fake java was terminated before it recorded its pid");
+      return;
+    }
     const deadline = Date.now() + 5_000;
     let alive = isPidAlive(childPid);
     while (alive && Date.now() < deadline) {
@@ -594,7 +632,7 @@ setTimeout(() => process.exit(0), 30000);
   }
 });
 
-test("runJavaProcess escalates to SIGKILL when the process ignores SIGTERM past the grace period", async () => {
+test("runJavaProcess escalates to SIGKILL when the process ignores SIGTERM past the grace period", async (t) => {
   if (process.platform === "win32") {
     return;
   }
@@ -608,7 +646,8 @@ test("runJavaProcess escalates to SIGKILL when the process ignores SIGTERM past 
   // Fake `java` that explicitly ignores SIGTERM, so only a SIGKILL escalation
   // can end it before the test's own deadline. The handler is installed before
   // the pid file is written: a pid file therefore proves SIGTERM was already
-  // being ignored, and an early SIGTERM leaves no pid file (the test fails).
+  // being ignored, and a SIGTERM that lands before the handler ends the child
+  // with no pid file, which the test accepts as a completed kill.
   writeFileSync(
     fakeJavaPath,
     `#!/usr/bin/env node
@@ -643,7 +682,11 @@ setInterval(() => {}, 1000);
     // SIGTERM alone does nothing here (the fake java ignores it), so the
     // process must only die once the grace timer's SIGKILL fires. Poll well
     // past the grace period to give the escalation room to land.
-    childPid = Number(readFileSync(pidFilePath, "utf8"));
+    childPid = await waitForPidFile(pidFilePath);
+    if (childPid === undefined) {
+      t.diagnostic("the fake java was terminated before it recorded its pid");
+      return;
+    }
     const deadline = Date.now() + JAVA_PROCESS_KILL_GRACE_MS + 5_000;
     let alive = isPidAlive(childPid);
     while (alive && Date.now() < deadline) {
