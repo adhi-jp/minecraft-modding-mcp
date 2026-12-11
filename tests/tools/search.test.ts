@@ -1947,3 +1947,48 @@ test("a search after one that exhausted its regex budget starts with a fresh bud
     assert.deepEqual(ordinary.envelope.result!.hits!.map((hit) => hit.symbol?.symbolName), ["Slow"]);
   });
 });
+
+/**
+ * Sixteen `**\/` before a file name: `Match.java` at the root matches at once,
+ * and every path of ten directories that does not end in that name makes the
+ * compiled glob backtrack for about a tenth of a second. The root file sorts
+ * first, so the scope probe passes and the search's own path tests run out of
+ * the budget.
+ */
+const BACKTRACKING_GLOB = `${"**/".repeat(16)}Match.java`;
+const GLOB_BUDGET_ARTIFACT: ArtifactSeed = {
+  artifactId: "search-glob-budget",
+  origin: "local-jar",
+  requestedMapping: "mojang",
+  mappingApplied: "mojang",
+  qualityFlags: [],
+  files: ["Match.java", ...Array.from({ length: 12 }, (_, index) => `${"s/".repeat(10)}Slow${index}.java`)].map((filePath) => ({
+    filePath,
+    content: `class ${filePath.slice(filePath.lastIndexOf("/") + 1, -".java".length)} {\n  int globneedle;\n}\n`
+  })),
+  symbols: []
+};
+
+test("source-search fails a fileGlob that exceeds its time budget with ERR_INVALID_INPUT naming fileGlob", async () => {
+  const { sourceService } = await import("../../src/index.ts");
+  seedIndexedArtifact(sourceService, GLOB_BUDGET_ARTIFACT);
+  const target = artifactTarget(GLOB_BUDGET_ARTIFACT.artifactId);
+  // Positive control: a two-wildcard glob selects the root file.
+  const control = await search({ target, query: "globneedle", intent: "text", fileGlob: "**/**/Match.java" });
+  assert.deepEqual(control.envelope.result!.hits!.map((hit) => hit.filePath), ["Match.java"]);
+
+  await withTestRegexBudget(async () => {
+    const startedAt = performance.now();
+    const { envelope, isError } = await search({ target, query: "globneedle", intent: "text", fileGlob: BACKTRACKING_GLOB });
+    const elapsedMs = performance.now() - startedAt;
+    assert.equal(isError, true, JSON.stringify(envelope));
+    assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
+    assert.equal(envelope.error?.context?.reason, "file-glob-budget-exceeded");
+    assert.equal(envelope.error?.context?.budgetMs, REGEX_TEST_BUDGET_MS);
+    assert.deepEqual(envelope.error?.fieldErrors?.map((entry) => entry.path), ["fileGlob"]);
+    const hint = envelope.error?.hints?.join(" ") ?? "";
+    assert.match(hint, /fewer wildcards/);
+    assert.match(hint, /brace alternatives/);
+    assert.ok(elapsedMs < REGEX_TEST_BUDGET_MS + REGEX_BUDGET_SLACK_MS, `stopped after ${elapsedMs.toFixed(0)} ms`);
+  });
+});

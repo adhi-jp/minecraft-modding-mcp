@@ -2,7 +2,7 @@ import { dependencyTargetsDisabled } from "../config.js";
 import { ERROR_CODES, createError } from "../errors.js";
 import { log } from "../logger.js";
 import { isSafeMavenSegment, isSafeMavenVersionToken } from "../maven-token.js";
-import { RegexBudget } from "../regex-budget.js";
+import { RegexBudget, fileGlobBudgetExceededError, isFileGlobBudgetExceededError } from "../regex-budget.js";
 import { isRawSqliteCorruptionError } from "../storage/sqlite.js";
 import {
   createSearchHitAccumulator,
@@ -150,19 +150,127 @@ function buildExpansionsRegex(pattern: string, expansions: string[]): RegExp {
 }
 
 /**
+ * The exact fileGlob check of one search call in one reading of the glob.
+ * A simple reading has no `budget` and tests each path directly with `regex`;
+ * a complex reading tests paths only in batches within the call's glob budget.
+ */
+type PathGlob = { regex: RegExp; budget?: RegexBudget };
+
+/**
+ * A glob reading with this many variable-width wildcards or more is complex.
+ * With at most two, the compiled glob backtracks at most quadratically in the
+ * path length, which stays in microseconds on indexed paths; with more, one
+ * path that does not match can take seconds.
+ */
+const COMPLEX_GLOB_WILDCARDS = 3;
+
+/**
+ * The variable-width wildcards of a glob, `**` + `/`, `**` and `*`, counted as
+ * globToRegexSource reads them. `?` matches one character and does not count.
+ */
+function variableWidthWildcardCount(glob: string): number {
+  let count = 0;
+  let i = 0;
+  while (i < glob.length) {
+    if (glob[i] !== "*") {
+      i += 1;
+    } else {
+      count += 1;
+      i += glob[i + 1] !== "*" ? 1 : glob[i + 2] === "/" ? 3 : 2;
+    }
+  }
+  return count;
+}
+
+/** For each path, whether a complex reading selects it, tested in one batch within its budget. */
+function selectInBudget(glob: Required<PathGlob>, paths: readonly string[]): boolean[] {
+  return paths.length === 0 ? [] : glob.budget.run(() => paths.map((path) => glob.regex.test(path)));
+}
+
+/**
+ * The index of the first path a complex reading selects, or -1, tested in one
+ * batch within its budget; no path after that one is tested.
+ */
+function findFirstInBudget(glob: Required<PathGlob>, paths: readonly string[]): number {
+  return paths.length === 0 ? -1 : glob.budget.run(() => paths.findIndex((path) => glob.regex.test(path)));
+}
+
+function isBudgeted(glob: PathGlob | undefined): glob is Required<PathGlob> {
+  return glob?.budget !== undefined;
+}
+
+/**
+ * The literal reading of a normalized glob, in which every brace is a literal
+ * character. A complex reading is compiled and tests paths within the call's
+ * glob budget; a simple one tests them directly.
+ */
+function literalGlobReading(glob: string, globBudget: RegexBudget): PathGlob {
+  if (variableWidthWildcardCount(glob) < COMPLEX_GLOB_WILDCARDS) {
+    return { regex: buildGlobRegex(glob) };
+  }
+  return { regex: globBudget.run(() => buildGlobRegex(glob)), budget: globBudget };
+}
+
+/**
+ * The reading of a normalized glob as brace alternation, or undefined when it
+ * has none. Such a reading is always complex: its expansion, its regex and
+ * every path test run within the call's glob budget.
+ */
+function alternationGlobReading(
+  glob: string,
+  globBudget: RegexBudget
+): { expansions: string[]; pathGlob: PathGlob } | undefined {
+  if (!glob.includes("{")) {
+    return undefined;
+  }
+  const reading = globBudget.run(() => {
+    const expansions = braceExpansions(glob);
+    return expansions && { expansions, regex: buildExpansionsRegex(glob, expansions) };
+  });
+  return reading && { expansions: reading.expansions, pathGlob: { regex: reading.regex, budget: globBudget } };
+}
+
+/**
  * The search scope with the reading of its fileGlob settled once, by the scope
  * probe: `fileGlobExpansions` is set when the glob reads its brace group as
  * alternation, and absent when every brace is a literal character.
+ * `fileGlobTest` is the exact check of that reading, set whenever `fileGlob` is.
  */
-type ResolvedScope = SearchScope & { fileGlobExpansions?: string[] };
+type ResolvedScope = SearchScope & { fileGlobExpansions?: string[]; fileGlobTest?: PathGlob };
 
 /** The exact fileGlob check of a scope in the reading the search settled on. */
-function scopeGlobRegex(scope: Pick<ResolvedScope, "fileGlob" | "fileGlobExpansions"> | undefined): RegExp | undefined {
+function scopePathGlob(scope: ResolvedScope | undefined): PathGlob | undefined {
   if (!scope?.fileGlob) {
     return undefined;
   }
-  const glob = normalizePathStyle(scope.fileGlob);
-  return scope.fileGlobExpansions ? buildExpansionsRegex(glob, scope.fileGlobExpansions) : buildGlobRegex(glob);
+  if (!scope.fileGlobTest) {
+    throw new Error("A search scope with a fileGlob reached a path filter without its settled reading.");
+  }
+  return scope.fileGlobTest;
+}
+
+/**
+ * The scope test of a search without a complex reading: packagePrefix, then
+ * the glob, path by path.
+ */
+function directScopeTest(packagePrefix: string | undefined, glob: PathGlob | undefined): (filePath: string) => boolean {
+  return (filePath) => checkPackagePrefix(filePath, packagePrefix) && (!glob || glob.regex.test(filePath));
+}
+
+/**
+ * The scope test of `paths` under a complex reading: the reading tests, in one
+ * batch, the paths packagePrefix passes, and the returned test answers for
+ * those paths from that batch.
+ */
+function budgetedScopeTest(
+  paths: readonly string[],
+  packagePrefix: string | undefined,
+  glob: Required<PathGlob>
+): (filePath: string) => boolean {
+  const prefixed = paths.filter((filePath) => checkPackagePrefix(filePath, packagePrefix));
+  const selected = selectInBudget(glob, prefixed);
+  const inScope = new Set(prefixed.filter((_, index) => selected[index]));
+  return (filePath) => inScope.has(filePath);
 }
 
 /**
@@ -274,11 +382,16 @@ function asciiLowerCase(value: string): string {
  * indexed symbol query applies it only through SQLite LIKE, so a case-sensitive
  * test would rule out paths that symbol search still returns. The LIKE prefix
  * from indexedScopePathPrefix narrows the walk to a superset of both filters,
- * and the walk stops at the first passing path.
+ * and the walk stops at the first passing path. `glob` is the check of the
+ * fileGlob reading being probed.
  */
-function anyIndexedPathInScope(svc: SourceService, artifactId: string, scope: ResolvedPathScope): boolean {
+function anyIndexedPathInScope(
+  svc: SourceService,
+  artifactId: string,
+  scope: ResolvedPathScope,
+  glob: PathGlob | undefined
+): boolean {
   const packagePath = scope.packagePrefix ? asciiLowerCase(packagePrefixPath(scope.packagePrefix)) : undefined;
-  const glob = scopeGlobRegex(scope);
   const likePrefix = indexedScopePathPrefix(scope);
   let cursor: string | undefined;
   do {
@@ -288,9 +401,18 @@ function anyIndexedPathInScope(svc: SourceService, artifactId: string, scope: Re
       ...(likePrefix ? { prefix: likePrefix } : {})
     });
     svc.metrics.recordSearchDbRoundtrip();
-    for (const filePath of page.items) {
-      if ((!packagePath || asciiLowerCase(filePath).startsWith(packagePath)) && (!glob || glob.test(filePath))) {
+    if (isBudgeted(glob)) {
+      const prefixed = packagePath
+        ? page.items.filter((filePath) => asciiLowerCase(filePath).startsWith(packagePath))
+        : page.items;
+      if (findFirstInBudget(glob, prefixed) >= 0) {
         return true;
+      }
+    } else {
+      for (const filePath of page.items) {
+        if ((!packagePath || asciiLowerCase(filePath).startsWith(packagePath)) && (!glob || glob.regex.test(filePath))) {
+          return true;
+        }
       }
     }
     cursor = page.nextCursor;
@@ -303,19 +425,26 @@ function anyIndexedPathInScope(svc: SourceService, artifactId: string, scope: Re
  * The literal reading wins whenever it matches an indexed path, so a glob that
  * matched before searches exactly as before; only a glob with one brace group
  * whose literal reading matches nothing is probed again as alternation.
- * Undefined when neither reading matches an indexed path.
+ * Undefined when neither reading matches an indexed path. `fileGlobTest` is
+ * the check of the settled reading, built within `globBudget` when complex.
  */
 function probeScopeReading(
   svc: SourceService,
   artifactId: string,
-  scope: PathScope
-): { fileGlobExpansions?: string[] } | undefined {
-  if (anyIndexedPathInScope(svc, artifactId, scope)) {
-    return {};
+  scope: PathScope,
+  globBudget: RegexBudget
+): { fileGlobExpansions?: string[]; fileGlobTest?: PathGlob } | undefined {
+  const glob = scope.fileGlob ? normalizePathStyle(scope.fileGlob) : undefined;
+  const literal = glob === undefined ? undefined : literalGlobReading(glob, globBudget);
+  if (anyIndexedPathInScope(svc, artifactId, scope, literal)) {
+    return literal ? { fileGlobTest: literal } : {};
   }
-  const expansions = scope.fileGlob ? braceExpansions(normalizePathStyle(scope.fileGlob)) : undefined;
-  if (expansions && anyIndexedPathInScope(svc, artifactId, { ...scope, fileGlobExpansions: expansions })) {
-    return { fileGlobExpansions: expansions };
+  const alternation = glob === undefined ? undefined : alternationGlobReading(glob, globBudget);
+  if (
+    alternation &&
+    anyIndexedPathInScope(svc, artifactId, { ...scope, fileGlobExpansions: alternation.expansions }, alternation.pathGlob)
+  ) {
+    return { fileGlobExpansions: alternation.expansions, fileGlobTest: alternation.pathGlob };
   }
   return undefined;
 }
@@ -772,11 +901,19 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     // Checked against the caller's scope, not one the namespace translation derived.
     // When no indexed path passes it, no intent can return a hit, so no search runs.
     const pathScope = callerPathScope(input.scope);
-    const scopeReading = pathScope ? probeScopeReading(svc, artifact.artifactId, pathScope) : {};
+    // One budget for every path test of a complex fileGlob in this call, the
+    // probe included, separate from the budget of the query's regex.
+    const globBudget = new RegexBudget(fileGlobBudgetExceededError);
+    const scopeReading = pathScope ? probeScopeReading(svc, artifact.artifactId, pathScope, globBudget) : {};
     const scopeMatchesNoPath = scopeReading === undefined;
     // Every glob consumer below reads the fileGlob the way the probe settled.
-    const searchScope: ResolvedScope | undefined = scope && scopeReading?.fileGlobExpansions
-      ? { ...scope, fileGlobExpansions: scopeReading.fileGlobExpansions }
+    const searchScope: ResolvedScope | undefined = scope?.fileGlob && scopeReading
+      ? {
+          ...scope,
+          ...(scopeReading.fileGlobExpansions ? { fileGlobExpansions: scopeReading.fileGlobExpansions } : {}),
+          // A blank fileGlob is no caller scope, so the probe left it unread.
+          fileGlobTest: scopeReading.fileGlobTest ?? literalGlobReading(normalizePathStyle(scope.fileGlob), globBudget)
+        }
       : scope;
     if (pathScope && scopeMatchesNoPath && !isShellJar) {
       // A shell's index is empty, and its own warning already says why.
@@ -844,6 +981,11 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         }
         svc.metrics.recordSearchIndexedHit();
       } catch (caughtError) {
+        // An exhausted fileGlob budget fails the call: a fallback scan would test
+        // the same glob, and a token-only search would return an empty page.
+        if (isFileGlobBudgetExceededError(caughtError)) {
+          throw caughtError;
+        }
         // A token-only search has no full-scan fallback, so swallowing a damaged
         // index here would return an empty page indistinguishable from "no
         // matches". Surface it so the call fails and the cache is rechecked.
@@ -1000,12 +1142,14 @@ function searchTextIntentIndexed(
     return { windowFull: false, noCandidateInScope: true };
   }
 
-  const globFilter = scopeGlobRegex(scope);
-  const candidatePaths = indexed.items
+  const globFilter = scopePathGlob(scope);
+  const prefixedPaths = indexed.items
     .filter((candidate) => candidate.matchedIn !== "path")
     .map((candidate) => candidate.filePath)
-    .filter((filePath) => checkPackagePrefix(filePath, scope?.packagePrefix))
-    .filter((filePath) => !globFilter || globFilter.test(filePath));
+    .filter((filePath) => checkPackagePrefix(filePath, scope?.packagePrefix));
+  const candidatePaths = prefixedPaths.filter(isBudgeted(globFilter)
+    ? budgetedScopeTest(prefixedPaths, undefined, globFilter)
+    : (filePath) => !globFilter || globFilter.regex.test(filePath));
 
   const candidateContentRows = svc.filesRepo.getFileContentsByPaths(artifactId, candidatePaths);
   svc.metrics.recordSearchDbRoundtrip();
@@ -1053,10 +1197,15 @@ function searchPathIntentIndexed(
     return { windowFull: false, containedButNoneStarted: false };
   }
 
-  const globFilter = scopeGlobRegex(scope);
+  const globFilter = scopePathGlob(scope);
   const candidateRows: Array<{ filePath: string; pathIndex: number }> = [];
-  const inScope = (filePath: string): boolean =>
-    checkPackagePrefix(filePath, scope?.packagePrefix) && (!globFilter || globFilter.test(filePath));
+  const inScope = isBudgeted(globFilter)
+    ? budgetedScopeTest(
+        indexed.items.filter((candidate) => candidate.matchedIn !== "content").map((candidate) => candidate.filePath),
+        scope?.packagePrefix,
+        globFilter
+      )
+    : directScopeTest(scope?.packagePrefix, globFilter);
 
   for (const candidate of indexed.items) {
     if (candidate.matchedIn === "content") {
@@ -1280,13 +1429,15 @@ function searchTextIntent(
   onHit: (hit: SearchSourceHit, content: string) => void,
   onWarning?: (warning: string) => void
 ): void {
-  const glob = scopeGlobRegex(scope);
+  const glob = scopePathGlob(scope);
   const byteBudget = Math.max(1, svc.config.searchScanMaxBytes ?? Number.MAX_SAFE_INTEGER);
   let scannedBytes = 0;
   let truncated = false;
 
-  const passesScope = (filePath: string): boolean =>
-    checkPackagePrefix(filePath, scope?.packagePrefix) && (!glob || glob.test(filePath));
+  const passesScope = directScopeTest(scope?.packagePrefix, glob);
+  // A complex reading tests a whole list of paths in one batch within its budget.
+  const scopeTest = (filePaths: () => readonly string[]): ((filePath: string) => boolean) =>
+    isBudgeted(glob) ? budgetedScopeTest(filePaths(), scope?.packagePrefix, glob) : passesScope;
 
   // Rows are matched a batch at a time, so a regex search runs one budgeted
   // batch per page of rows; the hits are recorded after the batch.
@@ -1332,7 +1483,7 @@ function searchTextIntent(
     // full scope through the paged query.
     if (scannedRows < candidateLimit) {
       svc.metrics.recordSearchLikePrefilter();
-      const scopedPaths = filePaths.filter(passesScope);
+      const scopedPaths = filePaths.filter(scopeTest(() => filePaths));
       const rows = svc.filesRepo.getFileContentsByPaths(artifactId, scopedPaths);
       svc.metrics.recordSearchDbRoundtrip();
       svc.metrics.recordSearchRowsScanned(rows.length);
@@ -1368,8 +1519,9 @@ function searchTextIntent(
     svc.metrics.recordSearchRowsScanned(page.items.length);
 
     const scanned: typeof page.items = [];
+    const pagePassesScope = scopeTest(() => page.items.map((row) => row.filePath));
     for (const row of page.items) {
-      if (!passesScope(row.filePath)) {
+      if (!pagePassesScope(row.filePath)) {
         continue;
       }
       if (scannedBytes >= byteBudget) {
@@ -1403,7 +1555,7 @@ function searchPathIntent(
   onHit: (hit: SearchSourceHit) => void
 ): void {
   const pageSize = Math.max(1, svc.config.searchScanPageSize ?? 250);
-  const glob = scopeGlobRegex(scope);
+  const glob = scopePathGlob(scope);
   let cursor: string | undefined = undefined;
 
   while (true) {
@@ -1411,8 +1563,9 @@ function searchPathIntent(
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(page.items.length);
 
-    const inScope = page.items.filter((filePath) =>
-      checkPackagePrefix(filePath, scope?.packagePrefix) && (!glob || glob.test(filePath))
+    const inScope = page.items.filter(isBudgeted(glob)
+      ? budgetedScopeTest(page.items, scope?.packagePrefix, glob)
+      : (filePath) => checkPackagePrefix(filePath, scope?.packagePrefix) && (!glob || glob.regex.test(filePath))
     );
     // One budgeted batch per page of paths for a regex search.
     const pathIndices = inScope.length === 0 ? [] : runRegexBatch(regex, () =>
@@ -1467,10 +1620,13 @@ function findSymbolHits(
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(candidates.length);
 
-    const globFilter = scopeGlobRegex(scope);
+    const globFilter = scopePathGlob(scope);
+    const passesGlob = isBudgeted(globFilter)
+      ? budgetedScopeTest(candidates.map((symbol) => symbol.filePath), undefined, globFilter)
+      : (filePath: string) => !globFilter || globFilter.regex.test(filePath);
     const result: IndexedSymbolHit[] = [];
     for (const symbol of candidates) {
-      if (globFilter && !globFilter.test(symbol.filePath)) {
+      if (globFilter && !passesGlob(symbol.filePath)) {
         continue;
       }
       if (!isSymbolKind(symbol.symbolKind)) {
@@ -1495,9 +1651,12 @@ function findSymbolHits(
   svc.metrics.recordSearchDbRoundtrip();
   let rowsScanned = 0;
   const result: IndexedSymbolHit[] = [];
-  const glob = scopeGlobRegex(scope);
+  const glob = scopePathGlob(scope);
   type KindedSymbol = IndexedSymbolHit["symbol"] & { symbolKind: SymbolKind };
   let batch: KindedSymbol[] = [];
+  // Under a complex reading, rows whose file path the glob has yet to test,
+  // buffered outside any budget and tested SYMBOL_REGEX_BATCH_SIZE at a time.
+  let unfiltered: KindedSymbol[] = [];
   // The names are read from the database outside the regex budget and matched
   // SYMBOL_REGEX_BATCH_SIZE at a time within it.
   const matchBatch = (): void => {
@@ -1517,6 +1676,22 @@ function findSymbolHits(
     });
     batch = [];
   };
+  const addToBatch = (symbol: KindedSymbol): void => {
+    batch.push(symbol);
+    if (batch.length >= SYMBOL_REGEX_BATCH_SIZE) {
+      matchBatch();
+    }
+  };
+  const filterUnfiltered = (budgetedGlob: Required<PathGlob>): void => {
+    const selected = selectInBudget(budgetedGlob, unfiltered.map((symbol) => symbol.filePath));
+    const rows = unfiltered;
+    unfiltered = [];
+    rows.forEach((symbol, row) => {
+      if (selected[row]) {
+        addToBatch(symbol);
+      }
+    });
+  };
 
   for (const symbol of candidates) {
     rowsScanned += 1;
@@ -1524,7 +1699,17 @@ function findSymbolHits(
       continue;
     }
 
-    if (glob && !glob.test(symbol.filePath)) {
+    if (isBudgeted(glob)) {
+      if (isSymbolKind(symbol.symbolKind)) {
+        unfiltered.push(symbol as KindedSymbol);
+        if (unfiltered.length >= SYMBOL_REGEX_BATCH_SIZE) {
+          filterUnfiltered(glob);
+        }
+      }
+      continue;
+    }
+
+    if (glob && !glob.regex.test(symbol.filePath)) {
       continue;
     }
 
@@ -1532,10 +1717,10 @@ function findSymbolHits(
       continue;
     }
 
-    batch.push(symbol as KindedSymbol);
-    if (batch.length >= SYMBOL_REGEX_BATCH_SIZE) {
-      matchBatch();
-    }
+    addToBatch(symbol as KindedSymbol);
+  }
+  if (isBudgeted(glob) && unfiltered.length > 0) {
+    filterUnfiltered(glob);
   }
   if (batch.length > 0) {
     matchBatch();

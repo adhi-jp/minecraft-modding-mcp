@@ -534,10 +534,11 @@ const CONTEXT_ALLOWLIST = new Set<string>([
 ]);
 
 // `reason` is free text at many throw sites (an OS error message, with paths),
-// so it is published only as this fixed code, together with the budget, in
-// milliseconds, that the search's regular expression used up. Other errors
-// that carry a `budgetMs` keep publishing it through their own meta fields.
-const REGEX_BUDGET_REASON = "regex-budget-exceeded";
+// so it is published only as one of these fixed codes, together with the
+// budget, in milliseconds, that the search's regular expression or its
+// fileGlob used up. Other errors that carry a `budgetMs` keep publishing it
+// through their own meta fields.
+const SEARCH_BUDGET_REASONS: ReadonlySet<unknown> = new Set(["regex-budget-exceeded", "file-glob-budget-exceeded"]);
 
 /**
  * Pick the allowlisted, primitive-valued fields out of an AppError's `details`
@@ -558,8 +559,8 @@ export function extractAllowlistedContext(
       out[key] = value;
     }
   }
-  if (record.reason === REGEX_BUDGET_REASON) {
-    out.reason = REGEX_BUDGET_REASON;
+  if (typeof record.reason === "string" && SEARCH_BUDGET_REASONS.has(record.reason)) {
+    out.reason = record.reason;
     if (typeof record.budgetMs === "number") {
       out.budgetMs = record.budgetMs;
     }

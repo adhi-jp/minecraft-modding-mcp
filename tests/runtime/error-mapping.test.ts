@@ -324,6 +324,13 @@ test("extractAllowlistedContext publishes the regex budget reason and budgetMs, 
   assert.equal(extractAllowlistedContext({ failedStage: "mapping-health", budgetMs: 1 }), undefined);
 });
 
+test("extractAllowlistedContext publishes the fileGlob budget reason and budgetMs", () => {
+  assert.deepEqual(
+    extractAllowlistedContext({ reason: "file-glob-budget-exceeded", budgetMs: 5000, nextAction: "Use fewer wildcards." }),
+    { reason: "file-glob-budget-exceeded", budgetMs: 5000 }
+  );
+});
+
 test("retryClassForErrorCode classifies the four recovery families", () => {
   assert.equal(retryClassForErrorCode(ERROR_CODES.JAVA_UNAVAILABLE), "environment");
   assert.equal(retryClassForErrorCode(ERROR_CODES.REPO_FETCH_FAILED), "transient");
