@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { ERROR_CODES } from "../../src/errors.ts";
 import {
@@ -64,37 +65,18 @@ function killIfAlive(pid: number): void {
   }
 }
 
-/** How long a kill test waits for the fake java to record its pid. */
-const PID_FILE_WAIT_MS = 5_000;
+// MockTimers also replaces the timers/promises export. Keep a real delay for child I/O.
+const realDelay = delay;
+const FIXTURE_WAIT_MS = 10_000;
 
-/**
- * Wait for the fake java to write its pid file. A slow fixture start can
- * outlast the 300 ms timeout of the kill tests, so the file may appear only
- * after the call has already rejected. Returns `undefined` when no complete
- * pid appears within `PID_FILE_WAIT_MS`: the child was then terminated before
- * it ran its first statement, because a live child writes the file as that
- * statement.
- */
-async function waitForPidFile(pidFilePath: string): Promise<number | undefined> {
-  const deadline = Date.now() + PID_FILE_WAIT_MS;
-  while (true) {
-    let content = "";
-    try {
-      content = readFileSync(pidFilePath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw error;
-      }
-    }
-    // The file can exist before its contents are written.
-    if (/^\d+$/.test(content)) {
-      return Number(content);
-    }
-    if (Date.now() >= deadline) {
-      return undefined;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+async function waitForFixture<T>(read: () => T | undefined, failureMessage: string): Promise<T> {
+  const deadline = performance.now() + FIXTURE_WAIT_MS;
+  do {
+    const value = read();
+    if (value !== undefined) return value;
+    await realDelay(25);
+  } while (performance.now() < deadline);
+  assert.fail(failureMessage);
 }
 
 test("assertJavaAvailable memoizes a successful probe process-wide", async (t) => {
@@ -139,7 +121,7 @@ test("assertJavaAvailable caches a success that follows a failed probe", async (
   assert.equal(stub.count(), 2);
 });
 
-type ProbeBehavior = "hang" | "success" | "error" | "fail" | "throw";
+type ProbeBehavior = "hang" | "success" | "error" | "fail" | "signal" | "throw";
 type ProbeProc = EventEmitter & {
   kill: (...args: unknown[]) => boolean;
   killed: boolean;
@@ -184,6 +166,8 @@ function stubJavaProbeSpawn(behaviors: ProbeBehavior[]): {
       queueMicrotask(() => {
         if (behavior === "error") {
           proc.emit("error", new Error("java missing"));
+        } else if (behavior === "signal") {
+          proc.emit("exit", null, "SIGTERM");
         } else {
           proc.emit("exit", behavior === "fail" ? 1 : 0);
         }
@@ -201,7 +185,7 @@ function flushPromises(): Promise<void> {
 
 type ProbeOutcome = { status: "pending" } | { status: "resolved" } | { status: "rejected"; error: unknown };
 
-function observeProbe(promise: Promise<void>): () => ProbeOutcome {
+function observeProbe(promise: Promise<unknown>): () => ProbeOutcome {
   let outcome: ProbeOutcome = { status: "pending" };
   promise.then(
     () => {
@@ -240,7 +224,7 @@ test("assertJavaAvailable retries once when the first probe reaches the limit an
   assert.equal(outcome().status, "resolved");
   assert.equal(stub.procs.length, 2);
   assert.deepEqual(stub.events, ["spawn:0", "kill:0", "spawn:1"]);
-  assert.deepEqual(stub.procs[0].killArgs, [[]]);
+  assert.deepEqual(stub.procs[0].killArgs, [["SIGKILL"]]);
 
   await assertJavaAvailable();
   assert.equal(stub.procs.length, 2);
@@ -284,8 +268,8 @@ test("assertJavaAvailable rejects after two probes reach the limit and does not 
   );
   assert.equal(outcome().status, "rejected");
   assert.equal(stub.procs.length, 2);
-  assert.deepEqual(stub.procs[0].killArgs, [[]]);
-  assert.deepEqual(stub.procs[1].killArgs, [[]]);
+  assert.deepEqual(stub.procs[0].killArgs, [["SIGKILL"]]);
+  assert.deepEqual(stub.procs[1].killArgs, [["SIGKILL"]]);
 
   await assertJavaAvailable();
   assert.equal(stub.procs.length, 3);
@@ -331,6 +315,27 @@ test("assertJavaAvailable does not retry when java -version exits with a failure
   assert.deepEqual(stub.events, ["spawn:0"]);
 });
 
+test("assertJavaAvailable rejects an unexpected signal exit and can cache a later success", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stub = stubJavaProbeSpawn(["signal", "success"]);
+  resetJavaAvailabilityCacheForTests(stub.spawn);
+  t.after(() => resetJavaAvailabilityCacheForTests());
+
+  await assert.rejects(
+    () => assertJavaAvailable(),
+    (error: unknown) => {
+      assertJavaUnavailable(error, EXIT_FAILURE_MESSAGE);
+      return true;
+    }
+  );
+  assert.deepEqual(stub.events, ["spawn:0"]);
+
+  await assertJavaAvailable();
+  await assertJavaAvailable();
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(stub.events, ["spawn:0", "spawn:1"]);
+});
+
 for (const [behavior, message, description] of [
   ["error", SPAWN_FAILURE_MESSAGE, "cannot be spawned"],
   ["fail", EXIT_FAILURE_MESSAGE, "exits with a failure"]
@@ -349,7 +354,7 @@ for (const [behavior, message, description] of [
 
     assertJavaUnavailable(rejectedError(outcome()), message);
     assert.equal(stub.procs.length, 2);
-    assert.deepEqual(stub.procs[0].killArgs, [[]]);
+    assert.deepEqual(stub.procs[0].killArgs, [["SIGKILL"]]);
 
     t.mock.timers.tick(10_000);
     await flushPromises();
@@ -433,7 +438,7 @@ test("assertJavaAvailable still times out the second probe after late events fro
 
   assertJavaUnavailable(rejectedError(outcome()), LIMIT_MESSAGE);
   assert.equal(stub.procs.length, 2);
-  assert.deepEqual(stub.procs[1].killArgs, [[]]);
+  assert.deepEqual(stub.procs[1].killArgs, [["SIGKILL"]]);
 });
 
 test("assertJavaAvailable rejects with the thrown error when the first spawn throws synchronously", async (t) => {
@@ -464,7 +469,7 @@ test("assertJavaAvailable rejects with the thrown error when the second spawn th
   assert.equal(rejectedError(outcome()), stub.spawnError);
   assert.equal(stub.attempts(), 2);
   assert.equal(stub.procs[0].killed, true);
-  assert.deepEqual(stub.procs[0].killArgs, [[]]);
+  assert.deepEqual(stub.procs[0].killArgs, [["SIGKILL"]]);
 });
 
 test("assertJavaAvailable shares one probe with callers that arrive during the retry", async (t) => {
@@ -556,157 +561,77 @@ test("runJavaProcess accepts memory flags without a spawn error (missing jar sti
   assert.notEqual(result.exitCode, 0);
 });
 
-test("runJavaProcess kills the process and rejects with JAVA_PROCESS_FAILED on timeout", async (t) => {
-  if (process.platform === "win32") {
-    return;
-  }
-
+/** Starts the real child and delivers the timeout only after it can handle SIGTERM. */
+async function timeOutFakeJava(t: TestContext, ignoreSigterm: boolean): Promise<number> {
   const root = await mkdtemp(join(tmpdir(), "java-process-timeout-"));
   const binDir = join(root, "bin");
   const fakeJavaPath = join(binDir, "java");
   const pidFilePath = join(root, "child.pid");
+  const sigtermFilePath = join(root, "sigterm");
   mkdirSync(binDir, { recursive: true });
-
-  // Fake `java` that records its own pid (so the assertions below can confirm
-  // it was actually terminated) and hangs far past the timeout so the kill +
-  // reject path runs.
   writeFileSync(
     fakeJavaPath,
     `#!/usr/bin/env node
-require("node:fs").writeFileSync(${JSON.stringify(pidFilePath)}, String(process.pid));
+const { renameSync, writeFileSync } = require("node:fs");
+process.on("SIGTERM", () => {
+  writeFileSync(${JSON.stringify(sigtermFilePath)}, "");
+  if (!${ignoreSigterm}) process.exit(0);
+});
+writeFileSync(${JSON.stringify(pidFilePath + ".tmp")}, String(process.pid));
+renameSync(${JSON.stringify(pidFilePath + ".tmp")}, ${JSON.stringify(pidFilePath)});
 setTimeout(() => process.exit(0), 30000);
 `,
-    "utf8"
+    { encoding: "utf8", mode: 0o755 }
   );
-  chmodSync(fakeJavaPath, 0o755);
 
-  const originalPath = process.env.PATH ?? "";
-  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
-
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${binDir}${delimiter}${originalPath ?? ""}`;
   let childPid: number | undefined;
-  try {
-    await assert.rejects(
-      () =>
-        runJavaProcess({
-          jarPath: "/tmp/whatever.jar",
-          args: [],
-          timeoutMs: 300
-        }),
-      (error: unknown) => {
-        const appError = error as { code?: string; details?: { reason?: string } };
-        assert.equal(appError.code, ERROR_CODES.JAVA_PROCESS_FAILED);
-        assert.equal(appError.details?.reason, "timeout");
-        return true;
-      }
-    );
+  t.after(() => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (childPid !== undefined) killIfAlive(childPid);
+  });
 
-    // The rejection alone doesn't prove the process was killed: the fake
-    // java hangs on its own for 30s regardless, so a reject that merely fires
-    // on schedule (with the kill call deleted) would still pass everything
-    // above. Poll the recorded pid until it's actually gone, well inside that
-    // 30s window, so a missing kill shows up as this assertion failing. A
-    // child that never records its pid was killed before its first statement.
-    childPid = await waitForPidFile(pidFilePath);
-    if (childPid === undefined) {
-      t.diagnostic("the fake java was terminated before it recorded its pid");
-      return;
-    }
-    const deadline = Date.now() + 5_000;
-    let alive = isPidAlive(childPid);
-    while (alive && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      alive = isPidAlive(childPid);
-    }
-    assert.equal(
-      alive,
-      false,
-      "the timed-out java process must actually be killed, not merely have its promise rejected"
-    );
-  } finally {
-    process.env.PATH = originalPath;
-    // Best-effort: if the liveness assertion above ever fails, don't leave
-    // the fake java process running past this test.
-    if (childPid !== undefined) {
-      killIfAlive(childPid);
-    }
+  const timeoutMs = 300;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const outcome = observeProbe(runJavaProcess({ jarPath: "/tmp/whatever.jar", args: [], timeoutMs }));
+  try {
+    childPid = await waitForFixture(() => {
+      if (!existsSync(pidFilePath)) return undefined;
+      const pid = Number(readFileSync(pidFilePath, "utf8"));
+      assert.ok(Number.isSafeInteger(pid) && pid > 0, "fake java recorded a valid pid");
+      return pid;
+    }, "fake java did not get ready");
+  } catch (error) {
+    // The child may start after the readiness bound. Advance both kill timers
+    // even when there is no recorded PID for the cleanup hook.
+    t.mock.timers.tick(timeoutMs);
+    t.mock.timers.tick(JAVA_PROCESS_KILL_GRACE_MS);
+    throw error;
   }
+
+  t.mock.timers.tick(timeoutMs);
+  await flushPromises();
+  const error = rejectedError(outcome());
+  assert.ok(expectAppErrorCode(ERROR_CODES.JAVA_PROCESS_FAILED)(error));
+  assert.equal((error as { details?: { reason?: string } }).details?.reason, "timeout");
+  await waitForFixture(() => existsSync(sigtermFilePath) || undefined, "fake java did not receive SIGTERM");
+  return childPid;
+}
+
+test("runJavaProcess kills the process and rejects with JAVA_PROCESS_FAILED on timeout", { skip: process.platform === "win32" }, async (t) => {
+  const childPid = await timeOutFakeJava(t, false);
+  await waitForFixture(() => !isPidAlive(childPid) || undefined, "the timed-out java process must exit after SIGTERM");
 });
 
-test("runJavaProcess escalates to SIGKILL when the process ignores SIGTERM past the grace period", async (t) => {
-  if (process.platform === "win32") {
-    return;
-  }
+test("runJavaProcess escalates to SIGKILL when the process ignores SIGTERM past the grace period", { skip: process.platform === "win32" }, async (t) => {
+  const childPid = await timeOutFakeJava(t, true);
+  t.mock.timers.tick(JAVA_PROCESS_KILL_GRACE_MS - 1);
+  assert.equal(isPidAlive(childPid), true, "the process must have the full grace period to handle SIGTERM");
 
-  const root = await mkdtemp(join(tmpdir(), "java-process-sigkill-"));
-  const binDir = join(root, "bin");
-  const fakeJavaPath = join(binDir, "java");
-  const pidFilePath = join(root, "child.pid");
-  mkdirSync(binDir, { recursive: true });
-
-  // Fake `java` that explicitly ignores SIGTERM, so only a SIGKILL escalation
-  // can end it before the test's own deadline. The handler is installed before
-  // the pid file is written: a pid file therefore proves SIGTERM was already
-  // being ignored, and a SIGTERM that lands before the handler ends the child
-  // with no pid file, which the test accepts as a completed kill.
-  writeFileSync(
-    fakeJavaPath,
-    `#!/usr/bin/env node
-process.on("SIGTERM", () => {});
-require("node:fs").writeFileSync(${JSON.stringify(pidFilePath)}, String(process.pid));
-setInterval(() => {}, 1000);
-`,
-    "utf8"
-  );
-  chmodSync(fakeJavaPath, 0o755);
-
-  const originalPath = process.env.PATH ?? "";
-  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
-
-  let childPid: number | undefined;
-  try {
-    await assert.rejects(
-      () =>
-        runJavaProcess({
-          jarPath: "/tmp/whatever.jar",
-          args: [],
-          timeoutMs: 300
-        }),
-      (error: unknown) => {
-        const appError = error as { code?: string; details?: { reason?: string } };
-        assert.equal(appError.code, ERROR_CODES.JAVA_PROCESS_FAILED);
-        assert.equal(appError.details?.reason, "timeout");
-        return true;
-      }
-    );
-
-    // SIGTERM alone does nothing here (the fake java ignores it), so the
-    // process must only die once the grace timer's SIGKILL fires. Poll well
-    // past the grace period to give the escalation room to land.
-    childPid = await waitForPidFile(pidFilePath);
-    if (childPid === undefined) {
-      t.diagnostic("the fake java was terminated before it recorded its pid");
-      return;
-    }
-    const deadline = Date.now() + JAVA_PROCESS_KILL_GRACE_MS + 5_000;
-    let alive = isPidAlive(childPid);
-    while (alive && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      alive = isPidAlive(childPid);
-    }
-    assert.equal(
-      alive,
-      false,
-      "a process that ignores SIGTERM must still be gone after the SIGKILL grace period"
-    );
-  } finally {
-    process.env.PATH = originalPath;
-    // Best-effort: this fake java ignores SIGTERM, so if the assertion above
-    // ever fails (e.g. a regressed escalation), it would otherwise become an
-    // immortal orphan. SIGKILL is the only signal it cannot ignore.
-    if (childPid !== undefined) {
-      killIfAlive(childPid);
-    }
-  }
+  t.mock.timers.tick(1);
+  await waitForFixture(() => !isPidAlive(childPid) || undefined, "the process must exit after SIGKILL");
 });
 
 test("runJavaProcess rejects with JAVA_PROCESS_FAILED when java cannot be spawned", async () => {

@@ -87,7 +87,8 @@ function probeJavaAvailability(): Promise<void> {
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
-        proc.kill();
+        // The probe has no state to flush. End it even if it ignores SIGTERM.
+        proc.kill("SIGKILL");
         if (!isRetry) {
           // A slow start is not proof that Java is missing: try once more.
           // This runs in a timer callback, so a synchronous spawn throw would
@@ -125,7 +126,7 @@ function probeJavaAvailability(): Promise<void> {
           return;
         }
         clearTimeout(timer);
-        if (code !== 0 && code !== null) {
+        if (code !== 0) {
           reject(
             createError({
               code: ERROR_CODES.JAVA_UNAVAILABLE,
