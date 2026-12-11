@@ -20,6 +20,7 @@ import { join } from "node:path";
 import test, { after, before } from "node:test";
 
 import { buildClassFile } from "../helpers/classfile.ts";
+import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
 import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
@@ -1140,6 +1141,97 @@ test("class-find keeps qualified loader matches in partial Loom indexes and skip
   assert.equal(nested.result?.status, "not_found");
   assert.equal(nested.meta.warnings?.some((warning) => warning.code === "library-class"), false);
   assert.equal(binaryLookups, 1, "a dotted nested name alone does not establish a library package");
+});
+
+test("class-find on a Jar-in-Jar shell that finds nothing says only the bundled modules were searched and offers the module's own target", async () => {
+  const dir = mkdtempSync(join(root, "class-find-shell-"));
+  const nestedPath = "META-INF/jars/fabric-api-base-2.0.6.jar";
+  const inner = await buildInnerJarBytes({
+    "net/fabricmc/fabric/api/base/Base.class": buildClassFile({ internalName: "net/fabricmc/fabric/api/base/Base" })
+  });
+  const shellJar = join(dir, "shell.jar");
+  await createShellJar(shellJar, { [nestedPath]: inner });
+  const plainJar = join(dir, "plain.jar");
+  await createJar(plainJar, { "com/example/Plain.class": buildClassFile({ internalName: "com/example/Plain" }) });
+
+  const service = new SourceService(buildTestConfig(join(dir, "cache")));
+  const seedShell = (artifactId: string, coordinate: string | undefined) => seedIndexedArtifact(service, {
+    artifactId, origin: "local-jar", requestedMapping: "obfuscated", mappingApplied: "obfuscated",
+    binaryJarPath: shellJar, qualityFlags: ["shell-jar"], ...(coordinate !== undefined ? { coordinate } : {}),
+    provenance: {
+      target: { kind: "jar", value: shellJar }, resolvedAt: new Date().toISOString(),
+      resolvedFrom: { origin: "local-jar", binaryJarPath: shellJar }, transformChain: [], nestedJars: [nestedPath]
+    },
+    files: [], symbols: []
+  });
+  seedShell("find-shell-umbrella", "net.fabricmc.fabric-api:fabric-api:0.100.0");
+  seedShell("find-shell-generic", undefined);
+  seedIndexedArtifact(service, {
+    artifactId: "find-plain", origin: "local-jar", requestedMapping: "obfuscated", mappingApplied: "obfuscated",
+    binaryJarPath: plainJar, qualityFlags: [],
+    files: [{ filePath: "com/example/Plain.java", content: "package com.example;\npublic class Plain {}\n" }],
+    symbols: [{ filePath: "com/example/Plain.java", symbolKind: "class", symbolName: "Plain", qualifiedName: "com.example.Plain", line: 2 }]
+  });
+  const runtime = injectedRuntime(service);
+  const find = async (artifactId: string, className: string, limit = 20) => (await runCatalogTool(specOf("class-find"), {
+    target: { kind: "artifact", artifactId }, className, limit
+  }, runtime)).structuredContent as Envelope;
+  const shellWarning = (envelope: Envelope) => envelope.meta.warnings?.find((entry) => entry.code === "bundled-modules-only");
+  const missing = "ServerChunkEvents";
+
+  // The miss names what was searched and offers the module's own target as a template.
+  const umbrella = await find("find-shell-umbrella", missing, 7);
+  assert.equal(umbrella.result!.status, "not_found", JSON.stringify(umbrella));
+  assert.equal(shellWarning(umbrella)?.severity, "info");
+  assert.equal(
+    shellWarning(umbrella)?.message,
+    "This artifact is a Jar-in-Jar shell: the search covered the class inventories of the bundled jars it could read " +
+      `and found no class named "${missing}". ` +
+      "A class of a module that ships outside this artifact has to be searched through that module's own target."
+  );
+  assert.deepEqual(umbrella.meta.nextActions, [{
+    tool: "class-find",
+    params: {
+      target: { kind: "dependency", group: "net.fabricmc.fabric-api", name: "<fabric-module>", dependencyVersion: "<module-version>" },
+      className: missing,
+      limit: 7
+    },
+    reason: "Replace <fabric-module> and <module-version> with the module that supplies the class and its version.",
+    template: true
+  }]);
+
+  // The same shell recorded without the umbrella's Maven coordinate: the warning, and no template.
+  const generic = await find("find-shell-generic", missing);
+  assert.equal(generic.result!.status, "not_found");
+  assert.ok(shellWarning(generic), JSON.stringify(generic.meta));
+  assert.equal((generic.meta.nextActions ?? []).some((action) => action.template === true), false, JSON.stringify(generic.meta));
+
+  const previous = process.env.DEPENDENCY_TARGET_OFF;
+  process.env.DEPENDENCY_TARGET_OFF = "1";
+  try {
+    const off = await find("find-shell-umbrella", missing);
+    assert.ok(shellWarning(off), JSON.stringify(off.meta));
+    assert.deepEqual(off.meta.nextActions?.map(({ params, template }) => ({ target: params.target, template })), [{
+      target: { kind: "coordinate", coordinate: "net.fabricmc.fabric-api:<fabric-module>:<module-version>" },
+      template: true
+    }]);
+  } finally {
+    if (previous === undefined) delete process.env.DEPENDENCY_TARGET_OFF;
+    else process.env.DEPENDENCY_TARGET_OFF = previous;
+  }
+
+  // A class the bundled jars hold is found as before: no warning, no template.
+  const found = await find("find-shell-umbrella", "Base");
+  assert.equal(found.result!.status, "ok", JSON.stringify(found));
+  assert.deepEqual(found.result!.classes.map((match: { className: string }) => match.className), ["net.fabricmc.fabric.api.base.Base"]);
+  assert.equal(shellWarning(found), undefined);
+  assert.equal((found.meta.nextActions ?? []).some((action) => action.template === true), false, JSON.stringify(found.meta));
+
+  // An ordinary jar's miss carries neither.
+  const plain = await find("find-plain", missing);
+  assert.equal(plain.result!.status, "not_found");
+  assert.equal(shellWarning(plain), undefined);
+  assert.equal((plain.meta.nextActions ?? []).some((action) => action.template === true), false, JSON.stringify(plain.meta));
 });
 
 test("a mapping refusal under allowDecompile false offers recovery calls that keep allowDecompile false", async () => {

@@ -284,7 +284,7 @@ const PLATFORM_PACKAGES = ["java.", "jdk.", "sun."] as const;
 
 /** Fabric API's package, and the umbrella dependency whose nested modules hold its classes. */
 const FABRIC_API_PACKAGE = "net.fabricmc.fabric.";
-const FABRIC_API_DEPENDENCY = { group: "net.fabricmc.fabric-api", name: "fabric-api" } as const;
+export const FABRIC_API_DEPENDENCY = { group: "net.fabricmc.fabric-api", name: "fabric-api" } as const;
 
 /**
  * Routes a qualified library class missing from a Minecraft artifact to the

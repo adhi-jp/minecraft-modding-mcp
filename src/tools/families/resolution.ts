@@ -23,7 +23,8 @@ import {
 import type { SourceMapping } from "../../types.js";
 import { defined } from "../items.js";
 import { detailSchema, mappingSchema, nonEmptyString, numericInput, targetSchema } from "../schemas.js";
-import { libraryClassRoute } from "./source.js";
+import { dependencyTargetsDisabled } from "../../config.js";
+import { FABRIC_API_DEPENDENCY, libraryClassRoute } from "./source.js";
 import type {
   CatalogNextAction,
   CatalogServices,
@@ -455,6 +456,42 @@ function readsArtifact(suggestion: ServiceSuggestedCall, artifactId: string): bo
   return params.artifactId === artifactId || (params.target?.kind === "artifact" && params.target.artifactId === artifactId);
 }
 
+/**
+ * True when the service searched the nested class inventories of the
+ * artifact: a Jar-in-Jar shell with a binary jar and a non-empty inventory,
+ * the conditions under which `findClassIncludingNested` reads them.
+ */
+function searchedBundledInventories(target: ResolvedCatalogTarget): boolean {
+  const facts = target.resolved ?? target.stored;
+  return facts !== undefined &&
+    facts.qualityFlags.includes("shell-jar") &&
+    Boolean(facts.binaryJarPath) &&
+    (facts.provenance?.nestedJars?.length ?? 0) > 0;
+}
+
+/** Whether the artifact is the Fabric API umbrella, by its Maven coordinate. */
+function isFabricApiUmbrellaArtifact(target: ResolvedCatalogTarget): boolean {
+  const facts = target.resolved ?? target.stored;
+  const coordinate = facts?.coordinate ?? facts?.provenance?.resolvedFrom?.coordinate;
+  const [group, name] = (coordinate ?? "").split(":").map((part) => part.trim());
+  return group === FABRIC_API_DEPENDENCY.group && name === FABRIC_API_DEPENDENCY.name;
+}
+
+/**
+ * The template for a miss in the Fabric API umbrella: the same search on the
+ * owning module's own target, a `dependency` target or, where dependency
+ * targets are disabled, a Maven `coordinate`.
+ */
+function fabricModuleRoute(): { target: Record<string, string>; reason: string } {
+  const { group } = FABRIC_API_DEPENDENCY;
+  return {
+    target: dependencyTargetsDisabled()
+      ? { kind: "coordinate", coordinate: `${group}:<fabric-module>:<module-version>` }
+      : { kind: "dependency", group, name: "<fabric-module>", dependencyVersion: "<module-version>" },
+    reason: "Replace <fabric-module> and <module-version> with the module that supplies the class and its version."
+  };
+}
+
 /** `count` counts every candidate seen, including those beyond `limit`. */
 function classStatus(count: number): CatalogStatus {
   if (count === 0) return "not_found";
@@ -548,6 +585,29 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
       });
       // The class is not in this artifact, so the service's advice to read it there is a dead end.
       serviceSuggestedCalls = serviceSuggestedCalls.filter((suggestion) => !readsArtifact(suggestion, target.artifactId));
+    }
+
+    // A shell's own index holds none of its bundled classes, so a miss after
+    // searching the bundled jars shows only that those jars lack the class.
+    if (library === undefined && classes.length === 0 && candidateCount === 0 && searchedBundledInventories(target)) {
+      warnings.push({
+        code: "bundled-modules-only",
+        severity: "info",
+        message:
+          "This artifact is a Jar-in-Jar shell: the search covered the class inventories of the bundled jars it could read " +
+          `and found no class named "${input.className}". ` +
+          "A class of a module that ships outside this artifact has to be searched through that module's own target."
+      });
+      // Only the Fabric API umbrella names its modules' target; no other shell does.
+      if (isFabricApiUmbrellaArtifact(target)) {
+        const route = fabricModuleRoute();
+        nextActions.push({
+          tool: "class-find",
+          params: { target: route.target, className: input.className, limit: input.limit },
+          reason: route.reason,
+          template: true
+        });
+      }
     }
 
     const truncation: CatalogTruncation[] = cut ? [{ field: "classes", limitedBy: "limit" }] : [];
