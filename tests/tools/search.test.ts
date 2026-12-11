@@ -1806,6 +1806,96 @@ test("source-search rejects an overlong regex before resolving the target and ke
   assert.match(envelope.error!.hints![0]!, /Include a declaration modifier such as `public` only when filtering by it/);
 });
 
+test("an invalid regex names the engine's reason and says how to match its characters literally", async () => {
+  const target = artifactTarget("no-such-artifact");
+  for (const query of [
+    "registerForBlockSoundSet(|> CHAIN = ",
+    "BlockSoundSets.STONE|ResourceKey<BlockSoundSet> soundType|Properties sound(|getSounds("
+  ]) {
+    const { envelope, isError } = await search({ target, query, intent: "text", match: "regex" });
+    assert.equal(isError, true, query);
+    assert.equal(envelope.error?.code, "ERR_INVALID_INPUT", query);
+    assert.equal(envelope.error?.detail, "Invalid regex query: Unterminated group.", query);
+    assert.equal(envelope.error?.context?.reason, undefined, "the engine's reason stays out of context");
+    assert.equal(envelope.error?.hints?.length, 1, query);
+    const [hint] = envelope.error!.hints!;
+    assert.match(hint!, /backslash/, query);
+    assert.ok(hint!.includes("`(`, `)`, `[`, `{`, `.`, `*`, `+`, `?` and `|`"), hint);
+    assert.ok(hint!.includes('match: "contains"'), `the hint offers a search of the query as written: ${hint}`);
+    assert.match(hint!, /Regular expressions ignore case and have no implicit anchors\./, query);
+    assert.doesNotMatch(hint!, /[Ii]nline flags/, `${query}: no inline flag in the query`);
+  }
+});
+
+test("an invalid regex with an inline flag group says that inline flags are unsupported and case is already ignored", async () => {
+  const { envelope } = await search({
+    target: artifactTarget("no-such-artifact"),
+    query: "(?i)freez|frozen",
+    intent: "text",
+    match: "regex"
+  });
+  assert.equal(envelope.error?.code, "ERR_INVALID_INPUT");
+  assert.match(envelope.error?.detail ?? "", /^Invalid regex query: .+\.$/);
+  const hint = envelope.error?.hints?.join(" ") ?? "";
+  assert.match(hint, /backslash/);
+  assert.match(hint, /Inline flags such as `\(\?i\)` are not supported; matching already ignores case\./);
+});
+
+const LITERAL_MISSING_CLASS_PATH = "net/minecraft/client/renderer/LevelExtractor.java";
+
+/** The reply's `filter_matched_nothing` warning, which must be its only warning of that code. */
+function unmatchedScopeMessage(envelope: Envelope): string {
+  const matching = (envelope.meta.warnings ?? []).filter((warning) => warning.code === "filter_matched_nothing");
+  assert.equal(matching.length, 1, JSON.stringify(envelope.meta.warnings));
+  return matching[0]!.message;
+}
+
+test("a literal .java fileGlob that matches nothing suggests finding the class by its simple name", async () => {
+  const { envelope } = await search({
+    target: artifactTarget(MOJANG_ARTIFACT.artifactId),
+    query: "extract",
+    intent: "text",
+    fileGlob: LITERAL_MISSING_CLASS_PATH
+  });
+  assert.equal(envelope.result!.status, "not_found");
+  const message = unmatchedScopeMessage(envelope);
+  assert.equal(
+    message,
+    `fileGlob "${LITERAL_MISSING_CLASS_PATH}" matches no indexed file path, so no file was searched. ` +
+      "The index holds this artifact's Java source paths only. " +
+      'To find the class in another package, search for its simple name with class-find (className: "LevelExtractor"). ' +
+      'A class of another library or loader API is searched through that library\'s own artifact, for example with target { kind: "dependency", group, name }.'
+  );
+  assert.equal(envelope.meta.nextActions, undefined, "the advice adds no structured next action");
+});
+
+test("a fileGlob with a wildcard or a packagePrefix alone keeps the unmatched-scope warning without the class lookup", async () => {
+  const target = artifactTarget(MOJANG_ARTIFACT.artifactId);
+  const otherLibrary =
+    'A class of another library or loader API is searched through that library\'s own artifact, for example with target { kind: "dependency", group, name }.';
+  const cases: Array<[Record<string, string>, string]> = [
+    [
+      { fileGlob: "**/LevelExtractor.java" },
+      `fileGlob "**/LevelExtractor.java" matches no indexed file path, so no file was searched. ` +
+        `The index holds this artifact's Java source paths only. ${otherLibrary} In fileGlob, * and ? do not match /; ** does.`
+    ],
+    [
+      { fileGlob: "net/minecraft/client/renderer/{LevelExtractor,Other}.java" },
+      `fileGlob "net/minecraft/client/renderer/{LevelExtractor,Other}.java" matches no indexed file path, so no file was searched. ` +
+        `The index holds this artifact's Java source paths only. ${otherLibrary}`
+    ],
+    [
+      { packagePrefix: "net.minecraft.client.renderer" },
+      `packagePrefix "net.minecraft.client.renderer" matches no indexed file path, so no file was searched. ` +
+        `The index holds this artifact's Java source paths only. ${otherLibrary}`
+    ]
+  ];
+  for (const [scope, expected] of cases) {
+    const { envelope } = await search({ target, query: "extract", intent: "text", ...scope });
+    assert.equal(unmatchedScopeMessage(envelope), expected, JSON.stringify(scope));
+  }
+});
+
 /** Runs `body` with the regex budget of each new search call lowered to REGEX_TEST_BUDGET_MS. */
 async function withTestRegexBudget<T>(body: () => Promise<T>): Promise<T> {
   const saved = regexBudgetDefaults.totalMs;

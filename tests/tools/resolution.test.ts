@@ -447,6 +447,71 @@ test("a dependency target reads its version from target.projectPath or takes dep
   assert.deepEqual(unsafe.envelope.error?.fieldErrors?.map((entry) => entry.path), ["target.dependencyVersion"]);
 });
 
+const PROJECT_VERSION_HINT_OPENING = "If you want the version this project uses, omit dependencyVersion";
+const PROJECT_VERSION_HINT_CLOSING =
+  ": the version is then read from the project. A library module can have its own version, different from its umbrella artifact's.";
+
+test("a dependency version the caller wrote that is not found says how to use the project's version", async () => {
+  const withoutProject = await catalog("class-find", {
+    target: { kind: "dependency", group: "com.example", name: "dep-lib", dependencyVersion: "9.9.9" },
+    className: "DepWidget"
+  });
+  assert.equal(withoutProject.envelope.error?.code, "ERR_SOURCE_NOT_FOUND", JSON.stringify(withoutProject.envelope));
+  assert.ok(
+    withoutProject.envelope.error!.hints!.join(" ").endsWith(
+      `${PROJECT_VERSION_HINT_OPENING} and pass projectPath${PROJECT_VERSION_HINT_CLOSING}`
+    ),
+    JSON.stringify(withoutProject.envelope.error)
+  );
+
+  const withProject = await catalog("class-find", {
+    target: { kind: "dependency", group: "com.example", name: "dep-lib", dependencyVersion: "9.9.9", projectPath: dependencyProject },
+    className: "DepWidget"
+  });
+  assert.equal(withProject.envelope.error?.code, "ERR_SOURCE_NOT_FOUND", JSON.stringify(withProject.envelope));
+  const hint = withProject.envelope.error!.hints!.join(" ");
+  assert.ok(hint.endsWith(`${PROJECT_VERSION_HINT_OPENING}${PROJECT_VERSION_HINT_CLOSING}`), hint);
+  assert.doesNotMatch(hint, /pass projectPath/, "the target already carries projectPath");
+});
+
+test("the project-version hint follows an existing hint and is left out for other targets and errors", async () => {
+  const notFound = (nextAction?: string) =>
+    createError({
+      code: ERROR_CODES.SOURCE_NOT_FOUND,
+      message: 'No source or binary artifact was found for "com.example:dep-lib:9.9.9".',
+      details: { coordinate: "com.example:dep-lib:9.9.9", ...(nextAction !== undefined ? { nextAction } : {}) }
+    });
+  const failingWith = (error: Error) =>
+    injectedRuntime({
+      resolveArtifact: async () => {
+        throw error;
+      }
+    } as unknown as CatalogServices);
+  const errorOf = async (target: Record<string, unknown>, error: Error) =>
+    ((await runCatalogTool(specOf("class-find"), { target, className: "DepWidget" }, failingWith(error))).structuredContent as Envelope)
+      .error!;
+  const explicit = { kind: "dependency", group: "com.example", name: "dep-lib", dependencyVersion: "9.9.9" };
+
+  const kept = await errorOf(explicit, notFound("Check the repository configuration."));
+  assert.deepEqual(kept.hints, [
+    `Check the repository configuration. ${PROJECT_VERSION_HINT_OPENING} and pass projectPath${PROJECT_VERSION_HINT_CLOSING}`
+  ]);
+
+  const fromProject = await errorOf({ kind: "dependency", group: "com.example", name: "dep-lib", projectPath: "/project" }, notFound());
+  assert.equal(fromProject.code, "ERR_SOURCE_NOT_FOUND");
+  assert.equal(fromProject.hints, undefined, "no version was written, so the version already came from the project");
+
+  const coordinate = await errorOf({ kind: "coordinate", coordinate: "com.example:dep-lib:9.9.9" }, notFound());
+  assert.equal(coordinate.hints, undefined, "a coordinate target has no dependencyVersion to omit");
+
+  const unstable = await errorOf(
+    explicit,
+    createError({ code: ERROR_CODES.REPO_FETCH_FAILED, message: "No source or binary artifact was found due to unstable repository responses." })
+  );
+  assert.equal(unstable.code, "ERR_REPO_FETCH_FAILED");
+  assert.equal(unstable.hints, undefined, "a repository failure does not show that the version is wrong");
+});
+
 test("a strict version request fails like resolve-artifact and offers the non-strict artifact-resolve call", async () => {
   const request = {
     target: { kind: "version", version: APPROX_VERSION, projectPath: approxProject },

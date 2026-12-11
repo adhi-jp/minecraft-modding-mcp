@@ -7,6 +7,13 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed
+
+- A `source-search` regular expression that does not compile now fails with the reason in `detail`, such as `Invalid regex query: Unterminated group.`, and a hint: put a backslash before each character that should match literally, such as `(`, `[` or `|`, or search the query as written with `match: "contains"`. When the query holds an inline flag group such as `(?i)`, the hint also says that inline flags are not supported and that matching already ignores case. Before, the error said only `Invalid regex query.` and had no hint.
+- When a `source-search` `fileGlob` is one literal path to a `.java` file and matches no indexed path, its `filter_matched_nothing` warning now also says to find a class in another package by its simple name with `class-find`, such as `className: "LevelExtractor"` for `net/minecraft/client/renderer/LevelExtractor.java`. Before, the warning only pointed to other libraries' artifacts, although the class usually sits in another package of the same artifact.
+- A call whose `dependency` target gives `dependencyVersion` and finds no artifact for it (`ERR_SOURCE_NOT_FOUND`) now ends its `error.hints` with a sentence saying to omit `dependencyVersion`, and to pass `projectPath` when the target has none, so that the version this project uses is read from it: a library module, such as a Fabric API module, can have its own version, different from its umbrella artifact's. Before, the error had no hint about this.
+- The bundled `minecraft-mod-development` skill no longer says to take a Fabric API module's version from the installed Fabric API. It now says that a module's version is not the `fabric-api` umbrella's version, and to omit `dependencyVersion` and pass `projectPath` to use the installed one.
+
 ### Fixed
 
 - The check that Java is installed, which runs before a jar is decompiled or remapped, now waits up to 10 seconds for `java -version` and tries once more when that time runs out. Before, it waited 2 seconds, once, so on a busy machine a slow Java start failed the call with `ERR_JAVA_UNAVAILABLE` ("java was not available within timeout.") although Java was installed; a later call could succeed. A missing `java` command and a `java -version` that exits with an error are still reported at once. When Java never answers, the error now comes after about 20 seconds instead of 2.

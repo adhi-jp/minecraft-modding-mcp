@@ -336,13 +336,33 @@ function describeStoredArtifact(row: ArtifactRow, mappingApplied: SourceMapping 
 /**
  * Runs a resolver call for `target`, reporting the resolver's field errors
  * under the catalog's names: for a `dependency` target, the version the
- * resolver calls `target.version` is `target.dependencyVersion`.
+ * resolver calls `target.version` is `target.dependencyVersion`. A
+ * `dependency` target whose written `dependencyVersion` is not found also
+ * gets a hint on reading the version from the project instead.
  */
 export async function withCatalogFieldPaths<T>(target: CatalogTarget, run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (caughtError) {
     if (target.kind !== "dependency" || !isAppError(caughtError)) throw caughtError;
+    if (caughtError.code === ERROR_CODES.SOURCE_NOT_FOUND && target.dependencyVersion !== undefined) {
+      // A caller often writes the version of a related artifact, such as the
+      // umbrella that bundles a module, while the project already pins the
+      // module's own version. `nextAction` is the only detail that becomes a hint.
+      const projectVersionHint =
+        "If you want the version this project uses, omit dependencyVersion" +
+        (target.projectPath === undefined ? " and pass projectPath" : "") +
+        ": the version is then read from the project. A library module can have its own version, different from its umbrella artifact's.";
+      const existing = caughtError.details?.nextAction;
+      throw createError({
+        code: caughtError.code,
+        message: caughtError.message,
+        details: {
+          ...caughtError.details,
+          nextAction: typeof existing === "string" && existing.trim() ? `${existing.trim()} ${projectVersionHint}` : projectVersionHint
+        }
+      });
+    }
     const fieldErrors = caughtError.details?.fieldErrors;
     if (!Array.isArray(fieldErrors)) throw caughtError;
     let renamed = false;

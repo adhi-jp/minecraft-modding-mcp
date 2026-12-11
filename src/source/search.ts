@@ -344,6 +344,12 @@ function toLower(value: string): string {
   return value.toLocaleLowerCase();
 }
 
+/**
+ * An inline flag group such as `(?i)` or `(?i:`. JavaScript rejects the
+ * `(?i)` form, and a search needs no case flag since it already ignores case.
+ */
+const INLINE_FLAG_GROUP = /\(\?-?[A-Za-z]+(?:-[A-Za-z]+)?[):]/;
+
 export function compileSearchRegex(query: string, intent: SearchIntent): RegExp {
   if (query.length > MAX_REGEX_QUERY_LENGTH) {
     throw createError({
@@ -360,13 +366,29 @@ export function compileSearchRegex(query: string, intent: SearchIntent): RegExp 
       }
     });
   }
+  const flags = "i";
   try {
-    return new RegExp(query, "i");
-  } catch {
+    return new RegExp(query, flags);
+  } catch (caught) {
+    // The engine writes `Invalid regular expression: /<pattern>/<flags>: <reason>`;
+    // the reason is cut after the known prefix, since the pattern may hold ": ".
+    const enginePrefix = `Invalid regular expression: /${query}/${flags}: `;
+    const engineMessage = caught instanceof Error ? caught.message : "";
+    const reason = engineMessage.startsWith(enginePrefix) ? engineMessage.slice(enginePrefix.length).trim() : "";
     throw createError({
       code: ERROR_CODES.INVALID_INPUT,
-      message: "Invalid regex query.",
-      details: { query }
+      message: reason ? `Invalid regex query: ${reason.replace(/\.$/, "")}.` : "Invalid regex query.",
+      details: {
+        query,
+        nextAction:
+          "Put a backslash before each character with a regex meaning that should match literally, " +
+          "such as `(`, `)`, `[`, `{`, `.`, `*`, `+`, `?` and `|`, " +
+          'or search the query as written with match: "contains" in place of "regex". ' +
+          "Regular expressions ignore case and have no implicit anchors." +
+          (INLINE_FLAG_GROUP.test(query)
+            ? " Inline flags such as `(?i)` are not supported; matching already ignores case."
+            : "")
+      }
     });
   }
 }
@@ -1205,7 +1227,15 @@ function unmatchedScopeWarning(scope: PathScope, hasBackingJar: boolean): string
     ? " In fileGlob, * and ? do not match /; ** does."
     : "";
   if (!scope.fileGlob || !isResourceShapedGlob(normalizePathStyle(scope.fileGlob))) {
-    return `${subject} matches no indexed file path, so no file was searched. The index holds this artifact's Java source paths only. A class of another library or loader API is searched through that library's own artifact, for example with target { kind: "dependency", group, name }.${wildcardNote}`;
+    // A literal path to one class file usually misses because the class sits in
+    // another package of this same artifact, which a lookup by simple name finds.
+    const literalClassFile = scope.fileGlob !== undefined && !/[*?[\]{}]/.test(scope.fileGlob)
+      ? /(?:^|\/)([^/]+)\.java$/i.exec(normalizePathStyle(scope.fileGlob))?.[1]
+      : undefined;
+    const classLookupNote = literalClassFile
+      ? ` To find the class in another package, search for its simple name with find-class (className: "${literalClassFile}").`
+      : "";
+    return `${subject} matches no indexed file path, so no file was searched. The index holds this artifact's Java source paths only.${classLookupNote} A class of another library or loader API is searched through that library's own artifact, for example with target { kind: "dependency", group, name }.${wildcardNote}`;
   }
   return `${subject} matches no indexed file path, so no file was searched. Indexed artifacts currently include Java source only; non-Java resources are not indexed.${backingJarNote}${wildcardNote}`;
 }

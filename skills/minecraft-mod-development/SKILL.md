@@ -156,7 +156,9 @@ entries instead of repeated single calls.
   a `dependency` target with `projectPath` can resolve the umbrella. If a
   source read or export sets `allowDecompile: false`, use the module that
   supplies the class and its sources jar. The template needs the module's
-  name and version from the installed Fabric API.
+  own name and version. A module's version is not the `fabric-api`
+  umbrella's version, so omit `dependencyVersion` and pass `projectPath` to
+  use the installed one.
 - **Fabric API ships its modules as jars nested in the `fabric-api` umbrella
   jar.** A per-module `dependency` target (`name: "fabric-menu-api-v1"`) that
   gives only `projectPath` resolves only when that module's version is found
