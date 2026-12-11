@@ -1351,3 +1351,34 @@ test("the templates for non-static private members keep the instance form", asyn
   });
   assert.equal(setter.accessorAdvice?.exampleSnippet, '@Accessor("counter")\nvoid setCounter(<type> value);');
 });
+
+test("a mixin member name prefixed with a mod id and $ follows the accessor and invoker conventions of the rest", async () => {
+  const fieldService = new VerifyMixinTargetService(buildDeps({ fields: [member("active", "Z", ACC_PRIVATE, false)] }));
+  const methodService = new VerifyMixinTargetService(buildDeps({ methods: [member("tick", "()V", ACC_PRIVATE, false)] }));
+  const advice = async (service: VerifyMixinTargetService, kind: "field" | "method", name: string, mixinMemberName: string) => {
+    const result = await service.execute({ ...baseInput, member: { kind, name }, mixinMemberName });
+    return [result.accessorAdvice?.suggestedAnnotation, result.accessorAdvice?.exampleSnippet];
+  };
+
+  // The snippet keeps the declared name and takes its getter, setter or invoker form from the rest.
+  assert.deepEqual(await advice(fieldService, "field", "active", "examplemod$isActive"), [
+    "@Accessor",
+    '@Accessor("active")\n<returnType> examplemod$isActive();'
+  ]);
+  assert.deepEqual(await advice(fieldService, "field", "active", "examplemod$setActive"), [
+    "@Accessor",
+    '@Accessor("active")\nvoid examplemod$setActive(<type> value);'
+  ]);
+  assert.deepEqual(await advice(methodService, "method", "tick", "examplemod$invokeTick"), [
+    "@Invoker",
+    '@Invoker("tick")\n<returnType> examplemod$invokeTick(<params>);'
+  ]);
+  // A name that follows no convention after its prefix stays a @Shadow.
+  assert.deepEqual(await advice(fieldService, "field", "active", "examplemod$active"), [
+    "@Shadow",
+    "@Shadow\nprivate <type> active;"
+  ]);
+  // A visible target still needs no accessor or invoker, whatever the name.
+  const visible = new VerifyMixinTargetService(buildDeps({ methods: [member("tick", "()V", ACC_PUBLIC, false)] }));
+  assert.equal((await advice(visible, "method", "tick", "examplemod$invokeTick"))[0], "@Inject-only");
+});

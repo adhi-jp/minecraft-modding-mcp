@@ -117,6 +117,13 @@ export type VerifyMixinTargetDeps = {
 
 const ACCESSOR_NAME_RE = /^(get|set|is)([A-Z]\w*)$/;
 const INVOKER_NAME_RE = /^(invoke|call)([A-Z]\w*)$/;
+// One leading `<identifier>$`, such as a mod id that keeps the member's name unique.
+const MEMBER_NAME_PREFIX_RE = /^[A-Za-z_]\w*\$/;
+
+/** The part of a mixin member name the accessor and invoker conventions apply to. */
+function conventionName(mixinMemberName: string): string {
+  return mixinMemberName.replace(MEMBER_NAME_PREFIX_RE, "");
+}
 
 function decodeAccessFlags(flags: number | undefined, kind: "method" | "field"): string[] {
   const labels: string[] = [];
@@ -165,7 +172,7 @@ function buildExampleSnippet(
   }
   if (annotation === "@Accessor") {
     const accessorName = mixinMemberName ?? `get${targetName.charAt(0).toUpperCase()}${targetName.slice(1)}`;
-    const isSetter = mixinMemberName !== undefined && /^set[A-Z]/.test(mixinMemberName);
+    const isSetter = mixinMemberName !== undefined && /^set[A-Z]/.test(conventionName(mixinMemberName));
     if (isSetter) {
       return isStatic
         ? `@Accessor("${targetName}")\nstatic void ${accessorName}(<type> value) {\n    throw new AssertionError();\n}`
@@ -204,14 +211,14 @@ function inferAnnotation(
     };
   }
   if (mixinMemberName) {
-    if (member.kind === "field" && ACCESSOR_NAME_RE.test(mixinMemberName)) {
+    if (member.kind === "field" && ACCESSOR_NAME_RE.test(conventionName(mixinMemberName))) {
       return {
         suggestedAnnotation: "@Accessor",
         reasoning: `mixin member "${mixinMemberName}" follows the get/set/is convention — inferred field "${member.name}" via prefix removal.`,
         exampleSnippet: buildExampleSnippet("@Accessor", member, match, mixinMemberName)
       };
     }
-    if (member.kind === "method" && INVOKER_NAME_RE.test(mixinMemberName)) {
+    if (member.kind === "method" && INVOKER_NAME_RE.test(conventionName(mixinMemberName))) {
       return {
         suggestedAnnotation: "@Invoker",
         reasoning: `mixin member "${mixinMemberName}" follows the invoke/call convention — inferred method "${member.name}" via prefix removal.`,
