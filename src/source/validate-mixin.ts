@@ -47,7 +47,6 @@ import {
   checkContainedProjectFile,
   isInsideDirectory,
   normalizePathStyle,
-  pathExists,
   readContainedProjectFile
 } from "./shared-utils.js";
 /* remapSignatureMembers reached via svc.remapSignatureMembers so tests can monkey-patch */
@@ -896,7 +895,7 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
     // any path (dots become separators, so a leading `..` makes it absolute).
     // With a project to hold them to, a path outside it is never probed.
     const confineTo = input.projectPath;
-    const mayProbe = (path: string): boolean => confineTo === undefined || isInsideDirectory(confineTo, path);
+    const projectBoundary = confineTo === undefined ? undefined : await configSourceRoot(confineTo, undefined);
     // Without one, each source is held to the root it is looked up under, and a root
     // the server inferred to the directory it was inferred from.
     const confinedRoots = new Map<string, Promise<ConfigSourceRoot>>();
@@ -910,10 +909,7 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
       return pending;
     };
     const lookUp = async (lookupRoot: ConfigLookupRoot, sourcePath: string): Promise<ConfigEntryLookup> => {
-      if (confineTo === undefined) {
-        return lookUpInSourceRoot(await confinedRoot(lookupRoot), sourcePath);
-      }
-      return mayProbe(sourcePath) && await pathExists(sourcePath) ? "found" : "missing";
+      return lookUpInSourceRoot(projectBoundary ?? await confinedRoot(lookupRoot), sourcePath);
     };
 
     // The first path refused for each class while the common roots are detected. A root
@@ -955,36 +951,33 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
     const ownSourceRoot = input.sourceRoots && input.sourceRoots.length > 0
       ? undefined
       : configOwnSourceRoot(resolvedConfigPath);
-    const lookupRoots = ownSourceRoot === undefined
-      ? sourceRootCandidates
-      : [{ root: ownSourceRoot, anchor: dirname(ownSourceRoot) }, ...sourceRootCandidates];
+    const ownRoot = ownSourceRoot === undefined ? undefined : { root: ownSourceRoot, anchor: dirname(ownSourceRoot) };
 
     for (const cls of classNames) {
-      // The entry's own file wins; a `$`-qualified entry without one is a nested class
-      // validated inside its outer file. An entry found nowhere keeps its own path, or
-      // the first path that was refused, so that its read says why.
       const candidates = configEntrySourceCandidates(pkg, cls);
-      let resolved: LocatedConfigSource | undefined;
       let refused: LocatedConfigSource | undefined;
-      for (const candidate of candidates) {
-        for (const lookupRoot of lookupRoots) {
-          const sourcePath = resolvePath(projectBase, lookupRoot.root, candidate.relativePath);
-          const lookup = await lookUp(lookupRoot, sourcePath);
-          if (lookup === "found") {
-            resolved = { sourcePath, nestedClassPath: candidate.nestedClassPath, lookupRoot };
-            break;
-          }
-          if (lookup === "refused") {
-            refused ??= { sourcePath, nestedClassPath: candidate.nestedClassPath, lookupRoot };
+      // Try both spellings in the config's own source set first. Across the
+      // remaining roots the entry's own file still wins over an enclosing file.
+      const findSource = async (roots: ConfigLookupRoot[]): Promise<LocatedConfigSource | undefined> => {
+        for (const candidate of candidates) {
+          for (const lookupRoot of roots) {
+            const sourcePath = resolvePath(projectBase, lookupRoot.root, candidate.relativePath);
+            const lookup = await lookUp(lookupRoot, sourcePath);
+            if (lookup === "found") {
+              return { sourcePath, nestedClassPath: candidate.nestedClassPath, lookupRoot };
+            }
+            if (lookup === "refused") {
+              refused ??= { sourcePath, nestedClassPath: candidate.nestedClassPath, lookupRoot };
+            }
           }
         }
-        if (resolved) {
-          break;
-        }
-      }
+        return undefined;
+      };
+      const fallbackRoot = ownRoot ?? sourceRootCandidates[0];
+      const resolved = (ownRoot && await findSource([ownRoot])) ?? await findSource(sourceRootCandidates);
       const located = resolved ?? refused ?? refusedWhileDetecting.get(cls) ?? {
-        sourcePath: resolvePath(projectBase, sourceRootCandidates[0].root, candidates[0].relativePath),
-        lookupRoot: sourceRootCandidates[0]
+        sourcePath: resolvePath(projectBase, fallbackRoot.root, candidates[0].relativePath),
+        lookupRoot: fallbackRoot
       };
       results.push({
         sourcePath: located.sourcePath,

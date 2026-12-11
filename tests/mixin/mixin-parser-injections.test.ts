@@ -173,6 +173,50 @@ public abstract class PlayerMixin {
   );
 });
 
+test("parseMixinSource reads annotated and wrapped literal selector constants", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  @Unique private static final String TICK = "tick";
+  @Unique @SuppressWarnings(")") private static final String JUMP =
+      "jump(I)V";
+  private static
+      final String RENDER
+      = "render"
+      ;
+
+  @Inject(method = {TICK, JUMP, RENDER}, at = @At("HEAD"))
+  private void onMethods(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.injections.map((entry) => entry.method), ["tick", "jump(I)V", "render"]);
+  assert.deepEqual(result.parseWarnings, []);
+});
+
+test("parseMixinSource leaves escaped and text-block selector constants unread", () => {
+  const source = String.raw`
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String ESCAPED = "ti\143k";
+  private static final String TEXT_BLOCK = """
+      tick
+      """;
+
+  @Inject(method = {ESCAPED, TEXT_BLOCK, "jump"}, at = @At("HEAD"))
+  private void onMethods(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.injections.map((entry) => entry.method), ["jump"]);
+  assert.deepEqual(result.parseWarnings, [
+    "Line 9: @Inject could not parse method array element (not a string literal).",
+    "Line 9: @Inject could not parse method array element (not a string literal)."
+  ]);
+});
+
 test("parseMixinSource leaves a method selector unread unless a same-file constant names one string literal", () => {
   const source = `
 @Mixin(PlayerEntity.class)

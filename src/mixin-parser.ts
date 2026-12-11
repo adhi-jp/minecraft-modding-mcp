@@ -110,17 +110,15 @@ const MIXIN_TARGETS_STRING_ITEM_RE = /"([^"]+)"/g;
 // Injection annotations: @Inject, @Redirect, @ModifyArg, @ModifyArgs, @ModifyVariable, @ModifyConstant
 // Also MixinExtras: @ModifyExpressionValue, @ModifyReceiver, @ModifyReturnValue, @WrapOperation,
 // @WrapWithCondition, @WrapMethod. Each names its target methods in `method`, as @Inject does.
-// Matched at an annotation boundary found by annotationStarts(), so an annotation that is
+// Matched at an annotation boundary found by scanLineAnnotations(), so an annotation that is
 // not the first token on its line is still recognised.
 const INJECTION_ANNOTATION_RE =
   /^@(Inject|Redirect|ModifyArgs|ModifyArg|ModifyVariable|ModifyConstant|ModifyExpressionValue|ModifyReceiver|WrapOperation|WrapWithCondition|WrapMethod|ModifyReturnValue)\s*\(/;
 
-// The start of a `static final String NAME = "literal";` field, up to the literal's opening
-// quote, matched once from the start of a literal-blanked line; the modifiers are checked
-// separately. The modifier words and their separating spaces never overlap, so a failed
-// match gives back each word once: the work stays linear in the line's length.
-const STRING_CONSTANT_START_RE =
-  /^\s*((?:(?:public|protected|private|static|final)\s+)+)String\s+([\w$]+)\s*=\s*"/;
+// A selector field can have static, final and one access modifier. Bound the modifier
+// count so each token can be scanned only a few times even when declarations wrap.
+const STRING_CONSTANT_RE =
+  /((?:(?:public|protected|private|static|final)\s+){2,3})String\s+([\w$]+)\s*=\s*"([^"\\\r\n]+)"\s*;/y;
 
 // @Shadow field / method
 const SHADOW_ANNOTATION_RE = /^@Shadow\b/;
@@ -464,13 +462,11 @@ function skipAnnotationArgs(line: string, open: number): number {
 }
 
 /**
- * Offsets of the annotations that open `line`: `@Final @Shadow private int foo;` yields the
- * offsets of `@Final` and `@Shadow`. Argument lists are skipped as a unit, so an annotation
- * name inside a string argument is never reported and nested parentheses do not end the scan
- * early. The scan is line-local: a leading annotation whose argument list does not close on
- * this line ends it, and the annotations behind it are simply not offered.
+ * Offsets of the annotations that open `line` and of the declaration that follows them.
+ * Argument lists are skipped as a unit, including nested parentheses and literals. When
+ * an argument list does not close on this line there is no declaration offset.
  */
-function annotationStarts(line: string): number[] {
+function scanLineAnnotations(line: string): { starts: number[]; declarationOffset?: number } {
   const starts: number[] = [];
   let i = 0;
   while (i < line.length && /\s/.test(line[i])) {
@@ -489,7 +485,7 @@ function annotationStarts(line: string): number[] {
     if (line[next] === "(") {
       const close = skipAnnotationArgs(line, next);
       if (close < 0) {
-        return starts;
+        return { starts };
       }
       next = close;
       while (next < line.length && /\s/.test(line[next])) {
@@ -498,7 +494,7 @@ function annotationStarts(line: string): number[] {
     }
     i = next;
   }
-  return starts;
+  return { starts, declarationOffset: i };
 }
 
 /**
@@ -511,7 +507,7 @@ function matchLineAnnotation(
   line: string,
   pattern: RegExp
 ): { match: RegExpExecArray; offset: number } | null {
-  for (const offset of annotationStarts(line)) {
+  for (const offset of scanLineAnnotations(line).starts) {
     const match = pattern.exec(line.slice(offset));
     if (match) {
       return { match, offset };
@@ -617,40 +613,39 @@ function readStringValues(
 
 /**
  * The `static final String` fields whose initializer is one string literal, per class body
- * (`lineBodies`, see `memberTypePaths`), by name, with the literal's contents as
- * `exactStringLiteral` gives them. Mixins often name a selector through such a constant. Only
- * a declaration that starts its line directly in a class body counts, and it is read from the
- * literal-blanked `codeLines`, so text inside a literal never declares one; a declaration
- * split across lines is not read. A name declared twice in one body with different values is
- * left out.
+ * (`lineBodies`, see `memberTypePaths`), by name. The declaration starts its line in the body,
+ * optionally after annotations on that line. Whitespace between tokens can include newlines.
+ * Escaped literals stay unread because their Java value may differ from their source text.
+ * Empty literals (including the placeholder for a text block) are unusable as selectors.
  */
 function stringConstants(
+  source: string,
   lines: string[],
-  codeLines: string[],
   lineBodies: ReadonlyArray<readonly string[] | undefined>
 ): Map<readonly string[], Map<string, string>> {
   const constants = new Map<readonly string[], Map<string, string>>();
   const ambiguous = new Map<readonly string[], Set<string>>();
-  codeLines.forEach((code, lineIndex) => {
+  let lineStart = 0;
+  lines.forEach((line, lineIndex) => {
+    const start = lineStart;
+    lineStart += line.length + 1;
     const body = lineBodies[lineIndex];
-    const match = body === undefined ? null : STRING_CONSTANT_START_RE.exec(code);
-    if (!body || !match) {
+    if (body === undefined) {
       return;
     }
-    const modifiers = match[1].split(/\s+/);
-    // Literal contents are blanked in `code`, so the next quote closes the literal.
-    const open = match[0].length - 1;
-    const close = code.indexOf('"', open + 1);
-    if (!modifiers.includes("static") || !modifiers.includes("final") || close < 0 || !/^\s*;/.test(code.slice(close + 1))) {
+    const { declarationOffset } = scanLineAnnotations(line);
+    if (declarationOffset === undefined || declarationOffset === line.length) {
       return;
     }
-    const literal = exactStringLiteral(lines[lineIndex].slice(open, close + 1));
-    if (literal === undefined) {
+    STRING_CONSTANT_RE.lastIndex = start + declarationOffset;
+    const match = STRING_CONSTANT_RE.exec(source);
+    const modifiers = match?.[1].split(/\s+/);
+    if (!match || !modifiers?.includes("static") || !modifiers.includes("final")) {
       return;
     }
+    const [, , name, literal] = match;
     const own = constants.get(body) ?? new Map<string, string>();
     constants.set(body, own);
-    const name = match[2];
     if (own.has(name) && own.get(name) !== literal) {
       ambiguous.set(body, (ambiguous.get(body) ?? new Set<string>()).add(name));
     }
@@ -780,10 +775,11 @@ function innermostMixinIndex(mixins: readonly ParsedMixinClass[], line: number):
 }
 
 export function parseMixinSource(source: string): ParsedMixin {
-  const lines = stripComments(source).split(/\r?\n/);
+  const strippedSource = stripComments(source).replace(/\r\n/g, "\n");
+  const lines = strippedSource.split("\n");
   const codeLines = lines.map(blankLiterals);
   const { paths: typePaths, lineBodies } = memberTypePaths(codeLines);
-  const constants = stringConstants(lines, codeLines, lineBodies);
+  const constants = stringConstants(strippedSource, lines, lineBodies);
   const parseWarnings: string[] = [];
   const targets: ParsedMixinTarget[] = [];
   const mixins: ParsedMixinClass[] = [];

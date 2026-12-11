@@ -1,8 +1,10 @@
 import { performance } from "node:perf_hooks";
 
+import { ERROR_CODES, isAppError } from "../../../errors.js";
 import type { ParsedMixinTarget } from "../../../mixin-parser.js";
 import type { FindMappingOutput as MappingFindMappingOutput } from "../../../mapping-service.js";
 import type { TargetOutcome as MixinTargetOutcome } from "../../../mixin-validator.js";
+import { isOutsideMinecraftNamespace, qualifiedTargetName } from "../../../mixin/parsed-validator.js";
 import type { SourceService } from "../../../source-service.js";
 import type { MappingSourcePriority, SourceMapping } from "../../../types.js";
 import { isUnobfuscatedIdentityPair } from "../../lifecycle/mapping-helpers.js";
@@ -82,32 +84,14 @@ async function processSingleMixinTarget(
   if (ctx.testHooks?.beforeTargetIter) {
     await ctx.testHooks.beforeTargetIter(targetIndex);
   }
-  let resolvedClassName = target.className;
-  if (!resolvedClassName.includes(".")) {
-    const fqcn = ctx.parsed.imports.get(resolvedClassName);
-    if (fqcn) {
-      resolvedClassName = fqcn;
-    }
-  } else {
-    const segments = resolvedClassName.split(".");
-    const firstSegment = segments[0];
-    if (firstSegment && /^[A-Z]/.test(firstSegment)) {
-      const outerFqcn = ctx.parsed.imports.get(firstSegment);
-      if (outerFqcn) {
-        resolvedClassName = outerFqcn + "$" + segments.slice(1).join("$");
-      }
-    }
-  }
-
+  const qualified = qualifiedTargetName(target.className, ctx.parsed.imports);
+  const resolvedClassName = qualified ?? target.className;
   let obfuscatedName = resolvedClassName;
 
-  // On a 26.1+ runtime mojang and the as-shipped names are the same names and
-  // the mapping graph between them is empty, so a class translation can only
-  // miss and report a tool issue for a lookup that is the identity.
-  if (
-    ctx.requestedMapping !== ctx.signatureLookupMapping &&
-    !isUnobfuscatedIdentityPair(ctx.version, ctx.requestedMapping, ctx.signatureLookupMapping)
-  ) {
+  // On a 26.1+ runtime Mojang and the as-shipped names are the same names.
+  const needsTranslation = ctx.requestedMapping !== ctx.signatureLookupMapping &&
+    !isUnobfuscatedIdentityPair(ctx.version, ctx.requestedMapping, ctx.signatureLookupMapping);
+  if (needsTranslation) {
     try {
       const mapped = await findValidateMixinClassMapping(svc, {
         version: ctx.version,
@@ -123,11 +107,18 @@ async function processSingleMixinTarget(
         obfuscatedName = mapped.resolvedSymbol.name;
         ctx.resolutionTrace?.push({ target: target.className, step: "mapping", input: resolvedClassName, output: obfuscatedName, success: true });
       } else {
-        ctx.warnings.push(
-          `Could not map class "${resolvedClassName}" from ${ctx.requestedMapping} to ${ctx.signatureLookupMapping}; using "${obfuscatedName}" for lookup.`
-        );
-        ctx.mappingFailedTargets.add(target.className);
-        ctx.resolutionTrace?.push({ target: target.className, step: "mapping", input: resolvedClassName, output: obfuscatedName, success: false, detail: "No mapping found" });
+        // The absence of an external class from the graph is expected. An ambiguous
+        // or unavailable lookup can still be a mapping problem for that class.
+        if (mapped.status !== "not_found" || !isOutsideMinecraftNamespace(qualified)) {
+          ctx.warnings.push(
+            `Could not map class "${resolvedClassName}" from ${ctx.requestedMapping} to ${ctx.signatureLookupMapping}; using "${obfuscatedName}" for lookup.`
+          );
+          ctx.mappingFailedTargets.add(target.className);
+        }
+        ctx.resolutionTrace?.push({
+          target: target.className, step: "mapping", input: resolvedClassName,
+          output: obfuscatedName, success: false, detail: mapped.status
+        });
       }
     } catch (mapErr) {
       ctx.warnings.push(
@@ -217,8 +208,14 @@ async function processSingleMixinTarget(
       fields
     });
   } catch (sigErr) {
+    const classMissing = isAppError(sigErr) && sigErr.code === ERROR_CODES.CLASS_NOT_FOUND &&
+      sigErr.details?.classEntry === "absent";
     ctx.warnings.push(`Could not load signature for class "${resolvedClassName}" (obfuscated: "${obfuscatedName}").`);
-    ctx.resolutionTrace?.push({ target: target.className, step: "signature", input: obfuscatedName, output: "CLASS_NOT_FOUND", success: false, detail: sigErr instanceof Error ? sigErr.message : String(sigErr) });
+    ctx.resolutionTrace?.push({
+      target: target.className, step: "signature", input: obfuscatedName,
+      output: classMissing ? "CLASS_NOT_FOUND" : "unavailable",
+      success: false, detail: sigErr instanceof Error ? sigErr.message : String(sigErr)
+    });
 
     try {
       const existenceCheck = await svc.mappingService.checkSymbolExists({
@@ -226,11 +223,23 @@ async function processSingleMixinTarget(
         sourceMapping: ctx.requestedMapping, nameMode: "auto", sourcePriority: ctx.currentSourcePriority,
         projectPath: ctx.input.projectPath, gradleUserHome: ctx.input.gradleUserHome
       });
-      if (existenceCheck.resolved) {
+      if (existenceCheck.status === "resolved") {
         ctx.symbolExistsButSignatureFailed.add(target.className);
         ctx.resolutionTrace?.push({ target: target.className, step: "fallback-check", input: resolvedClassName, output: "exists in mapping graph", success: true });
       } else {
-        ctx.resolutionTrace?.push({ target: target.className, step: "fallback-check", input: resolvedClassName, output: "not found", success: false });
+        // No graph is required to look up names directly in the raw runtime.
+        // This does not cover an ambiguous fallback or failed signature read.
+        const graphNotNeeded = existenceCheck.status === "mapping_unavailable" && !needsTranslation &&
+          (ctx.requestedMapping === "obfuscated" ||
+            (ctx.requestedMapping === "mojang" && existenceCheck.mappingContext?.unobfuscatedRuntime === true));
+        if (!classMissing || (existenceCheck.status !== "not_found" && !graphNotNeeded)) {
+          ctx.signatureFailedTargets.add(target.className);
+        }
+        ctx.resolutionTrace?.push({
+          target: target.className, step: "fallback-check", input: resolvedClassName,
+          output: existenceCheck.status === "not_found" ? "not found" : existenceCheck.status,
+          success: false
+        });
       }
     } catch {
       ctx.signatureFailedTargets.add(target.className);

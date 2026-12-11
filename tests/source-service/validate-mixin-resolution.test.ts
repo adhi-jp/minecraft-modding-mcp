@@ -164,7 +164,16 @@ test("SourceService validateMixin gives a target's outcome the reason target-not
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-target-outcome-"));
   const jarPath = join(root, "client.jar");
-  await createJar(jarPath, {});
+  await createJar(jarPath, {
+    "a.class": buildClassFile({
+      internalName: "a",
+      methods: [
+        { name: "tick", descriptor: "()V", accessFlags: 0x0001 },
+        { name: "helper", descriptor: "()V", accessFlags: 0x0001 }
+      ]
+    }),
+    "absent/net/minecraft/server/Unreadable.class": Buffer.from([0xca, 0xfe])
+  });
 
   const run = async (unmappedMember: string | undefined) => {
     const service = new SourceService(buildTestConfig(root));
@@ -191,32 +200,22 @@ test("SourceService validateMixin gives a target's outcome the reason target-not
         return { resolved: false, status: "not_found", candidates: [] };
       }
     };
-    (service as any).explorerService = {
-      async getSignature(request: { fqn: string }) {
-        if (request.fqn !== "a") {
-          throw new Error(`Class "${request.fqn}" was not found.`);
-        }
-        const method = (name: string) => ({
-          name,
-          javaSignature: `void ${name}()`,
-          jvmDescriptor: "()V",
-          ownerFqn: "a",
-          accessFlags: 0x0001,
-          isSynthetic: false
-        });
-        return { className: "a", constructors: [], methods: [method("tick"), method("helper")], fields: [], warnings: [] };
-      }
-    };
     const result = await service.validateMixin({
       input: {
         mode: "inline",
         source: [
           "import net.minecraft.server.Main;",
           "import net.minecraft.server.Gone;",
+          "import net.minecraft.server.Unreadable;",
           "import com.example.other.Widget;",
           "import org.spongepowered.asm.mixin.Mixin;",
-          "@Mixin({Main.class, Gone.class, Widget.class})",
-          "public abstract class TargetsMixin {}"
+          "import org.spongepowered.asm.mixin.injection.Inject;",
+          "import org.spongepowered.asm.mixin.injection.At;",
+          "@Mixin({Main.class, Gone.class, Unreadable.class, Widget.class})",
+          "public abstract class TargetsMixin {",
+          '  @Inject(method = "tick", at = @At("HEAD"))',
+          "  private void onTick() {}",
+          "}"
         ].join("\n")
       },
       version: "1.21",
@@ -225,6 +224,7 @@ test("SourceService validateMixin gives a target's outcome the reason target-not
     });
     const single = result.results[0]?.result;
     assert.ok(single, JSON.stringify(result));
+    assert.equal(single.summary.membersValidated, 1, "the readable class's member was checked");
     return {
       confidences: single.issues.map((issue) => [issue.target, issue.kind, issue.confidence]),
       outcomes: single.targetOutcomes?.map((outcome) => [outcome.targetClass, outcome.status, outcome.reason])
@@ -234,11 +234,13 @@ test("SourceService validateMixin gives a target's outcome the reason target-not
   const definite = await run(undefined);
   assert.deepEqual(definite.confidences, [
     ["Gone", "target-not-found", "definite"],
+    ["Unreadable", "validation-incomplete", "uncertain"],
     ["Widget", "validation-incomplete", "uncertain"]
   ]);
   assert.deepEqual(definite.outcomes, [
     ["Main", "ok", undefined],
     ["Gone", "ok", "target-not-found"],
+    ["Unreadable", "tool-issue", "signature-load-failed"],
     ["Widget", "ok", undefined]
   ], "only the definite miss says why; the target outside Minecraft's packages stays as it was");
 
@@ -246,11 +248,13 @@ test("SourceService validateMixin gives a target's outcome the reason target-not
   const likely = await run("helper");
   assert.deepEqual(likely.confidences, [
     ["Gone", "target-not-found", "likely"],
+    ["Unreadable", "validation-incomplete", "uncertain"],
     ["Widget", "validation-incomplete", "uncertain"]
   ]);
   assert.deepEqual(likely.outcomes, [
     ["Main", "tool-issue", "member-remap-failed"],
     ["Gone", "ok", undefined],
+    ["Unreadable", "tool-issue", "signature-load-failed"],
     ["Widget", "ok", undefined]
   ]);
 });
@@ -1476,6 +1480,30 @@ test("SourceService validateMixin discovers representative config and project la
       }
     },
     {
+      name: "a nested mixin in the config's source set wins over a standalone file in main",
+      run: async ({ root, service }) => {
+        const set = join(root, "src", "gametest");
+        const ownFile = join(set, "java", "pkg", "Outer.java");
+        const otherFile = join(root, "src", "main", "java", "pkg", "Outer$Inner.java");
+        const config = join(set, "resources", "test.mixins.json");
+        for (const file of [ownFile, otherFile, config]) await mkdir(dirname(file), { recursive: true });
+        await writeFile(ownFile, [
+          "import net.minecraft.server.Main;",
+          "class Outer {",
+          "  @Mixin(Main.class)",
+          "  static class Inner {}",
+          "}"
+        ].join("\n"));
+        await writeFile(otherFile, buildServerMixinSource().replace("__CLASS__", "Outer$Inner"));
+        await writeFile(config, JSON.stringify({ package: "pkg", mixins: ["Outer$Inner"] }));
+        const result = await service.validateMixin({
+          input: { mode: "config", configPaths: [config] }, projectPath: root, version: "1.21", mapping: "obfuscated"
+        });
+        assert.equal(result.results[0]?.source.path, ownFile);
+        assert.equal(result.results[0]?.result?.valid, true);
+      }
+    },
+    {
       name: "config mode reports empty mixin configs as warnings instead of invalid input",
       run: async ({ root, service }) => {
         const mixinConfigDir = join(root, "src", "main", "resources");
@@ -1952,28 +1980,31 @@ test("SourceService validateMixin reports a target outside Minecraft's packages 
   const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-outside-target-unmapped-"));
   const jarPath = join(root, "client.jar");
   await createJar(jarPath, {});
-  const validate = async (imported: string) => {
+  type LookupResult = "not_found" | "ambiguous" | "mapping_unavailable" | "throws";
+  const lookup = (result: LookupResult) => {
+    if (result === "throws") throw new Error("Mapping storage could not be read");
+    return { resolved: false, status: result, candidates: [], warnings: [] };
+  };
+  const validate = async (
+    imported: string,
+    mappingResult: LookupResult = "not_found",
+    existenceResult: LookupResult = "not_found"
+  ) => {
     const service = new SourceService(buildTestConfig(root, { mappingSourcePriority: "loom-first" }));
     (service as any).versionService = {
       async resolveVersionJar(version: string) {
         return { version, jarPath };
       }
     };
-    // No class has a mapping entry and the jar holds none of them, so the lookup misses twice.
     (service as any).mappingService = {
       async checkMappingHealth() {
         return { mojangMappingsAvailable: true, tinyMappingsAvailable: true, memberRemapAvailable: true, degradations: [] };
       },
       async findMapping() {
-        return { resolved: false, status: "not_found", candidates: [], warnings: [] };
+        return lookup(mappingResult);
       },
       async checkSymbolExists() {
-        return { resolved: false, status: "not_found", candidates: [], warnings: [] };
-      }
-    };
-    (service as any).explorerService = {
-      async getSignature(input: { fqn: string }) {
-        throw new Error(`missing bytecode for ${input.fqn}`);
+        return lookup(existenceResult);
       }
     };
     const simpleName = imported.slice(imported.lastIndexOf(".") + 1);
@@ -2002,10 +2033,12 @@ test("SourceService validateMixin reports a target outside Minecraft's packages 
   const retried = (warnings: string[] | undefined) =>
     (warnings ?? []).some((warning) => warning.includes('Retrying validate-mixin with sourcePriority="maven-first"'));
 
-  const outside = await validate("com.example.client.diagnostics.ModWidget");
-  assert.ok(
-    outside?.warnings.some((warning) => warning.startsWith('Could not map class "com.example.client.diagnostics.ModWidget"')),
-    `the fixture misses the mapping: ${JSON.stringify(outside?.warnings)}`
+  const outsideClass = "com.example.client.diagnostics.ModWidget";
+  const outside = await validate(outsideClass);
+  assert.equal(
+    outside?.warnings.some((warning) => warning.startsWith("Could not map class")),
+    false,
+    "a completed lookup without a mapping for this class leaves mapping health unchanged"
   );
   assert.deepEqual(
     outside?.issues.map((issue) => [issue.severity, issue.kind, issue.confidence, issue.message]),
@@ -2021,6 +2054,36 @@ test("SourceService validateMixin reports a target outside Minecraft's packages 
   assert.equal(outside?.summary.membersSkipped, 1);
   assert.equal(retried(outside?.warnings), false, "another source of the same jar cannot hold the target");
   assert.equal(outside?.provenance?.appliedSourcePriority, "loom-first");
+  assert.equal(outside?.toolHealth?.overallHealthy, true);
+  assert.deepEqual(outside?.targetOutcomes?.map((entry) => [entry.status, entry.reason]), [["ok", undefined]]);
+
+  for (const result of ["throws", "ambiguous", "mapping_unavailable"] as const) {
+    const mappingFailure = await validate(outsideClass, result);
+    assert.deepEqual(
+      mappingFailure?.issues.map((issue) => [issue.kind, issue.confidence]),
+      [["target-mapping-failed", "uncertain"]],
+      result
+    );
+    assert.equal(mappingFailure?.toolHealth?.overallHealthy, false, result);
+    assert.deepEqual(
+      mappingFailure?.targetOutcomes?.map((entry) => [entry.status, entry.reason]),
+      [["tool-issue", "mapping-failed"]],
+      result
+    );
+
+    const fallbackFailure = await validate(outsideClass, "not_found", result);
+    assert.deepEqual(
+      fallbackFailure?.issues.map((issue) => [issue.resolutionPath, issue.confidence]),
+      [["source-signature-unavailable", "uncertain"]],
+      result
+    );
+    assert.equal(fallbackFailure?.toolHealth?.overallHealthy, false, result);
+    assert.deepEqual(
+      fallbackFailure?.targetOutcomes?.map((entry) => [entry.status, entry.reason]),
+      [["tool-issue", "signature-load-failed"]],
+      result
+    );
+  }
 
   const minecraft = await validate("net.minecraft.server.Gone");
   assert.deepEqual(minecraft?.issues.map((issue) => issue.kind), ["target-mapping-failed"]);

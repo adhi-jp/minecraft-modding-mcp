@@ -36,7 +36,7 @@ import {
  * outer class, that nothing imports). A lookup offered by that unqualified name
  * would answer not found even for a class that exists.
  */
-function qualifiedTargetName(written: string, imports: ReadonlyMap<string, string> | undefined): string | undefined {
+export function qualifiedTargetName(written: string, imports: ReadonlyMap<string, string> | undefined): string | undefined {
   if (!written.includes(".")) return imports?.get(written);
   const [first, ...rest] = written.split(".");
   if (first !== undefined && /^[A-Z]/.test(first)) {
@@ -54,8 +54,7 @@ const UNREAD_INJECTOR_WARNING_RE =
  * Whether a target's qualified name is known and lies outside Minecraft's packages. A name
  * the source does not qualify may still be a Minecraft class, so it does not count.
  */
-function isOutsideMinecraftNamespace(written: string, imports: ReadonlyMap<string, string> | undefined): boolean {
-  const qualified = qualifiedTargetName(written, imports);
+export function isOutsideMinecraftNamespace(qualified: string | undefined): boolean {
   return qualified !== undefined && isQualifiedNonVanillaClassName(qualified);
 }
 
@@ -116,10 +115,8 @@ export function validateParsedMixin(
   // Check target classes exist
   for (const target of parsed.targets) {
     if (!targetMembers.has(target.className)) {
-      // A class outside Minecraft's packages never has a Minecraft mapping, so a mapping miss
-      // says nothing about it; it is reported as outside below unless it could not be examined.
-      const outside = isOutsideMinecraftNamespace(target.className, parsed.imports);
-      if (mappingFailedTargets?.has(target.className) && !outside) {
+      const qualified = qualifiedTargetName(target.className, parsed.imports);
+      if (mappingFailedTargets?.has(target.className)) {
         // Mapping failure — report as warning with distinct kind
         issues.push({
           severity: "warning",
@@ -162,17 +159,16 @@ export function validateParsedMixin(
           target: target.className,
           message: `Target class "${target.className}" could not load enough target metadata for reliable validation. Members were not validated.`,
           confidence: "uncertain",
-          confidenceReason: "Target bytecode could not be loaded and fallback existence checks were unavailable.",
+          confidenceReason: "The bytecode lookup and fallback existence check could not establish that the class is absent.",
           category: "resolution",
           resolutionPath: "source-signature-unavailable",
           issueOrigin: "tool_issue",
           falsePositiveRisk: "high"
         });
         addSkippedMembers(membersOf(target.className), resolvedMembers);
-      } else if (outside) {
+      } else if (qualified !== undefined && isOutsideMinecraftNamespace(qualified)) {
         // Only the Minecraft jar is searched, so a class from another mod, a library or this
         // mod itself is absent from it as surely as a misspelled one; neither can be told here.
-        const qualified = qualifiedTargetName(target.className, parsed.imports)!;
         const issue: ValidationIssue = {
           severity: "warning",
           kind: "validation-incomplete",

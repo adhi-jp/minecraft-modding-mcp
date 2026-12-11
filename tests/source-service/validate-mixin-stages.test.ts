@@ -692,6 +692,35 @@ test("SourceService validateMixin checks source identity when validation starts 
   assert.match(output.results[2]?.error ?? "", /^Could not read sourcePath .*Missing\.java.*ENOENT/);
 });
 
+test("config lookup reports a broken link in its own source set and tries a usable project fallback", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "validate-mixin-source-sets-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const set = join(project, "src", "gametest");
+  const resources = join(set, "resources");
+  const java = join(set, "java");
+  const main = join(project, "src", "main", "java");
+  await Promise.all([resources, java, main].map((dir) => mkdir(dir, { recursive: true })));
+  await writeFile(join(root, "Other.java"), " ");
+  await symlink(join(root, "Other.java"), join(java, "Example.java"), "file");
+  await symlink(join(java, "absent"), join(java, "Broken.java"), "file");
+  await writeFile(join(main, "Example.java"), " ");
+  const config = join(resources, "example.mixins.json");
+  await writeFile(config, JSON.stringify({ mixins: ["Example", "Broken"] }));
+  const service = new SourceService(buildTestConfig(root));
+  const validate = (projectPath?: string) => service.validateMixin({
+    input: { mode: "config", configPaths: [config] }, projectPath, version: "1.21", mapping: "obfuscated"
+  });
+  const withProject = await validate(project);
+  assert.equal(withProject.results[0]?.source.path, join(main, "Example.java"));
+  assert.equal(withProject.results[0]?.error, "source must be non-empty.");
+  const withoutProject = await validate();
+  const broken = withoutProject.results[1];
+  assert.equal(broken?.source.path, join(java, "Broken.java"));
+  assert.match(broken?.error ?? "", /does not resolve to a file/);
+});
+
 test("SourceService validateMixin without a project path bounds a config source by its root as it was when found", async (t) => {
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await realpath(await mkdtemp(join(tmpdir(), "validate-mixin-root-swap-")));

@@ -26,14 +26,9 @@ test("validateMixin warningCategoryFilter does not flip valid/validationStatus f
       return { version, jarPath };
     }
   };
-  (service as any).explorerService = {
-    async getSignature() {
-      throw new Error("class not found in jar");
-    }
-  };
   (service as any).mappingService = {
     async checkSymbolExists() {
-      return { resolved: false };
+      return { resolved: false, status: "not_found" };
     }
   };
 

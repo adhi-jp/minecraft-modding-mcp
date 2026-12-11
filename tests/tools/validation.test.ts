@@ -1299,22 +1299,24 @@ test("mixin-validate leaves a target outside Minecraft's packages unverified, of
     assert.equal(envelope.meta.nextActions, undefined, `${imported}: no lookup against the Minecraft artifact`);
   }
 
-  const minecraft = await catalog("mixin-validate", {
-    source: targeting("Gone", "net.minecraft.world.Gone"),
-    version: OBF_VERSION,
-    mapping: "obfuscated",
-    detail: "standard"
-  });
-  const failed = minecraft.envelope.result!.validation.items[0];
-  assert.equal(failed.status, "invalid", "a missing class in Minecraft's packages is a definite error");
-  assert.deepEqual(
-    failed.issues.map((issue: Record<string, any>) => [issue.severity, issue.kind, issue.message]),
-    [["error", "target-not-found", 'Target class "Gone" not found in game jar.']]
-  );
-  assert.ok(
-    minecraft.envelope.meta.nextActions?.some((action) => action.tool === "symbol-check" && action.params.symbols[0].className === "net.minecraft.world.Gone"),
-    "positive control: a missing Minecraft class is offered a lookup"
-  );
+  for (const [version, mapping] of [[OBF_VERSION, "obfuscated"], [MOJ_VERSION, "mojang"]] as const) {
+    const minecraft = await catalog("mixin-validate", {
+      source: targeting("Gone", "net.minecraft.world.Gone"),
+      version,
+      mapping,
+      detail: "standard"
+    });
+    const failed = minecraft.envelope.result!.validation.items[0];
+    assert.equal(failed.status, "invalid", "a missing class in Minecraft's packages is a definite error");
+    assert.deepEqual(
+      failed.issues.map((issue: Record<string, any>) => [issue.severity, issue.kind, issue.message]),
+      [["error", "target-not-found", 'Target class "Gone" not found in game jar.']]
+    );
+    assert.ok(
+      minecraft.envelope.meta.nextActions?.some((action) => action.tool === "symbol-check" && action.params.symbols[0].className === "net.minecraft.world.Gone"),
+      "positive control: a missing Minecraft class is offered a lookup"
+    );
+  }
 });
 
 test("mixin-validate reduces a passing item at summary to what names it and its status", async () => {
