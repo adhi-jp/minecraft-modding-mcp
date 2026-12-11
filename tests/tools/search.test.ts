@@ -1810,6 +1810,7 @@ test("an invalid regex names the engine's reason and says how to match its chara
   const target = artifactTarget("no-such-artifact");
   for (const query of [
     "registerForBlockSoundSet(|> CHAIN = ",
+    "[(?i)](",
     "BlockSoundSets.STONE|ResourceKey<BlockSoundSet> soundType|Properties sound(|getSounds("
   ]) {
     const { envelope, isError } = await search({ target, query, intent: "text", match: "regex" });
@@ -1838,7 +1839,7 @@ test("an invalid regex with an inline flag group says that inline flags are unsu
   assert.match(envelope.error?.detail ?? "", /^Invalid regex query: .+\.$/);
   const hint = envelope.error?.hints?.join(" ") ?? "";
   assert.match(hint, /backslash/);
-  assert.match(hint, /Inline flags such as `\(\?i\)` are not supported; matching already ignores case\./);
+  assert.match(hint, /Standalone inline flags such as `\(\?i\)` are not supported; matching already ignores case\./);
 });
 
 const LITERAL_MISSING_CLASS_PATH = "net/minecraft/client/renderer/LevelExtractor.java";

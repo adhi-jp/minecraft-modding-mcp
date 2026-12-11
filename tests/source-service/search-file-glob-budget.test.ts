@@ -317,3 +317,144 @@ test("only a fileGlob with three or more variable-width wildcards, or read as al
     }
   });
 });
+
+test("indexed symbol search narrows a complex literal glob before applying the candidate limit", async (t) => {
+  await withTempDir("search-glob-symbol-window-", async (root) => {
+    const service = new SourceService(buildTestConfig(root, { maxSearchHits: 20 }));
+    const artifactId = "glob-symbol-window";
+    const directory = "net/pkg_like";
+    const outsideGlob = `${directory}/a/b/Decoy.java`;
+    const insideGlob = `${directory}/z/b/TargetWidget.java`;
+    // More symbols fail the glob than would fit in the smallest window (500)
+    // plus its lookahead. They all sort ahead of the one passing symbol.
+    const decoys = Array.from({ length: 501 }, (_, index) => `class Decoy${index} { int globneedle; }`);
+    seedIndexedArtifact(service, {
+      ...PLAIN_ARTIFACT,
+      artifactId,
+      files: [
+        { filePath: outsideGlob, content: decoys.join("\n") },
+        { filePath: insideGlob, content: sourceOf("TargetWidget") }
+      ],
+      symbols: [
+        ...decoys.map((_, index) => ({
+          filePath: outsideGlob, symbolKind: "field", symbolName: "globneedle", line: index + 1
+        })),
+        { filePath: insideGlob, symbolKind: "field", symbolName: "globneedle", line: 2 }
+      ]
+    });
+    const stream = t.mock.method(service.symbolsRepo, "iterateScopedSymbols");
+    const boundedLookup = t.mock.method(service.symbolsRepo, "findScopedSymbols");
+    const result = await service.searchClassSource({
+      artifactId,
+      query: "globneedle",
+      intent: "symbol",
+      match: "exact",
+      scope: { fileGlob: `${directory}/*/*/*Widget.java`, packagePrefix: "net.pkg_like", symbolKind: "field" }
+    });
+
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), [insideGlob]);
+    assert.ok(!(result.warnings ?? []).some((warning) => warning.includes("candidate window")));
+    assert.equal(boundedLookup.mock.callCount(), 0);
+    assert.equal(stream.mock.callCount(), 1);
+    assert.equal(stream.mock.calls[0]?.arguments[0].filePathLike, "net/pkg\\_like/%");
+  });
+});
+
+test("a paged text scan stops testing its complex glob once the byte budget cuts the scan", async (t) => {
+  await withTempDir("search-glob-byte-cutoff-", async (root) => {
+    const service = new SourceService(buildTestConfig(root, { searchScanMaxBytes: 1024 }));
+    const artifactId = "glob-byte-cutoff";
+    const first = "net/pkg/a/AWidget.java";
+    const nonmatching = "net/pkg/a/AX.java";
+    const skipped = "net/pkg/a/BWidget.java";
+    const afterCutoff = "net/pkg/a/CWidget.java";
+    seedIndexedArtifact(service, {
+      ...PLAIN_ARTIFACT,
+      artifactId,
+      files: [
+        { filePath: first, content: sourceOf("AWidget").padEnd(1024, " ") },
+        { filePath: nonmatching, content: sourceOf("AX") },
+        { filePath: skipped, content: sourceOf("BWidget") },
+        { filePath: afterCutoff, content: sourceOf("CWidget") }
+      ],
+      symbols: []
+    });
+    const tests = t.mock.method(RegExp.prototype, "test");
+    const result = await service.searchClassSource({
+      artifactId,
+      query: "globneedle",
+      intent: "text",
+      match: "regex",
+      scope: { fileGlob: "net/*/*/*Widget.java" }
+    });
+
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), [first]);
+    assert.match(result.warnings?.join("\n") ?? "", /search scan budget of 1024 bytes reached/);
+    const testedPaths = tests.mock.calls
+      .filter((call) => call.this instanceof RegExp && call.this.source.endsWith("Widget\\.java$"))
+      .map((call) => call.arguments[0]);
+    assert.deepEqual(testedPaths, [first, first, nonmatching, skipped]);
+  });
+});
+
+test("brace alternatives match their expanded globs when wildcard tokens cross the braces", async (t) => {
+  const cases = [
+    {
+      pattern: "odd/pre*{*,word,}/Leaf.java",
+      expansions: ["odd/pre**/Leaf.java", "odd/pre*word/Leaf.java", "odd/pre*/Leaf.java"],
+      hits: ["odd/preLeaf.java", "odd/preOne/two/Leaf.java", "odd/preLine\nEnd/Leaf.java"],
+      misses: ["odd/other/Leaf.java"]
+    },
+    {
+      pattern: "even/pre**{*,word}/Leaf.java",
+      expansions: ["even/pre***/Leaf.java", "even/pre**word/Leaf.java"],
+      hits: ["even/pre/two/Leaf.java", "even/preword/Leaf.java"],
+      misses: ["even/preLeaf.java"]
+    },
+    {
+      pattern: "right/p{a*,b**,c***,d}*/Leaf.java",
+      expansions: ["right/pa**/Leaf.java", "right/pb***/Leaf.java", "right/pc****/Leaf.java", "right/pd*/Leaf.java"],
+      hits: ["right/paLeaf.java", "right/pbOne/Leaf.java", "right/pcLeaf.java", "right/pdLine\nOne/Leaf.java"],
+      misses: ["right/pbLeaf.java", "right/paLine\nOne/Leaf.java"]
+    },
+    {
+      pattern: "empty/*{,x}*/Leaf.java",
+      expansions: ["empty/**/Leaf.java", "empty/*x*/Leaf.java"],
+      hits: ["empty/Leaf.java", "empty/long/deep/Leaf.java", "empty/x\nY/Leaf.java"],
+      misses: ["empty/Y\nY/Leaf.java"]
+    }
+  ];
+  await withService(async (service) => {
+    const artifactId = "glob-alternation-boundaries";
+    const files = cases.flatMap(({ hits, misses }) => [...hits, ...misses]);
+    seedIndexedArtifact(service, {
+      ...PLAIN_ARTIFACT,
+      artifactId,
+      files: files.map((filePath) => ({ filePath, content: sourceOf("Leaf") })),
+      symbols: []
+    });
+    const searchPaths = async (fileGlob: string): Promise<string[]> => {
+      const result = await service.searchClassSource({
+        artifactId,
+        query: "Leaf.java",
+        intent: "path",
+        match: "contains",
+        scope: { fileGlob }
+      });
+      return result.hits.map((hit) => hit.filePath).sort();
+    };
+
+    for (const { pattern, expansions, hits } of cases) {
+      await t.test(pattern, async () => {
+        const union = new Set<string>();
+        for (const expansion of expansions) {
+          for (const path of await searchPaths(expansion)) {
+            union.add(path);
+          }
+        }
+        assert.deepEqual([...union].sort(), [...hits].sort());
+        assert.deepEqual(await searchPaths(pattern), [...union].sort());
+      });
+    }
+  });
+});

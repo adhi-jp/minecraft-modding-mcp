@@ -10,7 +10,7 @@ import {
   encodeSearchCursor
 } from "../search-hit-accumulator.js";
 import type { SourceService } from "../source-service.js";
-import type { ArtifactRow } from "../types.js";
+import type { ArtifactRow, SymbolRow } from "../types.js";
 import type {
   QueryMode,
   SearchClassSourceInput,
@@ -44,7 +44,7 @@ const SYMBOL_KINDS: SymbolKind[] = ["class", "interface", "enum", "record", "met
 export const MAX_REGEX_QUERY_LENGTH = 200;
 const MAX_REGEX_RESULT_LIMIT = 100;
 const GLOB_REGEX_CACHE = new Map<string, RegExp>();
-const GLOB_EXPANSIONS_REGEX_CACHE = new Map<string, RegExp>();
+const GLOB_ALTERNATION_REGEX_CACHE = new Map<string, RegExp>();
 /** How the regex budget error tells a source-search caller to search less text. */
 const REGEX_BUDGET_NARROWING = "Or narrow the search with packagePrefix or fileGlob so it reads less text.";
 /** Symbol rows matched per regex budget run: one vm call costs about 0.2 ms. */
@@ -79,13 +79,16 @@ export function normalizeMatch(match: SearchMatch | undefined): SearchMatch {
   return "prefix";
 }
 
-// Regex source for a glob in which `**/`, `**`, `*` and `?` are wildcards and
-// every other character, braces included, is literal.
-function globToRegexSource(pattern: string): string {
+/**
+ * Compiles complete glob tokens whose starting offsets precede stopBefore.
+ * A directory wildcard can consume up to two characters past that offset.
+ * All characters other than the glob wildcards, including braces, are literal.
+ */
+function scanGlob(pattern: string, stopBefore = pattern.length): { source: string; consumed: number } {
   const REGEX_META = /[-/\\^$+.()|[\]{}]/;
   let result = "";
   let i = 0;
-  while (i < pattern.length) {
+  while (i < stopBefore) {
     const ch = pattern[i]!;
     if (ch === "*" && pattern[i + 1] === "*") {
       if (pattern[i + 2] === "/") {
@@ -106,28 +109,67 @@ function globToRegexSource(pattern: string): string {
       i += 1;
     }
   }
-  return result;
+  return { source: result, consumed: i };
+}
+
+function globToRegexSource(pattern: string): string {
+  return scanGlob(pattern).source;
+}
+
+interface BraceAlternation {
+  before: string;
+  alternatives: string;
+  after: string;
 }
 
 /**
- * The whole globs a brace glob stands for, when it holds exactly one balanced
- * `{…}` group with two or more alternatives and no other brace character; an
- * alternative may hold `/`, `*` and `?`. Undefined for every other glob, which
- * reads each brace as a literal character.
+ * Splits a glob with one balanced brace group containing at least two
+ * alternatives and no other braces. The alternatives are split at commas
+ * only when the regex needs compiling.
  */
-function braceExpansions(glob: string): string[] | undefined {
+function parseBraceAlternation(glob: string): BraceAlternation | undefined {
   const open = glob.indexOf("{");
   const close = glob.indexOf("}");
   if (open < 0 || close < open || glob.includes("{", open + 1) || glob.includes("}", close + 1)) {
     return undefined;
   }
-  const alternatives = glob.slice(open + 1, close).split(",");
-  if (alternatives.length < 2) {
+  const alternatives = glob.slice(open + 1, close);
+  if (!alternatives.includes(",")) {
     return undefined;
   }
   const before = glob.slice(0, open);
   const after = glob.slice(close + 1);
-  return alternatives.map((alternative) => `${before}${alternative}${after}`);
+  return { before, alternatives, after };
+}
+
+function regexAlternatives(sources: string[]): string {
+  return sources.length === 1 ? sources[0]! : `(?:${sources.join("|")})`;
+}
+
+/**
+ * Shares the fixed parts of a brace alternation without splitting a wildcard
+ * token at a brace. The last two characters of the prefix can join a branch.
+ * Each branch can consume zero, one or two characters of the suffix, so there
+ * are at most three different suffixes to compile.
+ */
+function braceAlternationRegexSource({ before, alternatives, after }: BraceAlternation): string {
+  const prefix = scanGlob(before, Math.max(0, before.length - 2));
+  const prefixTail = before.slice(prefix.consumed);
+  const suffixLookahead = after.slice(0, 2);
+  const branchesBySuffix: string[][] = [[], [], []];
+  for (const alternative of alternatives.split(",")) {
+    const branch = prefixTail + alternative;
+    const { source, consumed } = scanGlob(branch + suffixLookahead, branch.length);
+    branchesBySuffix[consumed - branch.length]!.push(source);
+  }
+
+  const branches: string[] = [];
+  for (const [consumed, sources] of branchesBySuffix.entries()) {
+    if (sources.length > 0) {
+      branches.push(regexAlternatives(sources) + globToRegexSource(after.slice(consumed)));
+    }
+  }
+  return prefix.source + regexAlternatives(branches);
 }
 
 function cachedGlobRegex(cache: Map<string, RegExp>, pattern: string, build: () => string): RegExp {
@@ -142,11 +184,6 @@ function cachedGlobRegex(cache: Map<string, RegExp>, pattern: string, build: () 
 
 function buildGlobRegex(pattern: string): RegExp {
   return cachedGlobRegex(GLOB_REGEX_CACHE, pattern, () => globToRegexSource(pattern));
-}
-
-/** One alternative per whole expansion, so matching costs at most one glob match per alternative. */
-function buildExpansionsRegex(pattern: string, expansions: string[]): RegExp {
-  return cachedGlobRegex(GLOB_EXPANSIONS_REGEX_CACHE, pattern, () => `(?:${expansions.map(globToRegexSource).join("|")})`);
 }
 
 /**
@@ -213,30 +250,36 @@ function literalGlobReading(glob: string, globBudget: RegexBudget): PathGlob {
 
 /**
  * The reading of a normalized glob as brace alternation, or undefined when it
- * has none. Such a reading is always complex: its expansion, its regex and
+ * has none. Such a reading is always complex: parsing, compilation and
  * every path test run within the call's glob budget.
  */
 function alternationGlobReading(
   glob: string,
   globBudget: RegexBudget
-): { expansions: string[]; pathGlob: PathGlob } | undefined {
+): PathGlob | undefined {
   if (!glob.includes("{")) {
     return undefined;
   }
-  const reading = globBudget.run(() => {
-    const expansions = braceExpansions(glob);
-    return expansions && { expansions, regex: buildExpansionsRegex(glob, expansions) };
+  const regex = globBudget.run(() => {
+    const alternation = parseBraceAlternation(glob);
+    return alternation && cachedGlobRegex(
+      GLOB_ALTERNATION_REGEX_CACHE, glob, () => braceAlternationRegexSource(alternation)
+    );
   });
-  return reading && { expansions: reading.expansions, pathGlob: { regex: reading.regex, budget: globBudget } };
+  return regex && { regex, budget: globBudget };
 }
 
 /**
  * The search scope with the reading of its fileGlob settled once, by the scope
- * probe: `fileGlobExpansions` is set when the glob reads its brace group as
- * alternation, and absent when every brace is a literal character.
+ * probe: `fileGlobAlternation` is true when the brace group reads as alternation.
  * `fileGlobTest` is the exact check of that reading, set whenever `fileGlob` is.
  */
-type ResolvedScope = SearchScope & { fileGlobExpansions?: string[]; fileGlobTest?: PathGlob };
+interface FileGlobReading {
+  fileGlobAlternation?: boolean;
+  fileGlobTest?: PathGlob;
+}
+
+type ResolvedScope = SearchScope & FileGlobReading;
 
 /** The exact fileGlob check of a scope in the reading the search settled on. */
 function scopePathGlob(scope: ResolvedScope | undefined): PathGlob | undefined {
@@ -250,8 +293,8 @@ function scopePathGlob(scope: ResolvedScope | undefined): PathGlob | undefined {
 }
 
 /**
- * The scope test of a search without a complex reading: packagePrefix, then
- * the glob, path by path.
+ * Tests the package prefix and then the glob, path by path. A caller with a
+ * complex reading runs this test inside the glob budget.
  */
 function directScopeTest(packagePrefix: string | undefined, glob: PathGlob | undefined): (filePath: string) => boolean {
   return (filePath) => checkPackagePrefix(filePath, packagePrefix) && (!glob || glob.regex.test(filePath));
@@ -303,16 +346,16 @@ function globToSqlLike(pattern: string): string {
 }
 
 /**
- * The LIKE filter of the bounded symbol candidate query for a glob without `**`.
- * A LIKE pattern cannot express alternation, so under alternation the glob
- * filters by its literal prefix: still a superset of the paths it selects, and
- * still narrow enough that out-of-scope symbols do not fill the candidate limit.
+ * The LIKE filter of a symbol candidate query for a glob without `**`.
+ * For alternation and for a budgeted literal glob, use only the literal
+ * prefix, a superset of the selected paths that SQLite can test without
+ * backtracking over the glob's wildcards.
  */
-function symbolFilePathLike(glob: string, alternation: boolean): string | undefined {
-  if (!alternation) {
+function symbolFilePathLike(glob: string, alternation: boolean, prefixOnly: boolean): string | undefined {
+  if (!alternation && !prefixOnly) {
     return globToSqlLike(glob);
   }
-  const prefix = globLiteralPrefix(glob, true);
+  const prefix = globLiteralPrefix(glob, alternation);
   return prefix ? `${globToSqlLike(prefix)}%` : undefined;
 }
 
@@ -339,7 +382,7 @@ function indexedScopePathPrefix(scope: ResolvedPathScope | undefined): string | 
   const packagePath = scope?.packagePrefix ? packagePrefixPath(scope.packagePrefix) : undefined;
   let globPath: string | undefined;
   if (scope?.fileGlob) {
-    globPath = globLiteralPrefix(normalizePathStyle(scope.fileGlob), scope.fileGlobExpansions !== undefined) || undefined;
+    globPath = globLiteralPrefix(normalizePathStyle(scope.fileGlob), scope.fileGlobAlternation === true) || undefined;
   }
   if (packagePath && globPath) {
     // Keep the longer when one extends the other; otherwise either is a superset.
@@ -349,7 +392,7 @@ function indexedScopePathPrefix(scope: ResolvedPathScope | undefined): string | 
 }
 
 type PathScope = Pick<SearchScope, "packagePrefix" | "fileGlob">;
-type ResolvedPathScope = Pick<ResolvedScope, "packagePrefix" | "fileGlob" | "fileGlobExpansions">;
+type ResolvedPathScope = PathScope & Pick<FileGlobReading, "fileGlobAlternation">;
 
 const SCOPE_PROBE_PAGE_SIZE = 1000;
 
@@ -433,7 +476,7 @@ function probeScopeReading(
   artifactId: string,
   scope: PathScope,
   globBudget: RegexBudget
-): { fileGlobExpansions?: string[]; fileGlobTest?: PathGlob } | undefined {
+): FileGlobReading | undefined {
   const glob = scope.fileGlob ? normalizePathStyle(scope.fileGlob) : undefined;
   const literal = glob === undefined ? undefined : literalGlobReading(glob, globBudget);
   if (anyIndexedPathInScope(svc, artifactId, scope, literal)) {
@@ -442,9 +485,9 @@ function probeScopeReading(
   const alternation = glob === undefined ? undefined : alternationGlobReading(glob, globBudget);
   if (
     alternation &&
-    anyIndexedPathInScope(svc, artifactId, { ...scope, fileGlobExpansions: alternation.expansions }, alternation.pathGlob)
+    anyIndexedPathInScope(svc, artifactId, { ...scope, fileGlobAlternation: true }, alternation)
   ) {
-    return { fileGlobExpansions: alternation.expansions, fileGlobTest: alternation.pathGlob };
+    return { fileGlobAlternation: true, fileGlobTest: alternation };
   }
   return undefined;
 }
@@ -474,10 +517,10 @@ function toLower(value: string): string {
 }
 
 /**
- * An inline flag group such as `(?i)` or `(?i:`. JavaScript rejects the
- * `(?i)` form, and a search needs no case flag since it already ignores case.
+ * An unscoped flag group such as `(?i)`. Support for scoped modifiers depends
+ * on the JavaScript engine. A search already ignores case.
  */
-const INLINE_FLAG_GROUP = /\(\?-?[A-Za-z]+(?:-[A-Za-z]+)?[):]/;
+const UNSCOPED_FLAG_GROUP = /\(\?-?[A-Za-z]+(?:-[A-Za-z]+)?\)/;
 
 export function compileSearchRegex(query: string, intent: SearchIntent): RegExp {
   if (query.length > MAX_REGEX_QUERY_LENGTH) {
@@ -514,8 +557,8 @@ export function compileSearchRegex(query: string, intent: SearchIntent): RegExp 
           "such as `(`, `)`, `[`, `{`, `.`, `*`, `+`, `?` and `|`, " +
           'or search the query as written with match: "contains" in place of "regex". ' +
           "Regular expressions ignore case and have no implicit anchors." +
-          (INLINE_FLAG_GROUP.test(query)
-            ? " Inline flags such as `(?i)` are not supported; matching already ignores case."
+          (reason === "Invalid group" && UNSCOPED_FLAG_GROUP.test(query)
+            ? " Standalone inline flags such as `(?i)` are not supported; matching already ignores case."
             : "")
       }
     });
@@ -910,7 +953,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     const searchScope: ResolvedScope | undefined = scope?.fileGlob && scopeReading
       ? {
           ...scope,
-          ...(scopeReading.fileGlobExpansions ? { fileGlobExpansions: scopeReading.fileGlobExpansions } : {}),
+          ...scopeReading,
           // A blank fileGlob is no caller scope, so the probe left it unread.
           fileGlobTest: scopeReading.fileGlobTest ?? literalGlobReading(normalizePathStyle(scope.fileGlob), globBudget)
         }
@@ -1435,9 +1478,6 @@ function searchTextIntent(
   let truncated = false;
 
   const passesScope = directScopeTest(scope?.packagePrefix, glob);
-  // A complex reading tests a whole list of paths in one batch within its budget.
-  const scopeTest = (filePaths: () => readonly string[]): ((filePath: string) => boolean) =>
-    isBudgeted(glob) ? budgetedScopeTest(filePaths(), scope?.packagePrefix, glob) : passesScope;
 
   // Rows are matched a batch at a time, so a regex search runs one budgeted
   // batch per page of rows; the hits are recorded after the batch.
@@ -1483,7 +1523,10 @@ function searchTextIntent(
     // full scope through the paged query.
     if (scannedRows < candidateLimit) {
       svc.metrics.recordSearchLikePrefilter();
-      const scopedPaths = filePaths.filter(scopeTest(() => filePaths));
+      const scopedPaths = filePaths.filter(isBudgeted(glob)
+        ? budgetedScopeTest(filePaths, scope?.packagePrefix, glob)
+        : passesScope
+      );
       const rows = svc.filesRepo.getFileContentsByPaths(artifactId, scopedPaths);
       svc.metrics.recordSearchDbRoundtrip();
       svc.metrics.recordSearchRowsScanned(rows.length);
@@ -1518,20 +1561,24 @@ function searchTextIntent(
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(page.items.length);
 
-    const scanned: typeof page.items = [];
-    const pagePassesScope = scopeTest(() => page.items.map((row) => row.filePath));
-    for (const row of page.items) {
-      if (!pagePassesScope(row.filePath)) {
-        continue;
+    // Stop checking paths at the first in-scope row beyond the byte budget.
+    // Content matching runs separately, under the query's regex budget.
+    const scanPage = (): typeof page.items => {
+      const scanned: typeof page.items = [];
+      for (const row of page.items) {
+        if (!passesScope(row.filePath)) {
+          continue;
+        }
+        if (scannedBytes >= byteBudget) {
+          truncated = true;
+          break;
+        }
+        scannedBytes += row.contentBytes;
+        scanned.push(row);
       }
-      if (scannedBytes >= byteBudget) {
-        truncated = true;
-        break;
-      }
-      scannedBytes += row.contentBytes;
-      scanned.push(row);
-    }
-    emitMatches(scanned);
+      return scanned;
+    };
+    emitMatches(isBudgeted(glob) && page.items.length > 0 ? glob.budget.run(scanPage) : scanPage());
 
     if (truncated || !page.nextCursor) {
       break;
@@ -1591,6 +1638,49 @@ function searchPathIntent(
   }
 }
 
+/**
+ * Keeps the first in-scope symbol candidates in index order. SQLite reads
+ * names and paths between budget runs. Leaving the loop closes its iterator.
+ */
+function collectScopedSymbolCandidates(
+  candidates: Iterable<SymbolRow>,
+  glob: Required<PathGlob>,
+  limit: number
+): { items: SymbolRow[]; rowsScanned: number } {
+  const items: SymbolRow[] = [];
+  const batchSize = Math.min(SYMBOL_REGEX_BATCH_SIZE, limit);
+  let rowsScanned = 0;
+  let batch: SymbolRow[] = [];
+  const filterBatch = (): void => {
+    glob.budget.run(() => {
+      for (const symbol of batch) {
+        if (glob.regex.test(symbol.filePath)) {
+          items.push(symbol);
+          if (items.length === limit) {
+            break;
+          }
+        }
+      }
+    });
+    batch = [];
+  };
+
+  for (const symbol of candidates) {
+    rowsScanned += 1;
+    batch.push(symbol);
+    if (batch.length === batchSize) {
+      filterBatch();
+      if (items.length === limit) {
+        break;
+      }
+    }
+  }
+  if (batch.length > 0) {
+    filterBatch();
+  }
+  return { items, rowsScanned };
+}
+
 function findSymbolHits(
   svc: SourceService,
   artifactId: string,
@@ -1600,33 +1690,42 @@ function findSymbolHits(
   regex: CallerRegex | undefined
 ): { hits: IndexedSymbolHit[]; windowFull: boolean } {
   if (match !== "regex") {
-    const filePathLike =
-      scope?.fileGlob && !scope.fileGlob.includes("**")
-        ? symbolFilePathLike(normalizePathStyle(scope.fileGlob), scope.fileGlobExpansions !== undefined)
-        : undefined;
+    const globFilter = scopePathGlob(scope);
+    const sqlGlob = scope?.fileGlob && !scope.fileGlob.includes("**")
+      ? normalizePathStyle(scope.fileGlob)
+      : undefined;
+    const alternation = scope?.fileGlobAlternation === true;
+    // The literal pattern would have narrowed the SQL window. Once SQLite
+    // uses only its prefix, count candidates after the exact glob test.
+    const streamedGlob = sqlGlob !== undefined && !alternation && isBudgeted(globFilter) ? globFilter : undefined;
+    const filePathLike = sqlGlob === undefined
+      ? undefined
+      : symbolFilePathLike(sqlGlob, alternation, streamedGlob !== undefined);
     const candidateLimit = indexedCandidateLimit(svc);
-    // One row past the window tells a full window from an exhausted index.
-    const scoped = svc.symbolsRepo.findScopedSymbols({
+    const options = {
       artifactId,
       query,
       match,
       symbolKind: scope?.symbolKind,
       packagePrefix: scope?.packagePrefix,
-      filePathLike,
-      limit: candidateLimit + 1
-    });
+      filePathLike
+    };
+    // One row past the window tells a full window from an exhausted index.
+    const scoped: { items: SymbolRow[]; rowsScanned?: number } = streamedGlob
+      ? collectScopedSymbolCandidates(svc.symbolsRepo.iterateScopedSymbols(options), streamedGlob, candidateLimit + 1)
+      : svc.symbolsRepo.findScopedSymbols({ ...options, limit: candidateLimit + 1 });
     const windowFull = scoped.items.length > candidateLimit;
     const candidates = windowFull ? scoped.items.slice(0, candidateLimit) : scoped.items;
     svc.metrics.recordSearchDbRoundtrip();
-    svc.metrics.recordSearchRowsScanned(candidates.length);
+    svc.metrics.recordSearchRowsScanned(scoped.rowsScanned ?? candidates.length);
 
-    const globFilter = scopePathGlob(scope);
-    const passesGlob = isBudgeted(globFilter)
-      ? budgetedScopeTest(candidates.map((symbol) => symbol.filePath), undefined, globFilter)
-      : (filePath: string) => !globFilter || globFilter.regex.test(filePath);
+    const uncheckedGlob = streamedGlob ? undefined : globFilter;
+    const passesGlob = isBudgeted(uncheckedGlob)
+      ? budgetedScopeTest(candidates.map((symbol) => symbol.filePath), undefined, uncheckedGlob)
+      : (filePath: string) => !uncheckedGlob || uncheckedGlob.regex.test(filePath);
     const result: IndexedSymbolHit[] = [];
     for (const symbol of candidates) {
-      if (globFilter && !passesGlob(symbol.filePath)) {
+      if (uncheckedGlob && !passesGlob(symbol.filePath)) {
         continue;
       }
       if (!isSymbolKind(symbol.symbolKind)) {

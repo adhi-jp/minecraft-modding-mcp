@@ -12,6 +12,14 @@ interface IndexedSymbol {
   line: number;
 }
 
+interface StoredSymbol {
+  file_path: string;
+  symbol_kind: string;
+  symbol_name: string;
+  qualified_name: string | null;
+  line: number;
+}
+
 type ScopedSymbolMatch = "exact" | "prefix" | "contains";
 
 interface FindScopedSymbolsOptions {
@@ -30,14 +38,14 @@ interface FindScopedSymbolsOptions {
   limit?: number;
 }
 
-function toSymbolRow(artifactId: string, item: IndexedSymbol): SymbolRow {
+function toSymbolRow(artifactId: string, row: StoredSymbol): SymbolRow {
   return {
     artifactId,
-    filePath: item.filePath,
-    symbolKind: item.symbolKind,
-    symbolName: item.symbolName,
-    qualifiedName: item.qualifiedName,
-    line: item.line
+    filePath: row.file_path,
+    symbolKind: row.symbol_kind,
+    symbolName: row.symbol_name,
+    qualifiedName: row.qualified_name ?? undefined,
+    line: row.line
   };
 }
 
@@ -131,29 +139,42 @@ export class SymbolsRepo {
   *iterateSymbolsForArtifact(artifactId: string, symbolKind?: string): IterableIterator<SymbolRow> {
     const rows = (symbolKind
       ? this.listByArtifactKindStmt.iterate(artifactId, symbolKind)
-      : this.listByArtifactStmt.iterate(artifactId)) as Iterable<{
-      file_path: string;
-      symbol_kind: string;
-      symbol_name: string;
-      qualified_name: string | null;
-      line: number;
-    }>;
+      : this.listByArtifactStmt.iterate(artifactId)) as Iterable<StoredSymbol>;
 
     for (const row of rows) {
-      yield toSymbolRow(artifactId, {
-        filePath: row.file_path,
-        symbolKind: row.symbol_kind,
-        symbolName: row.symbol_name,
-        qualifiedName: row.qualified_name ?? undefined,
-        line: row.line
-      });
+      yield toSymbolRow(artifactId, row);
     }
   }
 
   findScopedSymbols(options: FindScopedSymbolsOptions): { items: SymbolRow[] } {
+    const selection = this.prepareScopedSymbols(options, true);
+    if (!selection) {
+      return { items: [] };
+    }
+    const rows = selection.statement.all(...selection.params) as StoredSymbol[];
+    return { items: rows.map((row) => toSymbolRow(options.artifactId, row)) };
+  }
+
+  /**
+   * Streams candidates in the same order as findScopedSymbols. The caller
+   * applies the limit after verifying an exact path filter. Consume
+   * synchronously without executing other statements on this connection.
+   */
+  *iterateScopedSymbols(options: Omit<FindScopedSymbolsOptions, "limit">): IterableIterator<SymbolRow> {
+    const selection = this.prepareScopedSymbols(options, false);
+    if (!selection) {
+      return;
+    }
+    const rows = selection.statement.iterate(...selection.params) as Iterable<StoredSymbol>;
+    for (const row of rows) {
+      yield toSymbolRow(options.artifactId, row);
+    }
+  }
+
+  private prepareScopedSymbols(options: FindScopedSymbolsOptions, useLimit: boolean) {
     const normalizedQuery = options.query.trim();
     if (!normalizedQuery) {
-      return { items: [] };
+      return undefined;
     }
     const normalizedLowerQuery = normalizedQuery.toLowerCase();
     const escapedLowerQuery = escapeLikeLiteral(normalizedLowerQuery);
@@ -220,33 +241,17 @@ export class SymbolsRepo {
       params.push(`%${escapedLowerQuery}%`);
     }
 
-    params.push(Math.max(1, options.limit ?? 5000));
+    if (useLimit) {
+      params.push(Math.max(1, options.limit ?? 5000));
+    }
     const sql = `
       SELECT file_path, symbol_kind, symbol_name, qualified_name, line
       FROM symbols
       WHERE artifact_id = ?
       ${where.length > 0 ? `AND ${where.join("\n      AND ")}` : ""}
       ORDER BY symbol_name ASC, file_path ASC, line ASC
-      LIMIT ?
+      ${useLimit ? "LIMIT ?" : ""}
     `;
-    const rows = this.prepareCached(sql).all(...params) as {
-      file_path: string;
-      symbol_kind: string;
-      symbol_name: string;
-      qualified_name: string | null;
-      line: number;
-    }[];
-
-    return {
-      items: rows.map((row) =>
-        toSymbolRow(options.artifactId, {
-          filePath: row.file_path,
-          symbolKind: row.symbol_kind,
-          symbolName: row.symbol_name,
-          qualifiedName: row.qualified_name ?? undefined,
-          line: row.line
-        })
-      )
-    };
+    return { statement: this.prepareCached(sql), params };
   }
 }
