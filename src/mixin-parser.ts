@@ -107,12 +107,20 @@ const MIXIN_PRIORITY_RE = /priority\s*=\s*(\d+)/;
 const MIXIN_TARGETS_STRING_RE = /targets\s*=\s*(?:\{([^}]+)\}|"([^"]+)")/;
 const MIXIN_TARGETS_STRING_ITEM_RE = /"([^"]+)"/g;
 
-// Injection annotations: @Inject, @Redirect, @ModifyArg, @ModifyVariable, @ModifyConstant, @ModifyExpressionValue
-// Also MixinExtras: @WrapOperation, @WrapWithCondition, @ModifyReturnValue
+// Injection annotations: @Inject, @Redirect, @ModifyArg, @ModifyArgs, @ModifyVariable, @ModifyConstant
+// Also MixinExtras: @ModifyExpressionValue, @ModifyReceiver, @ModifyReturnValue, @WrapOperation,
+// @WrapWithCondition, @WrapMethod. Each names its target methods in `method`, as @Inject does.
 // Matched at an annotation boundary found by annotationStarts(), so an annotation that is
 // not the first token on its line is still recognised.
 const INJECTION_ANNOTATION_RE =
-  /^@(Inject|Redirect|ModifyArg|ModifyVariable|ModifyConstant|ModifyExpressionValue|WrapOperation|WrapWithCondition|ModifyReturnValue)\s*\(/;
+  /^@(Inject|Redirect|ModifyArgs|ModifyArg|ModifyVariable|ModifyConstant|ModifyExpressionValue|ModifyReceiver|WrapOperation|WrapWithCondition|WrapMethod|ModifyReturnValue)\s*\(/;
+
+// The start of a `static final String NAME = "literal";` field, up to the literal's opening
+// quote, matched once from the start of a literal-blanked line; the modifiers are checked
+// separately. The modifier words and their separating spaces never overlap, so a failed
+// match gives back each word once: the work stays linear in the line's length.
+const STRING_CONSTANT_START_RE =
+  /^\s*((?:(?:public|protected|private|static|final)\s+)+)String\s+([\w$]+)\s*=\s*"/;
 
 // @Shadow field / method
 const SHADOW_ANNOTATION_RE = /^@Shadow\b/;
@@ -580,11 +588,15 @@ function exactStringLiteral(text: string): string | undefined {
 }
 
 /**
- * Read an attribute value that is one string literal or an array of them. Anything else —
- * a constant, a concatenation, a method call — cannot be read statically and is counted in
- * `unreadable` (per array element) instead of contributing a string.
+ * Read an attribute value that is one string literal or an array of them. A bare name found
+ * in `constants` reads as that constant's literal. Anything else — another constant, a
+ * qualified name, a concatenation, a method call — cannot be read statically and is counted
+ * in `unreadable` (per array element) instead of contributing a string.
  */
-function readStringValues(value: string): { isArray: boolean; values: string[]; unreadable: number } {
+function readStringValues(
+  value: string,
+  constants?: ReadonlyMap<string, string>
+): { isArray: boolean; values: string[]; unreadable: number } {
   const trimmed = value.trim();
   const isArray = trimmed.startsWith("{") && trimmed.endsWith("}");
   const elements = isArray
@@ -593,7 +605,7 @@ function readStringValues(value: string): { isArray: boolean; values: string[]; 
   const values: string[] = [];
   let unreadable = 0;
   for (const element of elements) {
-    const literal = exactStringLiteral(element);
+    const literal = exactStringLiteral(element) ?? constants?.get(element.trim());
     if (literal === undefined) {
       unreadable++;
     } else {
@@ -601,6 +613,55 @@ function readStringValues(value: string): { isArray: boolean; values: string[]; 
     }
   }
   return { isArray, values, unreadable };
+}
+
+/**
+ * The `static final String` fields whose initializer is one string literal, per class body
+ * (`lineBodies`, see `memberTypePaths`), by name, with the literal's contents as
+ * `exactStringLiteral` gives them. Mixins often name a selector through such a constant. Only
+ * a declaration that starts its line directly in a class body counts, and it is read from the
+ * literal-blanked `codeLines`, so text inside a literal never declares one; a declaration
+ * split across lines is not read. A name declared twice in one body with different values is
+ * left out.
+ */
+function stringConstants(
+  lines: string[],
+  codeLines: string[],
+  lineBodies: ReadonlyArray<readonly string[] | undefined>
+): Map<readonly string[], Map<string, string>> {
+  const constants = new Map<readonly string[], Map<string, string>>();
+  const ambiguous = new Map<readonly string[], Set<string>>();
+  codeLines.forEach((code, lineIndex) => {
+    const body = lineBodies[lineIndex];
+    const match = body === undefined ? null : STRING_CONSTANT_START_RE.exec(code);
+    if (!body || !match) {
+      return;
+    }
+    const modifiers = match[1].split(/\s+/);
+    // Literal contents are blanked in `code`, so the next quote closes the literal.
+    const open = match[0].length - 1;
+    const close = code.indexOf('"', open + 1);
+    if (!modifiers.includes("static") || !modifiers.includes("final") || close < 0 || !/^\s*;/.test(code.slice(close + 1))) {
+      return;
+    }
+    const literal = exactStringLiteral(lines[lineIndex].slice(open, close + 1));
+    if (literal === undefined) {
+      return;
+    }
+    const own = constants.get(body) ?? new Map<string, string>();
+    constants.set(body, own);
+    const name = match[2];
+    if (own.has(name) && own.get(name) !== literal) {
+      ambiguous.set(body, (ambiguous.get(body) ?? new Set<string>()).add(name));
+    }
+    own.set(name, literal);
+  });
+  for (const [body, names] of ambiguous) {
+    for (const name of names) {
+      constants.get(body)?.delete(name);
+    }
+  }
+  return constants;
 }
 
 /**
@@ -721,7 +782,8 @@ function innermostMixinIndex(mixins: readonly ParsedMixinClass[], line: number):
 export function parseMixinSource(source: string): ParsedMixin {
   const lines = stripComments(source).split(/\r?\n/);
   const codeLines = lines.map(blankLiterals);
-  const typePaths = memberTypePaths(codeLines);
+  const { paths: typePaths, lineBodies } = memberTypePaths(codeLines);
+  const constants = stringConstants(lines, codeLines, lineBodies);
   const parseWarnings: string[] = [];
   const targets: ParsedMixinTarget[] = [];
   const mixins: ParsedMixinClass[] = [];
@@ -855,7 +917,9 @@ export function parseMixinSource(source: string): ParsedMixin {
       if (methodValue === undefined) {
         parseWarnings.push(`Line ${lineNum}: @${annotation} missing method attribute.`);
       } else {
-        const { isArray, values, unreadable } = readStringValues(methodValue);
+        // A selector constant is read only from the class body that declares the injector.
+        const body = lineBodies[i];
+        const { isArray, values, unreadable } = readStringValues(methodValue, body && constants.get(body));
         const selectors = values.filter((selector) => selector !== "");
         for (const selector of selectors) {
           injections.push({ annotation, method: selector, line: lineNum });
@@ -1026,8 +1090,10 @@ export function parseMixinSource(source: string): ParsedMixin {
  * the `line:column` of its declaration keyword: the simple names from the top-level type down
  * to it. A type declared inside a method, initializer or anonymous class body has no such path
  * (its binary name is `Outer$1Local`) and is left out, as is every type nested in it.
+ * `lineBodies[i]` is the path of the type whose body is the innermost block open at the start
+ * of line `i` (the same array as in `paths`), undefined inside any other block or outside all.
  */
-function memberTypePaths(codeLines: string[]): Map<string, string[]> {
+function memberTypePaths(codeLines: string[]): { paths: Map<string, string[]>; lineBodies: Array<string[] | undefined> } {
   // TYPE_DECL_RE, plus annotation-type declarations (`@interface Name`), which enclose member
   // types too; an annotation usage never has a declaration keyword after its `@`.
   const declRe = /(?<![\w$.@])(?:@\s*)?(?:class|interface|enum|record)\s+([\w$]+)/g;
@@ -1037,7 +1103,9 @@ function memberTypePaths(codeLines: string[]): Map<string, string[]> {
   const braces: Array<string[] | null> = [];
   let parenDepth = 0;
   let pending: { key: string; name: string; parenDepth: number } | undefined;
+  const lineBodies: Array<string[] | undefined> = [];
   codeLines.forEach((text, lineIndex) => {
+    lineBodies.push(braces.at(-1) ?? undefined);
     const declStarts = new Map<number, RegExpExecArray>();
     for (const match of text.matchAll(declRe)) {
       declStarts.set(match.index, match);
@@ -1071,7 +1139,7 @@ function memberTypePaths(codeLines: string[]): Map<string, string[]> {
       }
     }
   });
-  return paths;
+  return { paths, lineBodies };
 }
 
 /**

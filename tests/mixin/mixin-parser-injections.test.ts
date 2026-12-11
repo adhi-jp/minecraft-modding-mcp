@@ -116,3 +116,177 @@ public abstract class PlayerMixin {
     ]
   );
 });
+
+test("parseMixinSource recognises @WrapMethod, @ModifyArgs and @ModifyReceiver as injectors", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  @WrapMethod(method = "tick")
+  private void wrapTick(Operation<Void> original) {}
+
+  @ModifyArgs(method = "jump", at = @At(value = "INVOKE", target = "x"))
+  private void modifyJump(Args args) {}
+
+  @ModifyReceiver(method = "attack", at = @At(value = "INVOKE", target = "y"))
+  private Object modifyAttack(Object receiver) { return receiver; }
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.parseWarnings, []);
+  assert.deepEqual(
+    result.injections.map((entry) => ({ annotation: entry.annotation, method: entry.method, line: entry.line })),
+    [
+      { annotation: "WrapMethod", method: "tick", line: 4 },
+      { annotation: "ModifyArgs", method: "jump", line: 7 },
+      { annotation: "ModifyReceiver", method: "attack", line: 10 }
+    ]
+  );
+});
+
+test("parseMixinSource resolves a method selector named by a static final String constant of the same file", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String TICK = "tick";
+  static final String JUMP = "jump(I)V";
+  public final static String RENDER = "render";
+
+  @Inject(method = TICK, at = @At("HEAD"))
+  private void onTick(CallbackInfo ci) {}
+
+  @Inject(method = {JUMP, "attack", RENDER}, at = @At("HEAD"))
+  private void onJump(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.parseWarnings, []);
+  assert.deepEqual(
+    result.injections.map((entry) => ({ method: entry.method, line: entry.line })),
+    [
+      { method: "tick", line: 8 },
+      { method: "jump(I)V", line: 11 },
+      { method: "attack", line: 11 },
+      { method: "render", line: 11 }
+    ]
+  );
+});
+
+test("parseMixinSource leaves a method selector unread unless a same-file constant names one string literal", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String PREFIX = "ti";
+  private static final String JOINED = PREFIX + "ck";
+  private static final String COMPUTED = name();
+  private final String INSTANCE = "jump";
+  private static String MUTABLE = "jump";
+
+  @Inject(method = Other.NAME, at = @At("HEAD"))
+  private void onA(CallbackInfo ci) {}
+
+  @Inject(method = PREFIX + "ck", at = @At("HEAD"))
+  private void onB(CallbackInfo ci) {}
+
+  @Inject(method = JOINED, at = @At("HEAD"))
+  private void onC(CallbackInfo ci) {}
+
+  @Inject(method = {COMPUTED, INSTANCE, MUTABLE, FROM_ELSEWHERE}, at = @At("HEAD"))
+  private void onD(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.injections, []);
+  assert.deepEqual(result.parseWarnings, [
+    "Line 10: @Inject could not parse method attribute (not a string literal).",
+    "Line 13: @Inject could not parse method attribute (not a string literal).",
+    "Line 16: @Inject could not parse method attribute (not a string literal).",
+    "Line 19: @Inject could not parse method array element (not a string literal).",
+    "Line 19: @Inject could not parse method array element (not a string literal).",
+    "Line 19: @Inject could not parse method array element (not a string literal).",
+    "Line 19: @Inject could not parse method array element (not a string literal)."
+  ]);
+});
+
+test("parseMixinSource reads a selector constant only from the class that declares the injector", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String OUTER = "tick";
+
+  @Inject(method = INNER, at = @At("HEAD"))
+  private void onOuter(CallbackInfo ci) {}
+
+  @Mixin(Other.class)
+  abstract static class Nested {
+    private static final String INNER = "jump";
+
+    @Inject(method = OUTER, at = @At("HEAD"))
+    private void onNested(CallbackInfo ci) {}
+
+    @Inject(method = INNER, at = @At("HEAD"))
+    private void onOwn(CallbackInfo ci) {}
+  }
+
+  static class Helper {
+    static final String HELPER = "render";
+  }
+
+  @Inject(method = {HELPER, OUTER}, at = @At("HEAD"))
+  private void onHelper(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(
+    result.injections.map((entry) => ({ method: entry.method, line: entry.line })),
+    [
+      { method: "jump", line: 16 },
+      { method: "tick", line: 24 }
+    ]
+  );
+  assert.deepEqual(result.parseWarnings, [
+    "Line 6: @Inject could not parse method attribute (not a string literal).",
+    "Line 13: @Inject could not parse method attribute (not a string literal).",
+    "Line 24: @Inject could not parse method array element (not a string literal)."
+  ]);
+});
+
+test("parseMixinSource takes no selector constant from text inside a string literal", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String NOTE = "static final String NAME = \\"tick\\";";
+  String s = "static final String OTHER = " + ";";
+
+  @Inject(method = {NAME, OTHER}, at = @At("HEAD"))
+  private void onTick(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.injections, []);
+  assert.deepEqual(result.parseWarnings, [
+    "Line 7: @Inject could not parse method array element (not a string literal).",
+    "Line 7: @Inject could not parse method array element (not a string literal)."
+  ]);
+});
+
+test("parseMixinSource leaves a selector constant declared twice with different values in one class unread", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String NAME = "tick";
+  private static final String NAME = "jump";
+
+  @Inject(method = NAME, at = @At("HEAD"))
+  private void onTick(CallbackInfo ci) {}
+}
+`;
+  const result = parseMixinSource(source);
+
+  assert.deepEqual(result.injections, []);
+  assert.deepEqual(result.parseWarnings, ["Line 7: @Inject could not parse method attribute (not a string literal)."]);
+});

@@ -656,10 +656,11 @@ test("validateParsedMixin classifies 'missing method attribute' warning as parse
   const warnings: string[] = [];
 
   const result = validateParsedMixin(parsed, targetMembers, warnings);
-  assert.ok(result.structuredWarnings);
-  const parseSw = result.structuredWarnings!.find((sw) => sw.category === "parse");
-  assert.ok(parseSw);
-  assert.equal(parseSw!.severity, "warning");
+  // The unread injector is reported as an issue, so it is classified there rather than among the warnings.
+  assert.equal(result.structuredWarnings, undefined);
+  const parseIssue = result.issues.find((issue) => issue.category === "parse");
+  assert.ok(parseIssue);
+  assert.equal(parseIssue!.severity, "warning");
 });
 
 test("@Accessor error includes inference hint with prefix removal", () => {

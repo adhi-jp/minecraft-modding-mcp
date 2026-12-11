@@ -136,7 +136,7 @@ const BAD_MIXIN = [
 const MISSING_TARGET_MIXIN = [
   "package com.example.mixin;",
   "import org.spongepowered.asm.mixin.Mixin;",
-  '@Mixin(targets = "a.b.Missing")',
+  '@Mixin(targets = "net.minecraft.Missing")',
   "public abstract class MissingMixin {}",
   ""
 ].join("\n");
@@ -151,13 +151,22 @@ const NO_METHOD_MIXIN = [
   "}",
   ""
 ].join("\n");
+/** A mixin whose `@Mixin` names no target, which the parser warns about without naming a member. */
+const NO_TARGET_MIXIN = [
+  "package com.example.mixin;",
+  "import org.spongepowered.asm.mixin.Mixin;",
+  "@Mixin({})",
+  "public abstract class NoTargetMixin {}",
+  ""
+].join("\n");
 const MIXIN_SOURCES: Record<string, string> = {
   GoodMixin: GOOD_MIXIN,
   BadMixin: BAD_MIXIN,
   MissingMixin: MISSING_TARGET_MIXIN,
   NoMethodMixin: NO_METHOD_MIXIN,
-  // The same injector on the same line, so the parser warns about it in the same words.
-  OtherNoMethodMixin: NO_METHOD_MIXIN.replace("class NoMethodMixin", "class OtherNoMethodMixin")
+  NoTargetMixin: NO_TARGET_MIXIN,
+  // The same warning in the same words from a second mixin.
+  OtherNoTargetMixin: NO_TARGET_MIXIN.replace("class NoTargetMixin", "class OtherNoTargetMixin")
 };
 
 type ProjectSpec = {
@@ -237,8 +246,10 @@ const BARE = writeProject("bare", { mixins: ["GoodMixin"] });
 const WIDENER_ONLY = writeProject("widener-only", { version: OBF_VERSION, accessWidener: "valid" });
 /** 1.21.10, no mapping declared, one mixin whose injector names no method. */
 const NO_METHOD = writeProject("no-method", { version: OBF_VERSION, mixins: ["NoMethodMixin"] });
-/** As NO_METHOD, with a second mixin that draws the same warning. */
-const TWO_NO_METHOD = writeProject("two-no-method", { version: OBF_VERSION, mixins: ["NoMethodMixin", "OtherNoMethodMixin"] });
+/** 1.21.10, no mapping declared, one mixin whose `@Mixin` names no target. */
+const NO_TARGET = writeProject("no-target", { version: OBF_VERSION, mixins: ["NoTargetMixin"] });
+/** As NO_TARGET, with a second mixin that draws the same warning. */
+const TWO_NO_TARGET = writeProject("two-no-target", { version: OBF_VERSION, mixins: ["NoTargetMixin", "OtherNoTargetMixin"] });
 /** Version and mapping declared, nothing to validate. */
 const EMPTY = writeProject("empty", { version: MOJ_VERSION, mojangMappings: true });
 /** 26.1, whose build declares no mapping (26.1 ships Mojang names), with the valid mixin. */
@@ -682,18 +693,18 @@ test("mixin-validate matches validate-mixin for inline source, files, configs an
 });
 
 test("each mixin's warning in a batch names its mixin, so the same line from two mixins stays two warnings", async () => {
-  const warning = "Line 10: @Inject missing method attribute.";
+  const warning = "No @Mixin annotation target found.";
   const forms: Array<[string, string, Record<string, unknown>]> = [
-    ["paths", "mixin-validate", { paths: ["NoMethodMixin", "OtherNoMethodMixin"].map((name) => mixinPath(TWO_NO_METHOD, name)) }],
-    ["configPaths", "mixin-validate", { configPaths: [configOf(TWO_NO_METHOD)], projectPath: TWO_NO_METHOD }],
-    ["project", "project-validate", { projectPath: TWO_NO_METHOD, scope: "vanilla" }]
+    ["paths", "mixin-validate", { paths: ["NoTargetMixin", "OtherNoTargetMixin"].map((name) => mixinPath(TWO_NO_TARGET, name)) }],
+    ["configPaths", "mixin-validate", { configPaths: [configOf(TWO_NO_TARGET)], projectPath: TWO_NO_TARGET }],
+    ["project", "project-validate", { projectPath: TWO_NO_TARGET, scope: "vanilla" }]
   ];
   for (const detail of DETAIL_LEVELS) {
     for (const [label, tool, form] of forms) {
       const { envelope } = await catalog(tool, { ...form, version: OBF_VERSION, mapping: "obfuscated", detail });
       assert.equal(envelope.error, undefined, `${label} ${detail}: ${JSON.stringify(envelope.error)}`);
       const messages = envelope.meta.warnings?.map((entry) => entry.message) ?? [];
-      for (const mixin of ["NoMethodMixin", "OtherNoMethodMixin"]) {
+      for (const mixin of ["NoTargetMixin", "OtherNoTargetMixin"]) {
         assert.ok(messages.includes(`${mixin}: ${warning}`), `${label} ${detail}: ${mixin}'s warning; got ${JSON.stringify(messages)}`);
       }
       assert.equal(messages.includes(warning), false, `${label} ${detail}: no warning without its mixin`);
@@ -702,20 +713,20 @@ test("each mixin's warning in a batch names its mixin, so the same line from two
 });
 
 test("a mixin's own warnings reach meta.warnings in every input form and at every detail level", async () => {
-  const warning = "Line 10: @Inject missing method attribute.";
+  const warning = "No @Mixin annotation target found.";
   const forms: Array<[string, string, Record<string, unknown>]> = [
-    ["source", "mixin-validate", { source: NO_METHOD_MIXIN }],
-    ["paths", "mixin-validate", { paths: [mixinPath(NO_METHOD, "NoMethodMixin")] }],
-    ["configPaths", "mixin-validate", { configPaths: [configOf(NO_METHOD)], projectPath: NO_METHOD }],
-    ["discover", "mixin-validate", { discover: true, projectPath: NO_METHOD }],
-    ["project", "project-validate", { projectPath: NO_METHOD, scope: "vanilla" }]
+    ["source", "mixin-validate", { source: NO_TARGET_MIXIN }],
+    ["paths", "mixin-validate", { paths: [mixinPath(NO_TARGET, "NoTargetMixin")] }],
+    ["configPaths", "mixin-validate", { configPaths: [configOf(NO_TARGET)], projectPath: NO_TARGET }],
+    ["discover", "mixin-validate", { discover: true, projectPath: NO_TARGET }],
+    ["project", "project-validate", { projectPath: NO_TARGET, scope: "vanilla" }]
   ];
   for (const detail of DETAIL_LEVELS) {
     for (const [label, tool, form] of forms) {
       const { envelope } = await catalog(tool, { ...form, version: OBF_VERSION, mapping: "obfuscated", detail });
       assert.equal(envelope.error, undefined, `${label} ${detail}: ${JSON.stringify(envelope.error)}`);
       // A batch names the mixin a warning belongs to; the one inline source needs no name.
-      const expected = label === "source" ? warning : `NoMethodMixin: ${warning}`;
+      const expected = label === "source" ? warning : `NoTargetMixin: ${warning}`;
       assert.ok(
         envelope.meta.warnings?.some((entry) => entry.message === expected),
         `${label} ${detail}: the parser's warning is in meta.warnings; got ${JSON.stringify(envelope.meta.warnings?.map((entry) => entry.message))}`
@@ -978,7 +989,7 @@ test("mixin-validate standard turns the in-result suggestions into symbol-check 
       (action) =>
         action.tool === "symbol-check" &&
         action.params.symbols[0].kind === "class" &&
-        action.params.symbols[0].className === "a.b.Missing" &&
+        action.params.symbols[0].className === "net.minecraft.Missing" &&
         action.params.target.version === OBF_VERSION &&
         action.params.mapping === "obfuscated"
     ),
@@ -1039,6 +1050,101 @@ test("mixin-validate offers no lookup for a target class its source does not qua
   const item = envelope.result!.validation.items[0];
   assert.deepEqual(item.issues.map((issue: Record<string, any>) => [issue.kind, issue.target]), [["target-not-found", "C"]]);
   assert.equal(envelope.meta.nextActions, undefined, "no lookup by the simple name C, which answers not found whatever exists");
+});
+
+test("mixin-validate reports an injector whose method it could not read as a parse issue, so the item is partial", async () => {
+  const unreadable = [
+    ...MIXIN_IMPORTS,
+    "@Mixin(C.class)",
+    "public abstract class UnreadMixin {",
+    "  private static final String PREFIX = \"m\";",
+    "  @Inject(method = Other.NAME, at = @At(\"HEAD\"))",
+    "  private void onA() {}",
+    "  @Inject(method = PREFIX + \"x\", at = @At(\"HEAD\"))",
+    "  private void onB() {}",
+    "}",
+    ""
+  ].join("\n");
+  const { envelope } = await catalog("mixin-validate", { source: unreadable, version: OBF_VERSION, mapping: "obfuscated" });
+  const validation = envelope.result!.validation;
+  const item = validation.items[0];
+  assert.equal(item.status, "partial", `an unread injector leaves the verdict open: ${JSON.stringify(item)}`);
+  assert.equal(validation.status, "partial", "a batch holding it is not ok");
+  assert.deepEqual(
+    item.issues.map((issue: Record<string, any>) => [issue.severity, issue.annotation, issue.category, issue.confidence, issue.issueOrigin, issue.message]),
+    [
+      ["warning", "@Inject", "parse", "uncertain", "parser_limitation", "Line 10: @Inject could not parse method attribute (not a string literal)."],
+      ["warning", "@Inject", "parse", "uncertain", "parser_limitation", "Line 12: @Inject could not parse method attribute (not a string literal)."]
+    ]
+  );
+  assert.equal(item.summary.parseWarnings, 2);
+
+  const config = await catalog("mixin-validate", { configPaths: [configOf(NO_METHOD)], projectPath: NO_METHOD, version: OBF_VERSION, mapping: "obfuscated" });
+  assert.deepEqual(
+    config.envelope.result!.validation.items.map((entry: Record<string, any>) => [entry.className, entry.status, entry.issues.map((issue: Record<string, any>) => issue.message)]),
+    [["NoMethodMixin", "partial", ["Line 10: @Inject missing method attribute."]]]
+  );
+  assert.equal(config.envelope.result!.validation.status, "partial");
+  const project = await catalog("project-validate", { projectPath: NO_METHOD, scope: "vanilla", version: OBF_VERSION, mapping: "obfuscated" });
+  assert.equal(project.envelope.result!.project.status, "partial", "project-validate counts the config partial too");
+});
+
+test("mixin-validate leaves a target outside Minecraft's packages unverified, offers it no lookup, and still fails a missing Minecraft class", async () => {
+  const targeting = (name: string, imported: string) => [
+    "package com.example.mixin;",
+    "import org.spongepowered.asm.mixin.Mixin;",
+    "import org.spongepowered.asm.mixin.Shadow;",
+    "import org.spongepowered.asm.mixin.injection.Inject;",
+    "import org.spongepowered.asm.mixin.injection.At;",
+    `import ${imported};`,
+    `@Mixin(value = ${name}.class, remap = false)`,
+    "public abstract class TargetMixin {",
+    "  @Shadow private int ticks;",
+    '  @Inject(method = "tick", at = @At("HEAD"))',
+    "  private void onTick() {}",
+    "}",
+    ""
+  ].join("\n");
+  for (const imported of ["com.example.client.diagnostics.ModWidget", "net.minecarft.world.ModWidget"]) {
+    const { envelope } = await catalog("mixin-validate", {
+      source: targeting("ModWidget", imported),
+      version: OBF_VERSION,
+      mapping: "obfuscated",
+      detail: "standard"
+    });
+    const item = envelope.result!.validation.items[0];
+    assert.equal(item.status, "partial", `${imported}: not invalid; ${JSON.stringify(item)}`);
+    assert.deepEqual(
+      item.issues.map((issue: Record<string, any>) => [issue.severity, issue.confidence, issue.issueOrigin, issue.falsePositiveRisk, issue.message]),
+      [[
+        "warning",
+        "uncertain",
+        "tool_issue",
+        "high",
+        `Could not find "${imported}" in the Minecraft jar. Check the import or spelling; a target outside Minecraft (another mod, a library, or this mod's own class) cannot be verified here. Member checks were skipped.`
+      ]],
+      imported
+    );
+    assert.deepEqual([item.summary.membersSkipped, item.summary.membersValidated], [2, 0], `${imported}: its members are skipped`);
+    assert.equal(envelope.meta.nextActions, undefined, `${imported}: no lookup against the Minecraft artifact`);
+  }
+
+  const minecraft = await catalog("mixin-validate", {
+    source: targeting("Gone", "net.minecraft.world.Gone"),
+    version: OBF_VERSION,
+    mapping: "obfuscated",
+    detail: "standard"
+  });
+  const failed = minecraft.envelope.result!.validation.items[0];
+  assert.equal(failed.status, "invalid", "a missing class in Minecraft's packages is a definite error");
+  assert.deepEqual(
+    failed.issues.map((issue: Record<string, any>) => [issue.severity, issue.kind, issue.message]),
+    [["error", "target-not-found", 'Target class "Gone" not found in game jar.']]
+  );
+  assert.ok(
+    minecraft.envelope.meta.nextActions?.some((action) => action.tool === "symbol-check" && action.params.symbols[0].className === "net.minecraft.world.Gone"),
+    "positive control: a missing Minecraft class is offered a lookup"
+  );
 });
 
 test("mixin-validate reduces a passing item at summary to what names it and its status", async () => {

@@ -391,19 +391,53 @@ test("validateParsedMixin handles representative parse warning flows", async (t)
       }
     },
     {
-      name: "keeps non-accessor/shadow parse warnings in warnings[]",
+      name: "escalates an injector whose method could not be read to an issue naming the injector",
       run: () => {
-        const parsed = makeParsedMixin({
-          parseWarnings: ["Line 3: @Inject missing method attribute."]
-        });
+        const unread = [
+          "Line 3: @Inject missing method attribute.",
+          "Line 5: @WrapOperation could not parse method attribute (not a string literal).",
+          "Line 7: @Redirect could not parse method array element (not a string literal).",
+          "Line 9: @ModifyArg method array is empty."
+        ];
+        const parsed = makeParsedMixin({ parseWarnings: unread });
         const targetMembers = new Map<string, ResolvedTargetMembers>([
           ["PlayerEntity", makeTargetMembers("PlayerEntity", {})]
         ]);
         const warnings: string[] = [];
 
         const result = validateParsedMixin(parsed, targetMembers, warnings);
+        assert.deepEqual(
+          result.issues.map((issue) => [issue.severity, issue.kind, issue.annotation, issue.message]),
+          [
+            ["warning", "unknown-annotation", "@Inject", unread[0]],
+            ["warning", "unknown-annotation", "@WrapOperation", unread[1]],
+            ["warning", "unknown-annotation", "@Redirect", unread[2]],
+            ["warning", "unknown-annotation", "@ModifyArg", unread[3]]
+          ]
+        );
+        for (const issue of result.issues) {
+          assert.equal(issue.confidence, "uncertain");
+          assert.equal(issue.category, "parse");
+          assert.equal(issue.issueOrigin, "parser_limitation");
+          assert.equal(issue.falsePositiveRisk, "high");
+        }
+        assert.deepEqual(warnings, [], "each unread injector is an issue, not a plain warning");
+        assert.equal(result.summary.parseWarnings, 4);
+        assert.equal(result.valid, true);
+        assert.equal(result.validationStatus, "partial", "an injector that was not checked leaves the verdict open");
+      }
+    },
+    {
+      name: "keeps a parse warning that names no member in warnings[]",
+      run: () => {
+        const parsed = makeParsedMixin({ parseWarnings: ["No @Mixin annotation target found."] });
+        const warnings: string[] = [];
+
+        const result = validateParsedMixin(parsed, new Map<string, ResolvedTargetMembers>([
+          ["PlayerEntity", makeTargetMembers("PlayerEntity", {})]
+        ]), warnings);
         assert.equal(result.issues.length, 0);
-        assert.ok(warnings.some((warning) => warning.includes("@Inject")));
+        assert.deepEqual(warnings, ["No @Mixin annotation target found."]);
         assert.equal(result.summary.parseWarnings, 0);
       }
     }
@@ -524,4 +558,95 @@ test("validateParsedMixin warningMode=full preserves all warnings (default)", ()
   assert.equal(result.warnings.length, 2);
   assert.ok(result.structuredWarnings);
   assert.equal(result.aggregatedWarnings, undefined);
+});
+
+test("validateParsedMixin leaves a target outside Minecraft's packages unverified instead of failing it", () => {
+  const cases: Array<{ name: string; parsed: ParsedMixin; qualified: string }> = [
+    {
+      name: "imported from another package",
+      parsed: makeParsedMixin({
+        targets: [{ className: "ModWidget" }],
+        imports: new Map([["ModWidget", "jp.example.client.diagnostics.ModWidget"]]),
+        injections: [{ annotation: "Inject", method: "tick", line: 7 }],
+        shadows: [{ kind: "field", name: "ticks", line: 5 }]
+      }),
+      qualified: "jp.example.client.diagnostics.ModWidget"
+    },
+    {
+      name: "misspelled Minecraft package",
+      parsed: makeParsedMixin({
+        targets: [{ className: "Foo" }],
+        imports: new Map([["Foo", "net.minecarft.world.Foo"]]),
+        injections: [{ annotation: "Inject", method: "tick", line: 7 }],
+        shadows: [{ kind: "field", name: "ticks", line: 5 }]
+      }),
+      qualified: "net.minecarft.world.Foo"
+    },
+    {
+      name: "written qualified in a string target",
+      parsed: makeParsedMixin({
+        targets: [{ className: "com.example.lib.Widget" }],
+        injections: [{ annotation: "Inject", method: "tick", line: 7 }],
+        shadows: [{ kind: "field", name: "ticks", line: 5 }]
+      }),
+      qualified: "com.example.lib.Widget"
+    }
+  ];
+  for (const testCase of cases) {
+    const result = validateParsedMixin(testCase.parsed, new Map(), [], makeProvenance(), undefined, undefined, true);
+
+    assert.equal(result.issues.length, 1, testCase.name);
+    const [issue] = result.issues;
+    assert.equal(issue.severity, "warning", testCase.name);
+    assert.equal(issue.confidence, "uncertain", testCase.name);
+    assert.equal(issue.issueOrigin, "tool_issue", testCase.name);
+    assert.equal(issue.falsePositiveRisk, "high", testCase.name);
+    assert.equal(
+      issue.message,
+      `Could not find "${testCase.qualified}" in the Minecraft jar. Check the import or spelling; a target outside Minecraft (another mod, a library, or this mod's own class) cannot be verified here. Member checks were skipped.`,
+      testCase.name
+    );
+    assert.equal(issue.suggestedCall, undefined, `${testCase.name}: no lookup against the Minecraft artifact`);
+    assert.deepEqual(
+      result.resolvedMembers?.map((member) => [member.name, member.status]),
+      [["tick", "skipped"], ["ticks", "skipped"]],
+      testCase.name
+    );
+    assert.equal(result.valid, true, testCase.name);
+    assert.equal(result.validationStatus, "partial", testCase.name);
+  }
+});
+
+test("validateParsedMixin keeps a missing target in Minecraft's packages, or of unknown package, a definite error", () => {
+  const cases: Array<{ name: string; parsed: ParsedMixin }> = [
+    {
+      name: "net.minecraft import",
+      parsed: makeParsedMixin({
+        targets: [{ className: "Gone" }],
+        imports: new Map([["Gone", "net.minecraft.world.Gone"]])
+      })
+    },
+    {
+      name: "com.mojang.blaze3d import",
+      parsed: makeParsedMixin({
+        targets: [{ className: "Gone" }],
+        imports: new Map([["Gone", "com.mojang.blaze3d.Gone"]])
+      })
+    },
+    {
+      name: "simple name nothing imports",
+      parsed: makeParsedMixin({ targets: [{ className: "Gone" }] })
+    }
+  ];
+  for (const testCase of cases) {
+    const result = validateParsedMixin(testCase.parsed, new Map(), [], makeProvenance(), undefined, undefined, true);
+
+    assert.deepEqual(
+      result.issues.map((issue) => [issue.severity, issue.kind, issue.message]),
+      [["error", "target-not-found", `Target class "Gone" not found in game jar.`]],
+      testCase.name
+    );
+    assert.equal(result.valid, false, testCase.name);
+    assert.equal(result.validationStatus, "invalid", testCase.name);
+  }
 });

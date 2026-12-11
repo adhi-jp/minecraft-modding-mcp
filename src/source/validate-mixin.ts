@@ -1,5 +1,5 @@
 import { lstat, readFile } from "node:fs/promises";
-import { isAbsolute, dirname, resolve as resolvePath } from "node:path";
+import { basename, isAbsolute, dirname, resolve as resolvePath } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 
@@ -17,6 +17,7 @@ import {
   validateParsedMixin
 } from "../mixin-validator.js";
 import { selectNestedMixin } from "../mixin-parser.js";
+import { isSkippedForOutsideTarget } from "../mixin/parsed-validator.js";
 import { normalizePathForHost } from "../path-converter.js";
 import type { SourceService } from "../source-service.js";
 import type {
@@ -109,6 +110,22 @@ const MIXIN_PROJECT_DISCOVERY_IGNORES = [
   "**/out/**",
   "**/node_modules/**"
 ] as const;
+
+/**
+ * The `java` directory beside the nearest `resources` directory above a config file: its own
+ * source set's classes (`src/gametest/java` for `src/gametest/resources/x.mixins.json`).
+ * Undefined when no ancestor is named `resources`.
+ */
+function configOwnSourceRoot(configPath: string): string | undefined {
+  let dir = dirname(configPath);
+  while (dirname(dir) !== dir) {
+    if (basename(dir) === "resources") {
+      return resolvePath(dirname(dir), "java");
+    }
+    dir = dirname(dir);
+  }
+  return undefined;
+}
 
 function annotateValidateMixinError(err: unknown, stage: ValidateMixinStage): AppError {
   if (isAppError(err)) {
@@ -383,7 +400,8 @@ function shouldRetryValidateMixinWithMavenFirst(
   svc: SourceService,
   input: ValidateMixinSingleInput,
   result: MixinValidationResult,
-  eligibilityIssues: MixinValidationResult["issues"]
+  eligibilityIssues: MixinValidationResult["issues"],
+  eligibilityMembers: MixinValidationResult["resolvedMembers"]
 ): boolean {
   const initialPriority = input.retryState?.initialSourcePriority ?? input.sourcePriority ?? svc.config.mappingSourcePriority;
   if (input.retryState?.attempted || initialPriority !== "loom-first") {
@@ -400,7 +418,12 @@ function shouldRetryValidateMixinWithMavenFirst(
   ) {
     return false;
   }
-  if (result.summary.membersSkipped > 0) {
+  // A member skipped only because its target lies outside Minecraft's packages would be
+  // skipped again from any other source of the same jar, so it alone is no reason to retry.
+  const skippedOtherwise = eligibilityMembers
+    ? eligibilityMembers.some((member) => member.status === "skipped" && !isSkippedForOutsideTarget(member))
+    : result.summary.membersSkipped > 0;
+  if (skippedOtherwise) {
     return true;
   }
   // eligibilityIssues is the pre-category-filter issue list: a display
@@ -645,6 +668,8 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
   // change maven-first retry eligibility).
   refreshMixinValidationOutcome(result);
   const issuesForRetryEligibility = result.issues;
+  // Captured before a compact report drops them.
+  const membersForRetryEligibility = result.resolvedMembers;
   const preCategoryFilterValid = result.valid;
   const preCategoryFilterValidationStatus = result.validationStatus;
   const preCategoryFilterQuickSummary = result.quickSummary;
@@ -716,7 +741,7 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     };
   }
 
-  if (shouldRetryValidateMixinWithMavenFirst(svc, input, result, issuesForRetryEligibility)) {
+  if (shouldRetryValidateMixinWithMavenFirst(svc, input, result, issuesForRetryEligibility, membersForRetryEligibility)) {
     const retryWarning =
       `Retrying validate-mixin with sourcePriority="maven-first" after partial validation using "${currentSourcePriority}".`;
     try {
@@ -866,6 +891,12 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
       }
       sourceRootCandidates = detected.length > 0 ? detected : ["src/main/java"];
     }
+    // A config's classes sit first in its own source set (a `gametest` or `client` set
+    // beside `main`); a caller's explicit roots are used as given.
+    const ownSourceRoot = input.sourceRoots && input.sourceRoots.length > 0
+      ? undefined
+      : configOwnSourceRoot(resolvedConfigPath);
+    const lookupRoots = ownSourceRoot === undefined ? sourceRootCandidates : [ownSourceRoot, ...sourceRootCandidates];
 
     for (const cls of classNames) {
       // The entry's own file wins; a `$`-qualified entry without one is a nested class
@@ -873,7 +904,7 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
       const candidates = configEntrySourceCandidates(pkg, cls);
       let resolved: { sourcePath: string; nestedClassPath?: string[] } | undefined;
       for (const candidate of candidates) {
-        for (const root of sourceRootCandidates) {
+        for (const root of lookupRoots) {
           const sourcePath = resolvePath(projectBase, root, candidate.relativePath);
           if (mayProbe(sourcePath) && await pathExists(sourcePath)) {
             resolved = { sourcePath, nestedClassPath: candidate.nestedClassPath };

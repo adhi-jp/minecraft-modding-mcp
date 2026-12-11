@@ -891,3 +891,61 @@ public abstract class MultiTargetMixin {
     assert.deepEqual(scoped, unscoped, source);
   }
 });
+
+test("validateParsedMixin checks a @WrapMethod's method against the target", () => {
+  const source = (method: string) => `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  @WrapMethod(method = "${method}")
+  private void wrap(Operation<Void> original) {}
+}
+`;
+  const targetMembers = () => new Map([["PlayerEntity", makeTargetMembers("PlayerEntity", { methods: ["tick"] })]]);
+
+  const existing = validateParsedMixin(parseMixinSource(source("tick")), targetMembers(), []);
+  assert.deepEqual(existing.issues, []);
+  assert.deepEqual(
+    existing.resolvedMembers?.map((member) => [member.annotation, member.name, member.status]),
+    [["@WrapMethod", "tick", "resolved"]]
+  );
+  assert.equal(existing.summary.injections, 1);
+  assert.equal(existing.validationStatus, "full");
+
+  const missing = validateParsedMixin(parseMixinSource(source("tock")), targetMembers(), []);
+  assert.deepEqual(
+    missing.issues.map((issue) => [issue.severity, issue.kind, issue.annotation, issue.target]),
+    [["error", "method-not-found", "@WrapMethod", "PlayerEntity#tock"]]
+  );
+  assert.equal(missing.valid, false);
+  assert.equal(missing.validationStatus, "invalid");
+});
+
+test("validateParsedMixin checks the value of a same-file constant named as a method selector", () => {
+  const source = `
+@Mixin(PlayerEntity.class)
+public abstract class PlayerMixin {
+  private static final String TICK = "tick";
+  private static final String GONE = "vanished";
+
+  @Inject(method = TICK, at = @At("HEAD"))
+  private void onTick(CallbackInfo ci) {}
+
+  @Inject(method = {GONE, "attack"}, at = @At("HEAD"))
+  private void onOther(CallbackInfo ci) {}
+}
+`;
+  const result = validateParsedMixin(
+    parseMixinSource(source),
+    new Map([["PlayerEntity", makeTargetMembers("PlayerEntity", { methods: ["tick", "attack"] })]]),
+    []
+  );
+
+  assert.deepEqual(
+    result.resolvedMembers?.map((member) => [member.name, member.status]),
+    [["tick", "resolved"], ["vanished", "not-found"], ["attack", "resolved"]]
+  );
+  assert.deepEqual(
+    result.issues.map((issue) => [issue.kind, issue.target, issue.line]),
+    [["method-not-found", "PlayerEntity#vanished", 10]]
+  );
+});

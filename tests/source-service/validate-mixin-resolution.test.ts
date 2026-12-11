@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import type { Config } from "../../src/types.ts";
@@ -1299,6 +1299,88 @@ test("SourceService validateMixin discovers representative config and project la
       }
     },
     {
+      name: "a config under a source set's resources finds its classes in that source set's java",
+      run: async ({ root, service }) => {
+        const sets = ["gametest", "clientGametest"];
+        for (const set of sets) {
+          const javaRoot = join(root, "src", set, "java", "com", "example", set);
+          await mkdir(javaRoot, { recursive: true });
+          await mkdir(join(root, "src", set, "resources"), { recursive: true });
+          await writeFile(join(javaRoot, "ProbeMixin.java"), buildServerMixinSource().replace("__CLASS__", "ProbeMixin"), "utf8");
+          await writeFile(
+            join(root, "src", set, "resources", `${set}.mixins.json`),
+            JSON.stringify({ package: `com.example.${set}`, mixins: ["ProbeMixin"] }),
+            "utf8"
+          );
+        }
+
+        const result = await service.validateMixin({
+          input: {
+            mode: "config",
+            configPaths: sets.map((set) => join(root, "src", set, "resources", `${set}.mixins.json`))
+          },
+          projectPath: root,
+          version: "1.21",
+          mapping: "obfuscated"
+        });
+
+        assert.deepEqual(
+          result.results.map((entry) => [entry.source.path, entry.error, entry.result?.valid]),
+          sets.map((set) => [join(root, "src", set, "java", "com", "example", set, "ProbeMixin.java"), undefined, true])
+        );
+      }
+    },
+    {
+      name: "a class present in two source sets is read from the set whose resources hold the config",
+      run: async ({ root, service }) => {
+        const relative = ["com", "example", "mixin", "SharedMixin.java"];
+        const mainFile = join(root, "src", "main", "java", ...relative);
+        const gametestFile = join(root, "src", "gametest", "java", ...relative);
+        await mkdir(dirname(mainFile), { recursive: true });
+        await mkdir(dirname(gametestFile), { recursive: true });
+        // The main copy injects into a method the target lacks; the gametest copy has no members.
+        await writeFile(
+          mainFile,
+          [
+            "import net.minecraft.server.Main;",
+            "import org.spongepowered.asm.mixin.Mixin;",
+            "import org.spongepowered.asm.mixin.injection.Inject;",
+            "",
+            "@Mixin(Main.class)",
+            "public abstract class SharedMixin {",
+            '  @Inject(method = "absent", at = @At("HEAD"))',
+            "  private void onAbsent(CallbackInfo ci) {}",
+            "}"
+          ].join("\n"),
+          "utf8"
+        );
+        await writeFile(gametestFile, buildServerMixinSource().replace("__CLASS__", "SharedMixin"), "utf8");
+        const configs: Record<string, string> = {};
+        for (const set of ["main", "gametest"]) {
+          await mkdir(join(root, "src", set, "resources"), { recursive: true });
+          configs[set] = join(root, "src", set, "resources", `${set}.mixins.json`);
+          await writeFile(configs[set]!, JSON.stringify({ package: "com.example.mixin", mixins: ["SharedMixin"] }), "utf8");
+        }
+
+        const validate = (configPath: string) =>
+          service.validateMixin({
+            input: { mode: "config", configPaths: [configPath] },
+            projectPath: root,
+            version: "1.21",
+            mapping: "obfuscated"
+          });
+        const gametest = await validate(configs.gametest!);
+        assert.equal(gametest.results[0]?.source.path, gametestFile);
+        assert.equal(gametest.results[0]?.result?.valid, true);
+        assert.deepEqual(gametest.results[0]?.result?.issues, []);
+
+        const main = await validate(configs.main!);
+        assert.equal(main.results[0]?.source.path, mainFile);
+        assert.equal(main.results[0]?.result?.valid, false, "positive control: the main copy's injector is checked");
+        assert.deepEqual(main.results[0]?.result?.issues.map((issue) => issue.kind), ["method-not-found"]);
+      }
+    },
+    {
       name: "config mode reports empty mixin configs as warnings instead of invalid input",
       run: async ({ root, service }) => {
         const mixinConfigDir = join(root, "src", "main", "resources");
@@ -1692,4 +1774,160 @@ test("SourceService validateMixin checks a target whose signature fails in the m
   for (const probe of existenceProbes) {
     assert.equal(probe.projectPath, root);
   }
+});
+
+test("SourceService validateMixin does not retry with maven-first only because a target lies outside Minecraft's packages", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-outside-target-retry-"));
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {
+    "net/minecraft/server/Main.class": buildClassFile({
+      internalName: "net/minecraft/server/Main",
+      methods: [{ name: "tick", descriptor: "()V", accessFlags: 0x0001 }]
+    })
+  });
+  const validate = async (source: string, reportMode: "full" | "compact" | "summary-first") => {
+    const service = new SourceService(buildTestConfig(root, { mappingSourcePriority: "loom-first" }));
+    (service as any).versionService = {
+      async resolveVersionJar(version: string) {
+        return { version, jarPath };
+      }
+    };
+    const result = await service.validateMixin({
+      input: { mode: "inline", source },
+      version: "1.21",
+      mapping: "obfuscated",
+      reportMode
+    });
+    const single = result.results[0]?.result;
+    // A summary-first report hoists the shared provenance and the warnings to the top level.
+    return {
+      single,
+      appliedSourcePriority: (single?.provenance ?? result.provenance)?.appliedSourcePriority,
+      warnings: [...(single?.warnings ?? []), ...result.warnings]
+    };
+  };
+  const retryWarning = (warnings: string[] | undefined) =>
+    (warnings ?? []).some((warning) => warning.includes('Retrying validate-mixin with sourcePriority="maven-first"'));
+
+  const outsideOnly = [
+    "import com.example.client.diagnostics.ModWidget;",
+    "import org.spongepowered.asm.mixin.Mixin;",
+    "import org.spongepowered.asm.mixin.injection.Inject;",
+    "import org.spongepowered.asm.mixin.injection.At;",
+    "@Mixin(value = ModWidget.class, remap = false)",
+    "public abstract class ProbeMixin {",
+    '  @Inject(method = "tick", at = @At("HEAD"))',
+    "  private void onTick() {}",
+    "}"
+  ].join("\n");
+  for (const reportMode of ["full", "compact", "summary-first"] as const) {
+    const { single, appliedSourcePriority, warnings } = await validate(outsideOnly, reportMode);
+    assert.equal(single?.validationStatus, "partial", reportMode);
+    assert.equal(single?.summary.membersSkipped, 1, reportMode);
+    assert.deepEqual(
+      single?.issues.map((issue) => [issue.severity, issue.confidence, issue.target]),
+      [["warning", "uncertain", "ModWidget"]],
+      reportMode
+    );
+    assert.equal(retryWarning(warnings), false, `${reportMode}: another source of the same jar cannot hold the target`);
+    assert.equal(appliedSourcePriority, "loom-first", reportMode);
+  }
+
+  // Positive control: a regex selector skipped on the Minecraft target still makes the result worth a retry.
+  const withRegexSkip = [
+    "import org.spongepowered.asm.mixin.Mixin;",
+    "import org.spongepowered.asm.mixin.injection.Inject;",
+    "import org.spongepowered.asm.mixin.injection.At;",
+    '@Mixin(targets = {"com.example.client.diagnostics.ModWidget", "net.minecraft.server.Main"}, remap = false)',
+    "public abstract class ProbeMixin {",
+    '  @Inject(method = "/ti.*/", at = @At("HEAD"))',
+    "  private void onTick() {}",
+    "}"
+  ].join("\n");
+  for (const reportMode of ["full", "compact", "summary-first"] as const) {
+    const { appliedSourcePriority, warnings } = await validate(withRegexSkip, reportMode);
+    assert.equal(retryWarning(warnings), true, `${reportMode}: ${JSON.stringify(warnings)}`);
+    assert.equal(appliedSourcePriority, "maven-first", reportMode);
+  }
+});
+
+test("SourceService validateMixin reports a target outside Minecraft's packages as such when its name also has no mapping", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-outside-target-unmapped-"));
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {});
+  const validate = async (imported: string) => {
+    const service = new SourceService(buildTestConfig(root, { mappingSourcePriority: "loom-first" }));
+    (service as any).versionService = {
+      async resolveVersionJar(version: string) {
+        return { version, jarPath };
+      }
+    };
+    // No class has a mapping entry and the jar holds none of them, so the lookup misses twice.
+    (service as any).mappingService = {
+      async checkMappingHealth() {
+        return { mojangMappingsAvailable: true, tinyMappingsAvailable: true, memberRemapAvailable: true, degradations: [] };
+      },
+      async findMapping() {
+        return { resolved: false, status: "not_found", candidates: [], warnings: [] };
+      },
+      async checkSymbolExists() {
+        return { resolved: false, status: "not_found", candidates: [], warnings: [] };
+      }
+    };
+    (service as any).explorerService = {
+      async getSignature(input: { fqn: string }) {
+        throw new Error(`missing bytecode for ${input.fqn}`);
+      }
+    };
+    const simpleName = imported.slice(imported.lastIndexOf(".") + 1);
+    const result = await service.validateMixin({
+      input: {
+        mode: "inline",
+        source: [
+          `import ${imported};`,
+          "import org.spongepowered.asm.mixin.Mixin;",
+          "import org.spongepowered.asm.mixin.injection.Inject;",
+          "import org.spongepowered.asm.mixin.injection.At;",
+          `@Mixin(value = ${simpleName}.class, remap = false)`,
+          "public abstract class ProbeMixin {",
+          '  @Inject(method = "tick", at = @At("HEAD"))',
+          "  private void onTick() {}",
+          "}"
+        ].join("\n")
+      },
+      version: "1.21",
+      mapping: "mojang",
+      explain: true,
+      reportMode: "full"
+    });
+    return result.results[0]?.result;
+  };
+  const retried = (warnings: string[] | undefined) =>
+    (warnings ?? []).some((warning) => warning.includes('Retrying validate-mixin with sourcePriority="maven-first"'));
+
+  const outside = await validate("com.example.client.diagnostics.ModWidget");
+  assert.ok(
+    outside?.warnings.some((warning) => warning.startsWith('Could not map class "com.example.client.diagnostics.ModWidget"')),
+    `the fixture misses the mapping: ${JSON.stringify(outside?.warnings)}`
+  );
+  assert.deepEqual(
+    outside?.issues.map((issue) => [issue.severity, issue.kind, issue.confidence, issue.message]),
+    [[
+      "warning",
+      "validation-incomplete",
+      "uncertain",
+      'Could not find "com.example.client.diagnostics.ModWidget" in the Minecraft jar. Check the import or spelling; a target outside Minecraft (another mod, a library, or this mod\'s own class) cannot be verified here. Member checks were skipped.'
+    ]]
+  );
+  assert.equal(outside?.issues[0]?.suggestedCall, undefined, "no lookup against the Minecraft artifact");
+  assert.equal(outside?.validationStatus, "partial");
+  assert.equal(outside?.summary.membersSkipped, 1);
+  assert.equal(retried(outside?.warnings), false, "another source of the same jar cannot hold the target");
+  assert.equal(outside?.provenance?.appliedSourcePriority, "loom-first");
+
+  const minecraft = await validate("net.minecraft.server.Gone");
+  assert.deepEqual(minecraft?.issues.map((issue) => issue.kind), ["target-mapping-failed"]);
+  assert.equal(retried(minecraft?.warnings), true, "positive control: a Minecraft class with a mapping miss is retried");
 });
