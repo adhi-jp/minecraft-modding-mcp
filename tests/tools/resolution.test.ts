@@ -475,12 +475,28 @@ test("a dependency version the caller wrote that is not found says how to use th
   assert.doesNotMatch(hint, /pass projectPath/, "the target already carries projectPath");
 });
 
+test("a binary-only dependency with decompilation disabled gets source recovery advice for the requested version", async () => {
+  const dir = join(root, "m2", "com", "example", "binary-dep", "1.0");
+  mkdirSync(dir, { recursive: true });
+  await createJar(join(dir, "binary-dep-1.0.jar"), {
+    "example/Dep.class": buildClassFile({ internalName: "example/Dep" })
+  });
+  const { envelope } = await catalog("artifact-resolve", {
+    target: { kind: "dependency", group: "com.example", name: "binary-dep", dependencyVersion: "1.0" },
+    allowDecompile: false
+  });
+  assert.equal(envelope.error?.code, "ERR_SOURCE_NOT_FOUND");
+  const hints = envelope.error.hints.join(" ");
+  assert.match(hints, /decompil/i);
+  assert.doesNotMatch(hints, /omit dependencyVersion/);
+});
+
 test("the project-version hint follows an existing hint and is left out for other targets and errors", async () => {
   const notFound = (nextAction?: string) =>
     createError({
       code: ERROR_CODES.SOURCE_NOT_FOUND,
       message: 'No source or binary artifact was found for "com.example:dep-lib:9.9.9".',
-      details: { coordinate: "com.example:dep-lib:9.9.9", ...(nextAction !== undefined ? { nextAction } : {}) }
+      details: { coordinate: "com.example:dep-lib:9.9.9", reason: "coordinate-artifact-not-found", ...(nextAction !== undefined ? { nextAction } : {}) }
     });
   const failingWith = (error: Error) =>
     injectedRuntime({
@@ -1232,6 +1248,46 @@ test("class-find on a Jar-in-Jar shell that finds nothing says only the bundled 
   assert.equal(plain.result!.status, "not_found");
   assert.equal(shellWarning(plain), undefined);
   assert.equal((plain.meta.nextActions ?? []).some((action) => action.template === true), false, JSON.stringify(plain.meta));
+});
+
+test("concurrent cold class-find misses on the same Fabric API shell both describe the bundled search", { timeout: 10_000 }, async (t) => {
+  const dir = mkdtempSync(join(root, "class-find-concurrent-shell-"));
+  const config = buildTestConfig(dir);
+  const version = "0.100.0";
+  const localVersion = join(config.localM2Path, "net", "fabricmc", "fabric-api", "fabric-api", version);
+  mkdirSync(localVersion, { recursive: true });
+  const inner = await buildInnerJarBytes({
+    "net/fabricmc/fabric/api/base/Base.class": buildClassFile({ internalName: "net/fabricmc/fabric/api/base/Base" })
+  });
+  await createShellJar(join(localVersion, `fabric-api-${version}.jar`), { "META-INF/jars/fabric-api-base.jar": inner });
+
+  const service = new SourceService(config);
+  const ingest = service.ingestIfNeeded.bind(service);
+  const bothReady = Promise.withResolvers<void>();
+  let ready = 0;
+  let joined = 0;
+  t.mock.method(service, "ingestIfNeeded", async (...args: Parameters<typeof ingest>) => {
+    // Start both real ingests in adjacent turns so the second joins the first.
+    ready += 1;
+    if (ready === 2) bothReady.resolve();
+    await bothReady.promise;
+    if (service.state.inflightArtifactIngests.has(args[0].artifactId)) joined += 1;
+    return ingest(...args);
+  });
+
+  const runtime = injectedRuntime(service);
+  const find = async () => (await runCatalogTool(specOf("class-find"), {
+    target: { kind: "coordinate", coordinate: `net.fabricmc.fabric-api:fabric-api:${version}` },
+    className: "MissingNestedClass"
+  }, runtime)).structuredContent as Envelope;
+  const replies = await Promise.all([find(), find()]);
+
+  assert.equal(joined, 1, "the second request must share the first ingest");
+  for (const reply of replies) {
+    assert.equal(reply.result?.status, "not_found", JSON.stringify(reply));
+    assert.ok(reply.meta.warnings?.some((warning) => warning.code === "bundled-modules-only"), JSON.stringify(reply.meta));
+    assert.ok(reply.meta.nextActions?.some((action) => action.tool === "class-find" && action.template), JSON.stringify(reply.meta));
+  }
 });
 
 test("a mapping refusal under allowDecompile false offers recovery calls that keep allowDecompile false", async () => {

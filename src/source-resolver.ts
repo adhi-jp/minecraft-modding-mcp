@@ -1348,6 +1348,6 @@ export async function resolveSourceTarget(
     message: sawRemoteRepoFailure
       ? `No source or binary artifact was found for "${coordinate}" due to unstable repository responses.`
       : `No source or binary artifact was found for "${coordinate}".`,
-    details: terminalDetails(coordinate)
+    details: { ...terminalDetails(coordinate), ...(!sawRemoteRepoFailure && { reason: "coordinate-artifact-not-found" }) }
   });
 }

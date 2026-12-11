@@ -345,7 +345,8 @@ export async function withCatalogFieldPaths<T>(target: CatalogTarget, run: () =>
     return await run();
   } catch (caughtError) {
     if (target.kind !== "dependency" || !isAppError(caughtError)) throw caughtError;
-    if (caughtError.code === ERROR_CODES.SOURCE_NOT_FOUND && target.dependencyVersion !== undefined) {
+    if (caughtError.code === ERROR_CODES.SOURCE_NOT_FOUND &&
+        caughtError.details?.reason === "coordinate-artifact-not-found" && target.dependencyVersion !== undefined) {
       // A caller often writes the version of a related artifact, such as the
       // umbrella that bundles a module, while the project already pins the
       // module's own version. `nextAction` is the only detail that becomes a hint.

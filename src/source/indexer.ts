@@ -437,6 +437,21 @@ export function getArtifact(svc: SourceService, artifactId: string): ArtifactRow
   return artifact;
 }
 
+/** Reflect the indexed shell state in this caller's resolver result. */
+function reconcileShellState(resolved: ResolvedSourceArtifact, stored: ArtifactRow): void {
+  if (!stored.qualityFlags.includes("shell-jar")) return;
+
+  const qualityFlags = resolved.qualityFlags ?? [];
+  if (!qualityFlags.includes("shell-jar")) {
+    resolved.qualityFlags = [...qualityFlags, "shell-jar"];
+  }
+  const persistedInventory = stored.provenance?.nestedJars;
+  if (resolved.provenance && persistedInventory && !resolved.provenance.nestedJars) {
+    resolved.provenance.nestedJars = persistedInventory;
+  }
+  resolved.isDecompiled = false;
+}
+
 export async function ingestIfNeeded(
   svc: SourceService,
   resolved: ResolvedSourceArtifact,
@@ -463,19 +478,7 @@ export async function ingestIfNeeded(
     meta
   });
   if (existing && reason === "already_current") {
-    if (existingIsShell) {
-      // Reconcile shell state onto the freshly-resolved object so warm-cache
-      // responses carry the same flag and inventory as the first resolve.
-      const qualityFlags = resolved.qualityFlags ?? [];
-      if (!qualityFlags.includes("shell-jar")) {
-        resolved.qualityFlags = [...qualityFlags, "shell-jar"];
-      }
-      const persistedInventory = existing.provenance?.nestedJars;
-      if (resolved.provenance && persistedInventory && !resolved.provenance.nestedJars) {
-        resolved.provenance.nestedJars = persistedInventory;
-      }
-      resolved.isDecompiled = false;
-    }
+    reconcileShellState(resolved, existing);
     await reconcileMojangBinaryJar(svc, resolved);
     // The row's binary_jar_path tracks whatever the resolver just proved usable.
     // Every warm resolve re-walks the filesystem cascade from scratch, so a
@@ -531,8 +534,11 @@ export async function ingestIfNeeded(
     if (stored?.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) {
       return ingestIfNeeded(svc, resolved, decompileDeclined, deferSourceIndex);
     }
-    if (stored?.binaryJarPath && stored.binaryJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)) {
-      resolved.binaryJarPath = stored.binaryJarPath;
+    if (stored) {
+      if (stored.binaryJarPath && stored.binaryJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)) {
+        resolved.binaryJarPath = stored.binaryJarPath;
+      }
+      reconcileShellState(resolved, stored);
     }
     await reconcileMojangBinaryJar(svc, resolved);
     return;
