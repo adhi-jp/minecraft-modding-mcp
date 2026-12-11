@@ -293,6 +293,48 @@ function pipeQueryAsRegex(query: string): string | undefined {
   return expression.length <= MAX_REGEX_QUERY_LENGTH ? expression : undefined;
 }
 
+/**
+ * True when a "|" of the query sits inside a parenthesis group, counted
+ * outside character classes and escapes: `(a|b)` holds one, `[(]|b` and
+ * `\(a|b\)` do not.
+ */
+function pipeInsideGroup(query: string): boolean {
+  let depth = 0;
+  let inClass = false;
+  for (let index = 0; index < query.length; index += 1) {
+    const character = query[index];
+    if (character === "\\") {
+      index += 1;
+    } else if (inClass) {
+      if (character === "]") inClass = false;
+    } else if (character === "[") {
+      inClass = true;
+    } else if (character === "(") {
+      depth += 1;
+    } else if (character === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (character === "|" && depth > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The query as written, when a "|" of it sits inside a group and it compiles
+ * as a search's regular expression: the caller wrote a regular expression, and
+ * escaping its groups would search for their parentheses.
+ */
+function groupedPipeQueryAsRegex(query: string, intent: SourceSearchInput["intent"]): string | undefined {
+  if (!pipeInsideGroup(query)) return undefined;
+  try {
+    compileSearchRegex(query, intent);
+    return query;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The search service's warning for a scope that matches no indexed path: no file was searched. */
 const UNMATCHED_SCOPE_SENTENCE = / matches no indexed file path, so no file was searched\./;
 
@@ -364,9 +406,9 @@ function followUp(
   if (output.hits.length > 0 || (output.warnings ?? []).some(
     (warning) => UNMATCHED_SCOPE_SENTENCE.test(warning) || isShellJarWarning(warning)
   )) return undefined;
-  const regexQuery = pipeSearchedLiterally(input) && !hasQualifiedSymbolAlternative(input)
-    ? pipeQueryAsRegex(input.query)
-    : undefined;
+  const pipeRetry = pipeSearchedLiterally(input) && !hasQualifiedSymbolAlternative(input);
+  const groupedQuery = pipeRetry ? groupedPipeQueryAsRegex(input.query, input.intent) : undefined;
+  const regexQuery = groupedQuery ?? (pipeRetry ? pipeQueryAsRegex(input.query) : undefined);
   if (regexQuery !== undefined) {
     return {
       tool: "source-search",
@@ -378,7 +420,9 @@ function followUp(
         queryMode: input.queryMode === "token" ? "auto" : input.queryMode,
         limit: Math.min(input.limit, MAX_REGEX_HITS)
       },
-      reason: 'Only match "regex" reads "|" as alternatives; this call searches each part as written and matches any of them.'
+      reason: groupedQuery !== undefined
+        ? 'Only match "regex" reads "|" as alternatives; this call searches the query as written as a regular expression.'
+        : 'Only match "regex" reads "|" as alternatives; this call searches each part as written and matches any of them.'
     };
   }
   if (

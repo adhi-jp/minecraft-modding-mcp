@@ -1992,3 +1992,79 @@ test("source-search fails a fileGlob that exceeds its time budget with ERR_INVAL
     assert.ok(elapsedMs < REGEX_TEST_BUDGET_MS + REGEX_BUDGET_SLACK_MS, `stopped after ${elapsedMs.toFixed(0)} ms`);
   });
 });
+
+test("the regex call offered for a pipe query inside a group repeats the query as written", async () => {
+  const target = artifactTarget(MOJANG_ARTIFACT.artifactId);
+  const query = "get(Count|MaxStackSize)\\(";
+  const { envelope } = await search({ target, query, intent: "text", match: "contains" });
+  assert.equal(envelope.result!.status, "not_found");
+  assert.ok(envelope.meta.warnings?.some((entry) => entry.code === "query-pipe-literal"), JSON.stringify(envelope.meta.warnings));
+  assert.deepEqual(envelope.meta.nextActions, [
+    {
+      tool: "source-search",
+      params: {
+        target: { kind: "artifact", artifactId: MOJANG_ARTIFACT.artifactId },
+        query,
+        intent: "text",
+        match: "regex",
+        queryMode: "auto",
+        limit: 20,
+        detail: "standard"
+      },
+      reason: 'Only match "regex" reads "|" as alternatives; this call searches the query as written as a regular expression.'
+    }
+  ]);
+
+  // The offered call reads the group as alternatives, which the literal search could not.
+  const retry = await search(envelope.meta.nextActions![0]!.params);
+  assert.equal(retry.envelope.result!.status, "ok");
+  assert.deepEqual(
+    retry.envelope.result!.hits!.map((hit) => hit.filePath).sort(),
+    ["net/minecraft/world/item/Item.java", "net/minecraft/world/item/ItemStack.java"]
+  );
+});
+
+test("a pipe query whose | is outside a group, or that is no regular expression, keeps the escaped regex call", async () => {
+  const target = artifactTarget(MOJANG_ARTIFACT.artifactId);
+  const cases: Array<[string, string]> = [
+    // No group at all.
+    ["nosuch.part|other.part", "nosuch\\.part|other\\.part"],
+    // A parenthesis inside a character class opens no group.
+    ["[(]|nosuchtoken", "\\[\\(\\]|nosuchtoken"],
+    // An escaped parenthesis opens no group.
+    ["\\(nosuch|other\\)", "\\\\\\(nosuch|other\\\\\\)"],
+    // The | sits inside a group, but the query does not compile as a regular expression.
+    ["(nosuch|other", "\\(nosuch|other"],
+    // A group that closes before the |.
+    ["(nosuch)|other", "\\(nosuch\\)|other"]
+  ];
+  for (const [query, expected] of cases) {
+    const { envelope } = await search({ target, query, intent: "text", match: "contains" });
+    assert.equal(envelope.result!.status, "not_found", query);
+    const [action] = envelope.meta.nextActions ?? [];
+    assert.equal(action?.params.match, "regex", `${query}: ${JSON.stringify(envelope.meta.nextActions)}`);
+    assert.equal(action?.params.query, expected, query);
+    assert.match(action?.reason ?? "", /searches each part as written/, query);
+  }
+});
+
+test("a grouped pipe query keeps the existing exclusions from the regex call", async () => {
+  const target = artifactTarget(MOJANG_ARTIFACT.artifactId);
+  // A qualified symbol alternative cannot keep its package in a combined expression.
+  const qualified = await search({ target, query: "(net.minecraft.world.item.Missing|Other)", match: "exact", mapping: "mojang" });
+  assert.equal(qualified.envelope.result!.status, "not_found");
+  assert.equal(qualified.envelope.meta.nextActions, undefined, JSON.stringify(qualified.envelope.meta.nextActions));
+  // A shell's own index holds none of its bundled classes.
+  const shell = await search({ target: artifactTarget(SHELL_ARTIFACT.artifactId), query: "(Level|Missing)", intent: "text", match: "contains" });
+  assert.equal(shell.envelope.result!.status, "unavailable");
+  assert.equal(shell.envelope.meta.nextActions, undefined, JSON.stringify(shell.envelope.meta.nextActions));
+  // A scope that matches no indexed path searches no file.
+  const unmatched = await search({ target, query: "(getCount|nosuchtoken)", intent: "text", match: "contains", fileGlob: "nosuch/**" });
+  assert.equal(unmatched.envelope.meta.nextActions, undefined, JSON.stringify(unmatched.envelope.meta.nextActions));
+  // A grouped query past the length limit gets no regex call.
+  const tooLong = await search({ target, query: `(${"a".repeat(100)}|${"b".repeat(100)})`, intent: "text", match: "contains" });
+  assert.equal(tooLong.envelope.meta.nextActions, undefined, JSON.stringify(tooLong.envelope.meta.nextActions));
+  // Positive control: the same grouped query without the exclusions gets the regex call as written.
+  const plain = await search({ target, query: "(Level|Missing)", intent: "text", match: "contains" });
+  assert.equal(plain.envelope.meta.nextActions?.[0]?.params.query, "(Level|Missing)");
+});
