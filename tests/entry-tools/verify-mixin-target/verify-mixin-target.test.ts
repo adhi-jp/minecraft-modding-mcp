@@ -1373,6 +1373,10 @@ test("a mixin member name prefixed with a mod id and $ follows the accessor and 
     "@Invoker",
     '@Invoker("tick")\n<returnType> examplemod$invokeTick(<params>);'
   ]);
+  const alias = await fieldService.execute({
+    ...baseInput, member: { kind: "field", name: "active" }, mixinMemberName: "examplemod$getEnabled"
+  });
+  assert.match(alias.accessorAdvice?.reasoning ?? "", /explicitly names the field "active"/);
   // A name that follows no convention after its prefix stays a @Shadow.
   assert.deepEqual(await advice(fieldService, "field", "active", "examplemod$active"), [
     "@Shadow",

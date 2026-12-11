@@ -214,14 +214,14 @@ function inferAnnotation(
     if (member.kind === "field" && ACCESSOR_NAME_RE.test(conventionName(mixinMemberName))) {
       return {
         suggestedAnnotation: "@Accessor",
-        reasoning: `mixin member "${mixinMemberName}" follows the get/set/is convention — inferred field "${member.name}" via prefix removal.`,
+        reasoning: `mixin member "${mixinMemberName}" follows the get/set/is convention. @Accessor explicitly names the field "${member.name}".`,
         exampleSnippet: buildExampleSnippet("@Accessor", member, match, mixinMemberName)
       };
     }
     if (member.kind === "method" && INVOKER_NAME_RE.test(conventionName(mixinMemberName))) {
       return {
         suggestedAnnotation: "@Invoker",
-        reasoning: `mixin member "${mixinMemberName}" follows the invoke/call convention — inferred method "${member.name}" via prefix removal.`,
+        reasoning: `mixin member "${mixinMemberName}" follows the invoke/call convention. @Invoker explicitly names the method "${member.name}".`,
         exampleSnippet: buildExampleSnippet("@Invoker", member, match, mixinMemberName)
       };
     }
