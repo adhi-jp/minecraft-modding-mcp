@@ -60,7 +60,14 @@ if (options.coverage) {
 }
 if (options.lcovPath) {
   mkdirSync(dirname(options.lcovPath), { recursive: true });
-  args.push("--test-reporter=lcov", `--test-reporter-destination=${options.lcovPath}`);
+  // Naming a reporter replaces the default one, so the spec reporter is named
+  // too: without it the log of a coverage run would not say which test failed.
+  args.push(
+    "--test-reporter=spec",
+    "--test-reporter-destination=stdout",
+    "--test-reporter=lcov",
+    `--test-reporter-destination=${options.lcovPath}`
+  );
 }
 
 // Every test file that calls mkdtemp without cleanup lands in this per-run directory, which
