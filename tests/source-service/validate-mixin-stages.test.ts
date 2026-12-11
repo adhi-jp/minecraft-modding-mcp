@@ -692,6 +692,58 @@ test("SourceService validateMixin checks source identity when validation starts 
   assert.match(output.results[2]?.error ?? "", /^Could not read sourcePath .*Missing\.java.*ENOENT/);
 });
 
+test("SourceService validateMixin without a project path bounds a config source by its root as it was when found", async (t) => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "validate-mixin-root-swap-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configDir = join(root, "project");
+  const sourceRoot = join(configDir, "src", "main", "java");
+  const outsideRoot = join(root, "outside");
+  const configPath = join(configDir, "mod.mixins.json");
+  await mkdir(sourceRoot, { recursive: true });
+  await mkdir(outsideRoot);
+  await writeFile(configPath, JSON.stringify({ mixins: ["Example", "Missing"] }));
+  // Both files are blank: a read ends the item with "source must be non-empty."
+  await writeFile(join(sourceRoot, "Example.java"), " ");
+  await writeFile(join(outsideRoot, "Example.java"), " ");
+
+  const validate = async (beforeRead: () => Promise<void>) => {
+    const service = new SourceService(buildTestConfig(root));
+    const validateSingle = service.validateMixinSingle.bind(service);
+    t.mock.method(service, "validateMixinSingle", async (input: Parameters<typeof validateSingle>[0]) => {
+      await beforeRead();
+      return validateSingle(input);
+    });
+    const output = await service.validateMixin({
+      input: { mode: "config", configPaths: [configPath] },
+      version: "1.21",
+      mapping: "obfuscated"
+    });
+    return output.results.map((result) => [result.source.path, result.errorCode, result.error]);
+  };
+
+  const [inside, missing] = await validate(async () => {});
+  assert.deepEqual(
+    inside,
+    [join(sourceRoot, "Example.java"), ERROR_CODES.INVALID_INPUT, "source must be non-empty."],
+    "positive control: the source inside its root is read"
+  );
+  assert.equal(missing?.[0], join(sourceRoot, "Missing.java"));
+  assert.match(String(missing?.[2]), /^Could not read sourcePath .*Missing\.java.*ENOENT/, "a missing file keeps its own diagnostic");
+  const [swapped] = await validate(async () => {
+    // The root found by the lookup is replaced by a link out of the config's directory.
+    if (!(await realpath(sourceRoot)).startsWith(outsideRoot)) {
+      await rename(sourceRoot, join(configDir, "src", "main", "java-moved"));
+      await symlink(outsideRoot, sourceRoot, "dir");
+    }
+  });
+  assert.deepEqual(swapped, [
+    join(sourceRoot, "Example.java"),
+    ERROR_CODES.INVALID_INPUT,
+    `The mixin source "${join(sourceRoot, "Example.java")}" was not read because it is outside the project directory.`
+  ]);
+});
+
 test("SourceService validateMixin project mode does not follow symbolic links back into the project", { timeout: 15000 }, async (t) => {
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await mkdtemp(join(tmpdir(), "validate-mixin-project-symlinks-"));

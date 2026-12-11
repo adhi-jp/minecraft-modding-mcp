@@ -21,16 +21,21 @@ export function isInsideDirectory(root: string, filePath: string): boolean {
   return fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
 }
 
-/** Check a project-controlled file name without opening the file. */
+/**
+ * Check a project-controlled file name without opening the file. `knownRealRoot` is the root's
+ * real path when the caller resolved it earlier, so the same value bounds the caller's own checks
+ * and this one; the read then refuses the file if the root resolves elsewhere by then.
+ */
 export async function checkContainedProjectFile(
   projectPath: string,
   filePath: string,
   refuse: FileRefusal,
-  limit?: FileSizeLimit
+  limit?: FileSizeLimit,
+  knownRealRoot?: string
 ) {
   const root = resolve(projectPath);
   if (!isInsideDirectory(root, resolve(filePath))) throw refuse("it is outside the project directory");
-  const [realRoot, realFile] = await Promise.all([realpath(root), realpath(filePath)]);
+  const [realRoot, realFile] = await Promise.all([knownRealRoot ?? realpath(root), realpath(filePath)]);
   if (!isInsideDirectory(realRoot, realFile)) throw refuse("it is outside the project directory");
   const stats = await stat(realFile, { bigint: true });
   if (!stats.isFile()) throw refuse("it is not a regular file");

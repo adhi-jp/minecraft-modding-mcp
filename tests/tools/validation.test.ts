@@ -438,6 +438,126 @@ for (const [name, config] of Object.entries(CONFINED_MIXIN_CONFIGS)) {
   writeFileSync(join(MIXIN_CONFINED, RESOURCES, `${name}.mixins.json`), JSON.stringify(config));
 }
 
+/**
+ * Mixin configs validated without a project path, so each source is held to
+ * the source root it is looked up in. Every refused layout leads to a mixin
+ * outside its root whose `@Shadow` field is OUTSIDE_MARKER: an absolute
+ * `package`, a class entry that starts with `..`, an in-tree link to a file, a
+ * nested-class entry whose outer file is such a link, a config's own `java`
+ * directory that is a link, a common source root that is a link, and an entry
+ * found nowhere whose path is a link without a real path to a deleted file.
+ * Each has a control: the same mixin inside its root, with field ROOTED_MARKER,
+ * which the validator quotes back as a missing field.
+ */
+const OUTSIDE_MARKER = "outsideMarker4e7a";
+const ROOTED_MARKER = "rootedMarker4e7a";
+const markedMixin = (marker: string) =>
+  GOOD_MIXIN.replace("class GoodMixin", "class Marked").replace("private int d;", `private int ${marker};`);
+const markedOuterMixin = (marker: string) =>
+  [
+    ...MIXIN_IMPORTS,
+    "public abstract class Outer {",
+    "  @Mixin(C.class)",
+    "  public abstract static class Inner {",
+    `    @Shadow private int ${marker};`,
+    "  }",
+    "}",
+    ""
+  ].join("\n");
+const ROOTED_OUTSIDE = join(root, "rooted-outside");
+const rootedPackageDir = (base: string, pkg: string) => join(base, ...pkg.split("."));
+mkdirSync(rootedPackageDir(join(ROOTED_OUTSIDE, "java"), "com.example.mixin"), { recursive: true });
+writeFileSync(join(ROOTED_OUTSIDE, "Marked.java"), markedMixin(OUTSIDE_MARKER));
+writeFileSync(join(ROOTED_OUTSIDE, "Outer.java"), markedOuterMixin(OUTSIDE_MARKER));
+writeFileSync(join(rootedPackageDir(join(ROOTED_OUTSIDE, "java"), "com.example.mixin"), "Marked.java"), markedMixin(OUTSIDE_MARKER));
+writeFileSync(join(ROOTED_OUTSIDE, "deleted"), markedMixin(OUTSIDE_MARKER));
+const rootedDeletedDescriptor = openSync(join(ROOTED_OUTSIDE, "deleted"), "r");
+unlinkSync(join(ROOTED_OUTSIDE, "deleted"));
+const ROOTED = join(root, "projects", "rooted");
+const rootedConfig = (dir: string, name: string, config: { package?: string; mixins: string[] }): string => {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.mixins.json`), JSON.stringify(config));
+  return join(dir, `${name}.mixins.json`);
+};
+const markedConfig = { package: "com.example.mixin", mixins: ["Marked"] };
+
+/** A source set: configs in its `resources`, their classes in the `java` directory beside them. */
+const ROOTED_SET = join(ROOTED, "set", "src", "main");
+const rootedSetJava = (pkg: string) => rootedPackageDir(join(ROOTED_SET, "java"), pkg);
+for (const pkg of ["com.example.control", "com.example.mixin", "com.example.inside", "com.example.later"]) {
+  mkdirSync(rootedSetJava(pkg), { recursive: true });
+}
+writeFileSync(join(rootedSetJava("com.example.control"), "Marked.java"), markedMixin(ROOTED_MARKER));
+writeFileSync(join(rootedSetJava("com.example.control"), "Outer.java"), markedOuterMixin(ROOTED_MARKER));
+symlinkSync(join(ROOTED_OUTSIDE, "Marked.java"), join(rootedSetJava("com.example.mixin"), "Marked.java"));
+symlinkSync(join(ROOTED_OUTSIDE, "Outer.java"), join(rootedSetJava("com.example.mixin"), "Outer.java"));
+symlinkSync(join(rootedSetJava("com.example.control"), "Marked.java"), join(rootedSetJava("com.example.inside"), "Marked.java"));
+const rootedSetResources = join(ROOTED_SET, "resources");
+// The same class twice: first in the source set's own root as a link out of it, then inside a
+// common root below the config's directory, which is looked up after the source set's.
+symlinkSync(join(ROOTED_OUTSIDE, "Marked.java"), join(rootedSetJava("com.example.later"), "Marked.java"));
+const ROOTED_LATER = join(rootedPackageDir(join(rootedSetResources, "src", "main", "java"), "com.example.later"), "Marked.java");
+mkdirSync(dirname(ROOTED_LATER), { recursive: true });
+writeFileSync(ROOTED_LATER, markedMixin(ROOTED_MARKER));
+const ROOTED_CONFIGS = {
+  control: rootedConfig(rootedSetResources, "control", { package: "com.example.control", mixins: ["Marked", "Outer$Inner"] }),
+  absolute: rootedConfig(rootedSetResources, "absolute", { package: ROOTED_OUTSIDE, mixins: ["Marked"] }),
+  /** The outer file exists outside; the entry's own file does not. */
+  absoluteNested: rootedConfig(rootedSetResources, "absolute-nested", { package: ROOTED_OUTSIDE, mixins: ["Outer$Inner"] }),
+  later: rootedConfig(rootedSetResources, "later", { package: "com.example.later", mixins: ["Marked"] }),
+  // Dots become separators, so a leading `..` turns the entry into an absolute path.
+  climb: rootedConfig(rootedSetResources, "climb", { mixins: [`..${ROOTED_OUTSIDE.slice(1).replaceAll("/", ".")}.Marked`] }),
+  fileLink: rootedConfig(rootedSetResources, "file-link", markedConfig),
+  insideLink: rootedConfig(rootedSetResources, "inside-link", { package: "com.example.inside", mixins: ["Marked"] }),
+  outerLink: rootedConfig(rootedSetResources, "outer-link", { package: "com.example.mixin", mixins: ["Outer$Inner"] }),
+  /** A source set whose `java` directory links out of the source set. */
+  ownRootLink: rootedConfig(join(ROOTED, "own-root-link", "src", "main", "resources"), "x", markedConfig),
+  /** A source set whose `java` directory links to a directory inside the source set. */
+  ownRootLinkControl: rootedConfig(join(ROOTED, "own-root-link-control", "src", "main", "resources"), "x", markedConfig),
+  /** A config whose common source root `src/main/java` links out of the config's directory. */
+  commonRootLink: rootedConfig(join(ROOTED, "common-root-link"), "x", markedConfig),
+  /** A config whose common source root `src/main/java` links to a directory beside the config. */
+  commonRootLinkControl: rootedConfig(join(ROOTED, "common-root-link-control"), "x", markedConfig),
+  /** A config whose module root `common/src/main/java`, not the default root, links out of the config's directory. */
+  moduleRootLink: rootedConfig(join(ROOTED, "module-root-link"), "x", markedConfig),
+  /** A config whose module root `common/src/main/java` links to a directory beside the config. */
+  moduleRootLinkControl: rootedConfig(join(ROOTED, "module-root-link-control"), "x", markedConfig),
+  /** A config whose only candidate is a link without a real path, so no lookup finds it. */
+  fallback: rootedConfig(join(ROOTED, "fallback"), "x", markedConfig),
+  fallbackControl: rootedConfig(join(ROOTED, "fallback-control"), "x", markedConfig),
+  /** A config whose classes are under a source root the caller names, outside the config's directory. */
+  callerRoots: rootedConfig(join(ROOTED, "caller-roots"), "x", markedConfig)
+};
+symlinkSync(join(ROOTED_OUTSIDE, "java"), join(ROOTED, "own-root-link", "src", "main", "java"));
+const ownRootLinkTarget = join(ROOTED, "own-root-link-control", "src", "main", "generated", "java");
+mkdirSync(rootedPackageDir(ownRootLinkTarget, "com.example.mixin"), { recursive: true });
+writeFileSync(join(rootedPackageDir(ownRootLinkTarget, "com.example.mixin"), "Marked.java"), markedMixin(ROOTED_MARKER));
+symlinkSync(ownRootLinkTarget, join(ROOTED, "own-root-link-control", "src", "main", "java"));
+for (const [dir, root, target] of [
+  [join(ROOTED, "common-root-link"), join("src", "main", "java"), join(ROOTED_OUTSIDE, "java")],
+  [join(ROOTED, "common-root-link-control"), join("src", "main", "java"), join(ROOTED, "common-root-link-control", "generated", "java")],
+  [join(ROOTED, "module-root-link"), join("common", "src", "main", "java"), join(ROOTED_OUTSIDE, "java")],
+  [join(ROOTED, "module-root-link-control"), join("common", "src", "main", "java"), join(ROOTED, "module-root-link-control", "generated", "java")]
+] as const) {
+  mkdirSync(dirname(join(dir, root)), { recursive: true });
+  symlinkSync(target, join(dir, root));
+}
+for (const dir of ["common-root-link-control", "module-root-link-control"]) {
+  mkdirSync(rootedPackageDir(join(ROOTED, dir, "generated", "java"), "com.example.mixin"), { recursive: true });
+  writeFileSync(join(rootedPackageDir(join(ROOTED, dir, "generated", "java"), "com.example.mixin"), "Marked.java"), markedMixin(ROOTED_MARKER));
+}
+for (const dir of ["fallback", "fallback-control"]) {
+  mkdirSync(rootedPackageDir(join(ROOTED, dir, "src", "main", "java"), "com.example.mixin"), { recursive: true });
+}
+symlinkSync(
+  `/proc/self/fd/${rootedDeletedDescriptor}`,
+  join(rootedPackageDir(join(ROOTED, "fallback", "src", "main", "java"), "com.example.mixin"), "Marked.java")
+);
+writeFileSync(join(rootedPackageDir(join(ROOTED, "fallback-control", "src", "main", "java"), "com.example.mixin"), "Marked.java"), markedMixin(ROOTED_MARKER));
+const ROOTED_CALLER_ROOT = join(ROOTED, "caller-source", "java");
+mkdirSync(rootedPackageDir(ROOTED_CALLER_ROOT, "com.example.mixin"), { recursive: true });
+writeFileSync(join(rootedPackageDir(ROOTED_CALLER_ROOT, "com.example.mixin"), "Marked.java"), markedMixin(ROOTED_MARKER));
+
 /** A config that lists a mixin whose source file does not exist. */
 const ABSENT = join(root, "projects", "absent");
 mkdirSync(join(ABSENT, RESOURCES), { recursive: true });
@@ -1757,6 +1877,149 @@ test("mixin validation reads no mixin source outside the project, behind a link 
   const legacy = await eightX("validate-mixin", { input: { mode: "project", path: MIXIN_CONFINED }, reportMode: "full", explain: true });
   assert.equal(legacy.isError, false, JSON.stringify(legacy.envelope.error));
   assert.equal(leaked(legacy.text), false, "validate-mixin reads none of the refused files either");
+});
+
+test("mixin validation without a project path reads a config's mixin source only inside the source root it is found under", async (t) => {
+  assert.equal(ROOTED_OUTSIDE.includes("."), false, "the fixture's absolute package needs a path without dots");
+  const outside = "it is outside the project directory";
+  const sentence = (path: string, reason: string) => `The mixin source "${path}" was not read because ${reason}.`;
+  const markedIn = (dir: string) => join(rootedPackageDir(join(dir, "src", "main", "java"), "com.example.mixin"), "Marked.java");
+  const layouts: Array<{ label: string; config: string; path: string; reason: string; control: string }> = [
+    { label: "an absolute package", config: ROOTED_CONFIGS.absolute, path: join(ROOTED_OUTSIDE, "Marked.java"), reason: outside, control: ROOTED_CONFIGS.control },
+    { label: "a class entry starting with ..", config: ROOTED_CONFIGS.climb, path: join(ROOTED_OUTSIDE, "Marked.java"), reason: outside, control: ROOTED_CONFIGS.control },
+    {
+      // The entry's own path is refused without looking outside, so the outer file there is not found.
+      label: "a nested entry under an absolute package",
+      config: ROOTED_CONFIGS.absoluteNested,
+      path: join(ROOTED_OUTSIDE, "Outer$Inner.java"),
+      reason: outside,
+      control: ROOTED_CONFIGS.control
+    },
+    {
+      label: "a link to a file outside the root",
+      config: ROOTED_CONFIGS.fileLink,
+      path: join(rootedSetJava("com.example.mixin"), "Marked.java"),
+      reason: outside,
+      control: ROOTED_CONFIGS.insideLink
+    },
+    {
+      label: "a nested entry whose outer file links outside the root",
+      config: ROOTED_CONFIGS.outerLink,
+      path: join(rootedSetJava("com.example.mixin"), "Outer.java"),
+      reason: outside,
+      control: ROOTED_CONFIGS.control
+    },
+    {
+      label: "a source set's java directory linked out of the source set",
+      config: ROOTED_CONFIGS.ownRootLink,
+      path: markedIn(join(ROOTED, "own-root-link")),
+      reason: outside,
+      control: ROOTED_CONFIGS.ownRootLinkControl
+    },
+    {
+      label: "a common source root linked out of the config's directory",
+      config: ROOTED_CONFIGS.commonRootLink,
+      path: markedIn(join(ROOTED, "common-root-link")),
+      reason: outside,
+      control: ROOTED_CONFIGS.commonRootLinkControl
+    },
+    {
+      // The default root holds nothing, so the refusal seen while the roots are detected names the class.
+      label: "a module source root linked out of the config's directory",
+      config: ROOTED_CONFIGS.moduleRootLink,
+      path: markedIn(join(ROOTED, "module-root-link", "common")),
+      reason: outside,
+      control: ROOTED_CONFIGS.moduleRootLinkControl
+    },
+    {
+      label: "an entry found nowhere whose path is a link without a real path",
+      config: ROOTED_CONFIGS.fallback,
+      path: markedIn(join(ROOTED, "fallback")),
+      reason: "it does not resolve to a file inside the project directory",
+      control: ROOTED_CONFIGS.fallbackControl
+    }
+  ];
+
+  for (const layout of layouts) {
+    await t.test(layout.label, async () => {
+      for (const detail of DETAIL_LEVELS) {
+        const { envelope, text } = await catalog("mixin-validate", {
+          configPaths: [layout.config, layout.control],
+          version: OBF_VERSION,
+          mapping: "obfuscated",
+          detail
+        });
+        assert.equal(text.includes(OUTSIDE_MARKER), false, `${detail}: nothing of the outside file is in the reply`);
+        assert.ok(text.includes(ROOTED_MARKER), `${detail}: positive control: the same mixin inside its root is read and quoted`);
+        const items = envelope.result!.validation.items as Array<Record<string, any>>;
+        assert.deepEqual(
+          items.filter((item) => item.source?.configPath === layout.config).map((item) => [item.source.path, item.status, item.error?.code, item.error?.detail]),
+          [[layout.path, "error", "ERR_INVALID_INPUT", sentence(layout.path, layout.reason)]],
+          detail
+        );
+        const controls = items.filter((item) => item.source?.configPath === layout.control);
+        assert.ok(
+          controls.length > 0 && controls.every((item) => item.status === "invalid"),
+          `${detail}: the control is validated: ${JSON.stringify(controls)}`
+        );
+      }
+    });
+  }
+
+  await t.test("the 8.x tools that validate configs", async () => {
+    const configPaths = [...new Set(layouts.flatMap((layout) => [layout.config, layout.control]))];
+    const legacy = await eightX("validate-mixin", {
+      input: { mode: "config", configPaths },
+      version: OBF_VERSION,
+      mapping: "obfuscated",
+      reportMode: "full",
+      explain: true
+    });
+    assert.equal(legacy.isError, false, JSON.stringify(legacy.envelope.error));
+    assert.equal(legacy.text.includes(OUTSIDE_MARKER), false, "validate-mixin reads none of the outside files either");
+    assert.ok(legacy.text.includes(ROOTED_MARKER), "positive control: validate-mixin reads the controls");
+    const task = await eightX("validate-project", {
+      task: "mixin",
+      subject: { kind: "mixin", input: { mode: "config", configPaths } },
+      version: OBF_VERSION,
+      mapping: "obfuscated",
+      detail: "full"
+    });
+    assert.equal(task.isError, false, JSON.stringify(task.envelope.error));
+    assert.equal(task.text.includes(OUTSIDE_MARKER), false, "validate-project reads none of the outside files either");
+    assert.ok(task.text.includes(ROOTED_MARKER), "positive control: validate-project reads the controls");
+  });
+});
+
+test("mixin validation without a project path reads a class from a later source root when an earlier one only links out", async () => {
+  const { envelope, text } = await catalog("mixin-validate", {
+    configPaths: [ROOTED_CONFIGS.later],
+    version: OBF_VERSION,
+    mapping: "obfuscated"
+  });
+  assert.equal(text.includes(OUTSIDE_MARKER), false, "the link out of the source set is not read");
+  assert.deepEqual(
+    envelope.result!.validation.items.map((item: Record<string, any>) => [item.source.path, item.status]),
+    [[ROOTED_LATER, "invalid"]],
+    "the class inside the later root is the one validated"
+  );
+  assert.ok(text.includes(ROOTED_MARKER));
+});
+
+test("mixin validation without a project path still reads a config's classes under a source root the caller names", async () => {
+  const { envelope, isError, text } = await eightX("validate-mixin", {
+    input: { mode: "config", configPaths: [ROOTED_CONFIGS.callerRoots] },
+    sourceRoots: [ROOTED_CALLER_ROOT],
+    version: OBF_VERSION,
+    mapping: "obfuscated",
+    reportMode: "full"
+  });
+  assert.equal(isError, false, JSON.stringify(envelope.error));
+  assert.deepEqual(
+    envelope.result!.results.map((entry: Record<string, any>) => [entry.source.path, entry.error, entry.result?.valid]),
+    [[join(rootedPackageDir(ROOTED_CALLER_ROOT, "com.example.mixin"), "Marked.java"), undefined, false]]
+  );
+  assert.ok(text.includes(ROOTED_MARKER), "the mixin under the caller's root is validated");
 });
 
 test("project-validate reads no access file outside the project, behind a link out of it, oversized or not a file", async () => {

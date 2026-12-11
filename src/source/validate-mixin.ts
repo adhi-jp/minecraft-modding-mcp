@@ -1,4 +1,4 @@
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, dirname, resolve as resolvePath } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
@@ -58,6 +58,8 @@ export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "versi
   sourcePath?: string;
   /** Boundary for a source path derived from a mixin config. */
   sourceProjectRoot?: string;
+  /** Without a project path: the source root a config-derived source path was found under, which bounds its read. */
+  configSourceRoot?: ConfigSourceRoot;
   /**
    * Validate only the `@Mixin` class at this simple-name path from the source's top-level class
    * down (`["Outer"]` for a config entry `Outer`, `["Outer", "Inner"]` for `Outer$Inner`).
@@ -75,12 +77,27 @@ export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "versi
   __testHooks?: ValidateMixinOptions["__testHooks"];
 };
 
+/**
+ * A source root that a config's entries are looked up under when the request has no project
+ * path. Its real path is resolved once and bounds both the lookup and the read of a source found
+ * under it.
+ */
+export type ConfigSourceRoot = {
+  path: string;
+  /** The root's real path; its own path when it did not exist when the entries were looked up. */
+  realPath: string;
+  /** A root the server inferred whose real path leaves the directory it was inferred from. */
+  leavesAnchor: boolean;
+};
+
 type ValidateMixinConfigSource = {
   sourcePath: string;
   configPath: string;
   /** The class the config entry names, as a path inside its source file; unset when no file was found. */
   nestedClassPath?: string[];
   entry: string;
+  /** Without a project path: the root `sourcePath` was found under, or the fallback root. */
+  sourceRoot?: ConfigSourceRoot;
 };
 
 type ResolvedValidateMixinConfigSources = {
@@ -351,7 +368,8 @@ async function runValidateMixinDispatcher(
         configPath: entry.configPath
       },
       sourcePath: entry.sourcePath,
-      nestedClassPath: entry.nestedClassPath
+      nestedClassPath: entry.nestedClassPath,
+      sourceRoot: entry.sourceRoot
     })),
     resolvedInput,
     configWarnings,
@@ -461,9 +479,11 @@ export async function validateMixinSingle(svc: SourceService, input: ValidateMix
         ? normalizedSourcePath
         : resolvePath(process.cwd(), normalizedSourcePath);
       try {
-        source = input.sourceProjectRoot === undefined
-          ? await readFile(resolvedSourcePath, "utf-8")
-          : await readProjectMixinSource(input.sourceProjectRoot, resolvedSourcePath);
+        source = input.configSourceRoot !== undefined
+          ? await readRootedMixinSource(input.configSourceRoot, resolvedSourcePath)
+          : input.sourceProjectRoot === undefined
+            ? await readFile(resolvedSourcePath, "utf-8")
+            : await readProjectMixinSource(input.sourceProjectRoot, resolvedSourcePath);
       } catch (err) {
         if (isAppError(err)) throw err;
         throw createError({
@@ -750,6 +770,7 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
         source,
         sourcePath: undefined,
         sourceProjectRoot: undefined,
+        configSourceRoot: undefined,
         sourcePriority: "maven-first",
         retryState: {
           attempted: true,
@@ -865,20 +886,47 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
     // With a project to hold them to, a path outside it is never probed.
     const confineTo = input.projectPath;
     const mayProbe = (path: string): boolean => confineTo === undefined || isInsideDirectory(confineTo, path);
+    // Without one, each source is held to the root it is looked up under, and a root
+    // the server inferred to the directory it was inferred from.
+    const confinedRoots = new Map<string, Promise<ConfigSourceRoot>>();
+    const confinedRoot = (lookupRoot: ConfigLookupRoot): Promise<ConfigSourceRoot> => {
+      const path = resolvePath(projectBase, lookupRoot.root);
+      let pending = confinedRoots.get(path);
+      if (pending === undefined) {
+        pending = configSourceRoot(path, lookupRoot.anchor);
+        confinedRoots.set(path, pending);
+      }
+      return pending;
+    };
+    const lookUp = async (lookupRoot: ConfigLookupRoot, sourcePath: string): Promise<ConfigEntryLookup> => {
+      if (confineTo === undefined) {
+        return lookUpInSourceRoot(await confinedRoot(lookupRoot), sourcePath);
+      }
+      return mayProbe(sourcePath) && await pathExists(sourcePath) ? "found" : "missing";
+    };
 
-    let sourceRootCandidates: string[];
+    // The first path refused for each class while the common roots are detected. A root
+    // where nothing is found is not looked up again, so this keeps the reason for a class
+    // whose only file lies behind such a root.
+    const refusedWhileDetecting = new Map<string, LocatedConfigSource>();
+    let sourceRootCandidates: ConfigLookupRoot[];
     if (input.sourceRoots && input.sourceRoots.length > 0) {
-      sourceRootCandidates = input.sourceRoots;
+      sourceRootCandidates = input.sourceRoots.map((root) => ({ root }));
     } else {
-      const detected: string[] = [];
+      const detected: ConfigLookupRoot[] = [];
       for (const candidateRoot of COMMON_SOURCE_ROOTS) {
+        const lookupRoot = { root: candidateRoot, anchor: projectBase };
         let foundInRoot = false;
         for (const className of classNames) {
           for (const candidate of configEntrySourceCandidates(pkg, className)) {
             const candidatePath = resolvePath(projectBase, candidateRoot, candidate.relativePath);
-            if (mayProbe(candidatePath) && await pathExists(candidatePath)) {
+            const lookup = await lookUp(lookupRoot, candidatePath);
+            if (lookup === "found") {
               foundInRoot = true;
               break;
+            }
+            if (lookup === "refused" && !refusedWhileDetecting.has(className)) {
+              refusedWhileDetecting.set(className, { sourcePath: candidatePath, nestedClassPath: candidate.nestedClassPath, lookupRoot });
             }
           }
           if (foundInRoot) {
@@ -886,41 +934,53 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
           }
         }
         if (foundInRoot) {
-          detected.push(candidateRoot);
+          detected.push(lookupRoot);
         }
       }
-      sourceRootCandidates = detected.length > 0 ? detected : ["src/main/java"];
+      sourceRootCandidates = detected.length > 0 ? detected : [{ root: "src/main/java", anchor: projectBase }];
     }
     // A config's classes sit first in its own source set (a `gametest` or `client` set
     // beside `main`); a caller's explicit roots are used as given.
     const ownSourceRoot = input.sourceRoots && input.sourceRoots.length > 0
       ? undefined
       : configOwnSourceRoot(resolvedConfigPath);
-    const lookupRoots = ownSourceRoot === undefined ? sourceRootCandidates : [ownSourceRoot, ...sourceRootCandidates];
+    const lookupRoots = ownSourceRoot === undefined
+      ? sourceRootCandidates
+      : [{ root: ownSourceRoot, anchor: dirname(ownSourceRoot) }, ...sourceRootCandidates];
 
     for (const cls of classNames) {
       // The entry's own file wins; a `$`-qualified entry without one is a nested class
-      // validated inside its outer file. An entry found nowhere keeps its own path.
+      // validated inside its outer file. An entry found nowhere keeps its own path, or
+      // the first path that was refused, so that its read says why.
       const candidates = configEntrySourceCandidates(pkg, cls);
-      let resolved: { sourcePath: string; nestedClassPath?: string[] } | undefined;
+      let resolved: LocatedConfigSource | undefined;
+      let refused: LocatedConfigSource | undefined;
       for (const candidate of candidates) {
-        for (const root of lookupRoots) {
-          const sourcePath = resolvePath(projectBase, root, candidate.relativePath);
-          if (mayProbe(sourcePath) && await pathExists(sourcePath)) {
-            resolved = { sourcePath, nestedClassPath: candidate.nestedClassPath };
+        for (const lookupRoot of lookupRoots) {
+          const sourcePath = resolvePath(projectBase, lookupRoot.root, candidate.relativePath);
+          const lookup = await lookUp(lookupRoot, sourcePath);
+          if (lookup === "found") {
+            resolved = { sourcePath, nestedClassPath: candidate.nestedClassPath, lookupRoot };
             break;
+          }
+          if (lookup === "refused") {
+            refused ??= { sourcePath, nestedClassPath: candidate.nestedClassPath, lookupRoot };
           }
         }
         if (resolved) {
           break;
         }
       }
-      const sourcePath = resolved?.sourcePath ?? resolvePath(projectBase, sourceRootCandidates[0], candidates[0].relativePath);
+      const located = resolved ?? refused ?? refusedWhileDetecting.get(cls) ?? {
+        sourcePath: resolvePath(projectBase, sourceRootCandidates[0].root, candidates[0].relativePath),
+        lookupRoot: sourceRootCandidates[0]
+      };
       results.push({
-        sourcePath,
+        sourcePath: located.sourcePath,
         configPath: resolvedConfigPath,
-        nestedClassPath: resolved?.nestedClassPath,
-        entry: cls
+        nestedClassPath: located.nestedClassPath,
+        entry: cls,
+        sourceRoot: confineTo === undefined ? await confinedRoot(located.lookupRoot) : undefined
       });
     }
   }
@@ -931,6 +991,44 @@ async function resolveMixinConfigSources(input: ValidateMixinInput): Promise<Res
   };
 }
 
+/**
+ * A root a config's entries are looked up under: relative to the config's base, and for a
+ * root the server inferred, the directory it must stay inside (none for a caller's root).
+ */
+type ConfigLookupRoot = { root: string; anchor?: string };
+
+type ConfigEntryLookup = "found" | "refused" | "missing";
+
+/** Where a config entry was found or refused, and the root it was looked up under. */
+type LocatedConfigSource = { sourcePath: string; nestedClassPath?: string[]; lookupRoot: ConfigLookupRoot };
+
+async function configSourceRoot(path: string, anchor: string | undefined): Promise<ConfigSourceRoot> {
+  const realPath = await realpath(path).catch(() => undefined);
+  if (realPath === undefined) {
+    // Nothing is found under a root that does not exist, and the read of a file
+    // under it fails as a missing file does.
+    return { path, realPath: path, leavesAnchor: false };
+  }
+  const realAnchor = anchor === undefined ? undefined : await realpath(anchor).catch(() => anchor);
+  return { path, realPath, leavesAnchor: realAnchor !== undefined && !isInsideDirectory(realAnchor, realPath) };
+}
+
+/**
+ * Whether a config-derived source exists inside the root it is looked up under, with links
+ * resolved. A path that leaves the root, or any path under a root that leaves its anchor, is
+ * refused without being probed; one whose real path is outside the root is refused unread.
+ */
+async function lookUpInSourceRoot(root: ConfigSourceRoot, sourcePath: string): Promise<ConfigEntryLookup> {
+  if (root.leavesAnchor || !isInsideDirectory(root.path, sourcePath)) {
+    return "refused";
+  }
+  const realSourcePath = await realpath(sourcePath).catch(() => undefined);
+  if (realSourcePath === undefined) {
+    return "missing";
+  }
+  return isInsideDirectory(root.realPath, realSourcePath) ? "found" : "refused";
+}
+
 function mixinSourceRefusal(sourcePath: string, reason: string): AppError {
   return createError({
     code: ERROR_CODES.INVALID_INPUT,
@@ -939,9 +1037,17 @@ function mixinSourceRefusal(sourcePath: string, reason: string): AppError {
   });
 }
 
-async function readProjectMixinSource(projectRoot: string, sourcePath: string): Promise<string> {
+/** Reads a config-derived source found under `root` without a project path: only from inside that root. */
+async function readRootedMixinSource(root: ConfigSourceRoot, sourcePath: string): Promise<string> {
+  if (root.leavesAnchor) {
+    throw mixinSourceRefusal(sourcePath, "it is outside the project directory");
+  }
+  return readProjectMixinSource(root.path, sourcePath, root.realPath);
+}
+
+async function readProjectMixinSource(projectRoot: string, sourcePath: string, realRoot?: string): Promise<string> {
   const refuse = (reason: string) => mixinSourceRefusal(sourcePath, reason);
-  const file = await checkContainedProjectFile(projectRoot, sourcePath, refuse).catch(async (error: unknown) => {
+  const file = await checkContainedProjectFile(projectRoot, sourcePath, refuse, undefined, realRoot).catch(async (error: unknown) => {
     if (isAppError(error)) throw error;
     // Keep the ordinary sourcePath diagnostic for missing files. A broken
     // symlink has a directory entry and gets the existing resolution error.
@@ -981,7 +1087,12 @@ function configEntrySourceCandidates(
 async function validateMixinMany(
   svc: SourceService,
   mode: "paths" | "config" | "project",
-  entries: Array<{ source: ValidateMixinResultSource; sourcePath: string; nestedClassPath?: string[] }>,
+  entries: Array<{
+    source: ValidateMixinResultSource;
+    sourcePath: string;
+    nestedClassPath?: string[];
+    sourceRoot?: ConfigSourceRoot;
+  }>,
   input: VersionedValidateMixinInput,
   additionalWarnings: string[],
   extras: {
@@ -1005,6 +1116,7 @@ async function validateMixinMany(
         ...sharedInput,
         sourcePath: entry.sourcePath,
         sourceProjectRoot,
+        configSourceRoot: entry.sourceRoot,
         nestedClassPath: entry.nestedClassPath,
         warningMode: batchWarningMode,
         batchCaches,
