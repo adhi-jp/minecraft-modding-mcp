@@ -264,3 +264,56 @@ test("a class in a member descriptor that has a same-simple-name twin is remappe
   assert.equal(result.members[0]!.name, "comp_3162", JSON.stringify(warnings));
   assert.equal(result.members[0]!.jvmDescriptor, "Lnet/minecraft/class_10185;");
 });
+
+// The constructor's own class has no row for `<init>`; the only `<init>` row in the file
+// belongs to another class and maps to an ordinary method name. A constructor is never
+// inherited, so that row is not a mapping of it.
+const WIDGET_INTERMEDIARY = "net.minecraft.class_9001";
+const WIDGET_NAMED = "net.minecraft.example.Widget";
+const FOREIGN_CONSTRUCTOR_ROW_TINY = [
+  "tiny\t2\t0\tintermediary\tnamed",
+  "c\tnet/minecraft/class_9001\tnet/minecraft/example/Widget",
+  "c\tnet/minecraft/class_9002\tnet/minecraft/example/WidgetFactory",
+  "\tm\t(I)V\t<init>\tcreateWidget"
+].join("\n");
+
+test("a constructor keeps its name when only another class has a row for it", async () => {
+  const { MappingService } = await import("../../src/mapping-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "member-remap-foreign-constructor-"));
+  try {
+    await writeLoomTinyCache(root, FOREIGN_CONSTRUCTOR_ROW_TINY);
+    const fetchStub = (async () => new Response("not found", { status: 404 })) as typeof fetch;
+    const mappingService = new MappingService(
+      buildTestConfig(root, { sourceRepos: [] }),
+      createVersionServiceStub(),
+      fetchStub
+    );
+    const constructor: SignatureMember = {
+      ownerFqn: WIDGET_INTERMEDIARY,
+      name: "<init>",
+      javaSignature: `public ${WIDGET_INTERMEDIARY}(int)`,
+      jvmDescriptor: "(I)V",
+      accessFlags: 0x0001,
+      isSynthetic: false
+    };
+    const warnings: string[] = [];
+    const result = await withCwd(root, () =>
+      remapSignatureMembers(
+        { mappingService } as never,
+        [constructor],
+        "method",
+        "1.21.10",
+        "intermediary",
+        "yarn",
+        undefined,
+        warnings,
+        root
+      )
+    );
+
+    assert.equal(result.members[0]!.ownerFqn, WIDGET_NAMED, JSON.stringify(warnings));
+    assert.equal(result.members[0]!.name, "<init>", "must not take the name of another class's row");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
