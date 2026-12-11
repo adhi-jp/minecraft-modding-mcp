@@ -1209,6 +1209,56 @@ test("mixin-validate reports an injector whose method it could not read as a par
   assert.equal(project.envelope.result!.project.status, "partial", "project-validate counts the config partial too");
 });
 
+test("mixin-validate lowers the confidence score once when a member declaration or selector could not be read", async () => {
+  const scored = (body: string[], target = "C", imports: string[] = []) =>
+    [...MIXIN_IMPORTS, ...imports, `@Mixin(${target}.class)`, "public abstract class ScoredMixin {", ...body, "}", ""].join("\n");
+  const unreadInjector = ['  @Inject(method = ScoredMixin.NAME, at = @At("HEAD"))', "  private void onM() {}"];
+  const readInjector = ['  @Inject(method = "m", at = @At("HEAD"))', "  private void onM() {}"];
+  const skipped = [{ reason: "members-skipped", points: 25 }];
+  const cases: Array<{ label: string; source: string; score: number; penalties: unknown[]; membersSkipped: number; parseIssues: string[] }> = [
+    {
+      label: "an injector whose method could not be read",
+      source: scored(["  @Shadow private int d;", ...unreadInjector]),
+      score: 75,
+      penalties: skipped,
+      membersSkipped: 0,
+      parseIssues: ["@Inject"]
+    },
+    {
+      label: "a @Shadow declaration that could not be read",
+      source: scored(["  @Shadow", "  private int d", "  ;", ...readInjector]),
+      score: 75,
+      penalties: skipped,
+      membersSkipped: 0,
+      parseIssues: ["@Shadow"]
+    },
+    {
+      label: "an unread injector beside members skipped for a target outside Minecraft",
+      source: scored(["  @Shadow private int ticks;", ...unreadInjector], "Widget", ["import com.example.other.Widget;"]),
+      score: 75,
+      penalties: skipped,
+      membersSkipped: 1,
+      parseIssues: ["@Inject"]
+    },
+    { label: "every member read", source: GOOD_MIXIN, score: 100, penalties: [], membersSkipped: 0, parseIssues: [] },
+    { label: "a parser warning that names no member", source: NO_TARGET_MIXIN, score: 100, penalties: [], membersSkipped: 0, parseIssues: [] }
+  ];
+  for (const testCase of cases) {
+    const { envelope } = await catalog("mixin-validate", { source: testCase.source, version: OBF_VERSION, mapping: "obfuscated", detail: "full" });
+    const item = envelope.result!.validation.items[0];
+    assert.deepEqual(
+      item.issues.filter((issue: Record<string, any>) => issue.category === "parse").map((issue: Record<string, any>) => issue.annotation),
+      testCase.parseIssues,
+      `${testCase.label}: ${JSON.stringify(item.issues)}`
+    );
+    assert.deepEqual(
+      [item.confidenceScore, item.confidenceBreakdown, item.summary.membersSkipped],
+      [testCase.score, { baseScore: 100, score: testCase.score, penalties: testCase.penalties }, testCase.membersSkipped],
+      testCase.label
+    );
+  }
+});
+
 test("mixin-validate leaves a target outside Minecraft's packages unverified, offers it no lookup, and still fails a missing Minecraft class", async () => {
   const targeting = (name: string, imported: string) => [
     "package com.example.mixin;",

@@ -196,11 +196,17 @@ export function computeFalsePositiveRisk(
   return undefined;
 }
 
+/**
+ * `unreadMemberCount` counts the member declarations and injector selectors the parser could
+ * not read: like a skipped member, each is a member the result says nothing about, so either
+ * kind takes the `members-skipped` penalty, once.
+ */
 export function computeConfidenceBreakdown(
   healthReport: MappingHealthReport | undefined,
   provenance: MixinValidationProvenance | undefined,
   remapFailureCount: number,
-  skippedMemberCount: number
+  skippedMemberCount: number,
+  unreadMemberCount: number
 ): ConfidenceBreakdown {
   const baseScore = 100;
   const penalties: ConfidencePenalty[] = [];
@@ -227,7 +233,7 @@ export function computeConfidenceBreakdown(
     penalties.push({ reason: "mapping-mismatch", points: 15 });
     score -= 15;
   }
-  if (skippedMemberCount > 0) {
+  if (skippedMemberCount > 0 || unreadMemberCount > 0) {
     penalties.push({ reason: "members-skipped", points: 25 });
     score -= 25;
   }

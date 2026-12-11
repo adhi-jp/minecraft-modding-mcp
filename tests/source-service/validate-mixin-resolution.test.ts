@@ -160,6 +160,101 @@ test("SourceService validateMixin does not degrade confidence when only a synthe
   );
 });
 
+test("SourceService validateMixin gives a target's outcome the reason target-not-found only for a definite miss", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-target-outcome-"));
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {});
+
+  const run = async (unmappedMember: string | undefined) => {
+    const service = new SourceService(buildTestConfig(root));
+    (service as any).versionService = {
+      async resolveVersionJar(version: string) {
+        return { version, jarPath };
+      }
+    };
+    (service as any).mappingService = {
+      async checkMappingHealth() {
+        return { mojangMappingsAvailable: true, tinyMappingsAvailable: true, memberRemapAvailable: true, degradations: [] };
+      },
+      async findMapping(query: { kind: string; name: string }) {
+        if (query.kind === "class") {
+          const name = query.name === "net.minecraft.server.Main" ? "a" : `absent.${query.name}`;
+          return { resolved: true, status: "resolved", resolvedSymbol: { name }, candidates: [] };
+        }
+        if (query.name === unmappedMember) {
+          return { resolved: false, status: "not_found", candidates: [] };
+        }
+        return { resolved: true, status: "resolved", resolvedSymbol: { name: query.name }, candidates: [] };
+      },
+      async checkSymbolExists() {
+        return { resolved: false, status: "not_found", candidates: [] };
+      }
+    };
+    (service as any).explorerService = {
+      async getSignature(request: { fqn: string }) {
+        if (request.fqn !== "a") {
+          throw new Error(`Class "${request.fqn}" was not found.`);
+        }
+        const method = (name: string) => ({
+          name,
+          javaSignature: `void ${name}()`,
+          jvmDescriptor: "()V",
+          ownerFqn: "a",
+          accessFlags: 0x0001,
+          isSynthetic: false
+        });
+        return { className: "a", constructors: [], methods: [method("tick"), method("helper")], fields: [], warnings: [] };
+      }
+    };
+    const result = await service.validateMixin({
+      input: {
+        mode: "inline",
+        source: [
+          "import net.minecraft.server.Main;",
+          "import net.minecraft.server.Gone;",
+          "import com.example.other.Widget;",
+          "import org.spongepowered.asm.mixin.Mixin;",
+          "@Mixin({Main.class, Gone.class, Widget.class})",
+          "public abstract class TargetsMixin {}"
+        ].join("\n")
+      },
+      version: "1.21",
+      mapping: "mojang",
+      reportMode: "full"
+    });
+    const single = result.results[0]?.result;
+    assert.ok(single, JSON.stringify(result));
+    return {
+      confidences: single.issues.map((issue) => [issue.target, issue.kind, issue.confidence]),
+      outcomes: single.targetOutcomes?.map((outcome) => [outcome.targetClass, outcome.status, outcome.reason])
+    };
+  };
+
+  const definite = await run(undefined);
+  assert.deepEqual(definite.confidences, [
+    ["Gone", "target-not-found", "definite"],
+    ["Widget", "validation-incomplete", "uncertain"]
+  ]);
+  assert.deepEqual(definite.outcomes, [
+    ["Main", "ok", undefined],
+    ["Gone", "ok", "target-not-found"],
+    ["Widget", "ok", undefined]
+  ], "only the definite miss says why; the target outside Minecraft's packages stays as it was");
+
+  // A member of another target that could not be remapped lowers the confidence of every issue.
+  const likely = await run("helper");
+  assert.deepEqual(likely.confidences, [
+    ["Gone", "target-not-found", "likely"],
+    ["Widget", "validation-incomplete", "uncertain"]
+  ]);
+  assert.deepEqual(likely.outcomes, [
+    ["Main", "tool-issue", "member-remap-failed"],
+    ["Gone", "ok", undefined],
+    ["Widget", "ok", undefined]
+  ]);
+});
+
 test("SourceService validateMixin handles representative scope and mapping resolution flows", async (t) => {
   const { SourceService } = await import("../../src/source-service.ts");
 

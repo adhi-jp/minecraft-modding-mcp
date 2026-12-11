@@ -627,7 +627,18 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     ctx.skippedForValidator.size > 0 ? ctx.skippedForValidator : undefined
   );
   if (ctx.targetOutcomes.length > 0) {
-    baseResult.targetOutcomes = ctx.targetOutcomes;
+    // A target looked up and definitely not found completed its lookup ("ok"); the reason says
+    // what the lookup established. A miss of lower confidence is left as it is.
+    const definitelyMissing = new Set(
+      baseResult.issues
+        .filter((issue) => issue.kind === "target-not-found" && issue.confidence === "definite")
+        .map((issue) => issue.target)
+    );
+    baseResult.targetOutcomes = ctx.targetOutcomes.map((outcome) =>
+      outcome.status === "ok" && definitelyMissing.has(outcome.targetClass)
+        ? { ...outcome, reason: "target-not-found" }
+        : outcome
+    );
   }
   if (ctx.degradedReason !== undefined) {
     baseResult.summary = { ...baseResult.summary, degradedReason: ctx.degradedReason };

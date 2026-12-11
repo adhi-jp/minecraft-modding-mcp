@@ -226,9 +226,11 @@ export function validateParsedMixin(
 
   // Add parse warnings — escalate @Accessor/@Invoker/@Shadow parse failures, and injectors
   // whose method could not be read, to issues: each is a member that was not checked.
+  let unreadMemberCount = 0;
   for (const pw of parsed.parseWarnings) {
     const unreadInjector = UNREAD_INJECTOR_WARNING_RE.exec(pw);
     if (unreadInjector) {
+      unreadMemberCount++;
       issues.push({
         severity: "warning",
         kind: "unknown-annotation",
@@ -242,6 +244,7 @@ export function validateParsedMixin(
         falsePositiveRisk: "high"
       });
     } else if (/@(Accessor|Invoker|Shadow)\b/.test(pw)) {
+      unreadMemberCount++;
       const annotation = pw.includes("@Accessor") ? "@Accessor"
         : pw.includes("@Invoker") ? "@Invoker" : "@Shadow";
       issues.push({
@@ -451,7 +454,7 @@ export function validateParsedMixin(
   const remapFailureCount = provenance?.remapFailures ?? 0;
   const memberSummary = summarizeResolvedMembers(resolvedMembers);
   const confidenceBreakdown = healthReport
-    ? computeConfidenceBreakdown(healthReport, provenance, remapFailureCount, memberSummary.membersSkipped)
+    ? computeConfidenceBreakdown(healthReport, provenance, remapFailureCount, memberSummary.membersSkipped, unreadMemberCount)
     : undefined;
   const confidenceScore = confidenceBreakdown?.score;
   const total = parsed.injections.length + parsed.shadows.length + parsed.accessors.length;
