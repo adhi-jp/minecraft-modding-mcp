@@ -271,7 +271,7 @@ The catalog is a flat set of focused tools, listed ahead of the 8.x tools when t
 | `version-list` | List Minecraft versions from Mojang metadata and mark the locally cached ones | `list-versions`, `inspect-minecraft` (`versions`) |
 | `artifact-resolve` | Resolve a version, JAR, coordinate, workspace, or dependency target to a reusable artifact | `resolve-artifact`, `inspect-minecraft` (`artifact`) |
 | `artifact-index` | Rebuild the cached file and symbol index of an artifact | `index-artifact` |
-| `file-list` | List file paths inside an artifact with cursor pagination | `list-artifact-files`, `inspect-minecraft` (`list-files`) |
+| `file-list` | List the indexed Java source paths of an artifact with cursor pagination | `list-artifact-files`, `inspect-minecraft` (`list-files`) |
 | `file-read` | Read one file inside an artifact with a byte limit | `get-artifact-file`, `inspect-minecraft` (`file`) |
 | `class-find` | Find fully qualified class names from a simple or qualified name, including nested JARs | `find-class`, `inspect-minecraft` (`class-overview`) |
 | `source-read` | Read the source of 1-50 classes (outline, line window, or full file) from Minecraft, dependency, or mod JARs | `batch-class-source`, `get-class-source`, `decompile-mod-jar`, `get-mod-class-source`, `inspect-minecraft` (`class-source`), `analyze-mod` (`class-source`) |

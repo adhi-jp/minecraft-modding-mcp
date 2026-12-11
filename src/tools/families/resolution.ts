@@ -291,7 +291,7 @@ const fileListInput = z.strictObject({
 export const fileListSpec: CatalogToolSpec<z.output<typeof fileListInput>> = {
   name: "file-list",
   description:
-    "List the file paths inside an artifact, optionally under a path prefix. Pages with limit; pass " +
+    "List the Java source paths in the artifact's source index, optionally under a path prefix. Pages with limit; pass " +
     "meta.pagination.nextCursor as cursor for the next page.",
   annotations: { readOnlyHint: true },
   inputSchema: fileListInput,

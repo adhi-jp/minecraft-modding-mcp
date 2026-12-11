@@ -30,8 +30,8 @@ export const CATALOG_TOOL_PURPOSES: Readonly<Record<string, Readonly<Record<DocL
     ja: "アーティファクトのファイル / シンボルのキャッシュ済みインデックスを再構築する"
   },
   "file-list": {
-    en: "List file paths inside an artifact with cursor pagination",
-    ja: "アーティファクト内のファイルパスをカーソル付きページングで一覧する"
+    en: "List the indexed Java source paths of an artifact with cursor pagination",
+    ja: "アーティファクトのインデックス済み Java ソースのパスをカーソル付きページングで一覧する"
   },
   "file-read": {
     en: "Read one file inside an artifact with a byte limit",
