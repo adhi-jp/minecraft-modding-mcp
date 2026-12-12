@@ -473,7 +473,7 @@ export class VersionDiffService {
     ) {
       warnings.push(`maxClassResults was clamped to ${MAX_CLASS_RESULTS_LIMIT} from ${input.maxClassResults}.`);
     }
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     log("info", "version-diff.start", { fromVersion, toVersion, category });
 
     const includeClasses = category === "classes" || category === "all";
@@ -633,7 +633,7 @@ export class VersionDiffService {
     log("info", "version-diff.done", {
       fromVersion,
       toVersion,
-      durationMs: Date.now() - startedAt
+      durationMs: Math.round(performance.now() - startedAt)
     });
 
     return {

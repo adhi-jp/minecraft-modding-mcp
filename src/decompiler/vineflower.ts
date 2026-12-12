@@ -206,7 +206,7 @@ export async function decompileBinaryJar(
     });
   }
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   emitDecompileLog("decompile.start", {
     binaryJarPath: normalizedBinaryJarPath,
     artifactIdCandidate: options.artifactIdCandidate
@@ -228,7 +228,7 @@ export async function decompileBinaryJar(
           const results = await readJavaFiles(outputDir, existingJavaFiles);
           if (await getDecompileCompletionIdentity(outputDir) === completionIdentity) {
             emitDecompileLog("decompile.done", {
-              durationMs: Date.now() - startedAt,
+              durationMs: Math.round(performance.now() - startedAt),
               artifactIdCandidate: options.artifactIdCandidate,
               javaFileCount: results.length
             });
@@ -287,7 +287,7 @@ export async function decompileBinaryJar(
         const completionIdentity = await markDecompileComplete(outputDir, profile.label);
 
         emitDecompileLog("decompile.done", {
-          durationMs: Date.now() - startedAt,
+          durationMs: Math.round(performance.now() - startedAt),
           artifactIdCandidate: options.artifactIdCandidate,
           javaFileCount: javaFiles.length,
           profile: profile.label
@@ -321,7 +321,7 @@ export async function decompileBinaryJar(
       : lastDecompileError;
   } catch (error) {
     emitDecompileLog("decompile.error", {
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       binaryJarPath: normalizedBinaryJarPath,
       artifactIdCandidate: options.artifactIdCandidate,
       code: isAppError(error) ? error.code : ERROR_CODES.DECOMPILER_FAILED,

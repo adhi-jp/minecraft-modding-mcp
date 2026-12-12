@@ -177,7 +177,7 @@ test("remapModJar rejects unknown loader", async () => {
   }
 });
 
-test("remapModJar accepts mojang target and returns cached output", async () => {
+test("remapModJar returns cached Mojang output with nonnegative duration across a wall-clock rollback", async (t) => {
   const tempDir = makeTempDir();
   try {
     const jarPath = join(tempDir, "sample-fabric-mod.jar");
@@ -194,7 +194,10 @@ test("remapModJar accepts mojang target and returns cached output", async () => 
       targetMapping: "mojang"
     };
 
+    let now = Date.now();
+    t.mock.method(Date, "now", () => (now -= 1000));
     const result = await remapModJar(input, config);
+    assert.ok(Number.isInteger(result.durationMs) && result.durationMs >= 0);
     // A cache hit with no explicit outputJar must land at the same
     // "next to input" default path a cold run would use, not inside the internal
     // cache directory.

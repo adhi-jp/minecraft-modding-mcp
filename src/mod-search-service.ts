@@ -214,7 +214,7 @@ export class ModSearchService {
     if (requestedLimit > MAX_LIMIT) {
       warnings.push(`limit was clamped to ${MAX_LIMIT} from ${requestedLimit}.`);
     }
-    const startedAt = Date.now();
+    const startedAt = performance.now();
 
     const jarAnalysis = await analyzeModJar(jarPath);
     if (jarAnalysis.jarKind === "source") {
@@ -232,7 +232,7 @@ export class ModSearchService {
         query,
         searchType,
         hitCount: directResult.hits.length,
-        durationMs: Date.now() - startedAt
+        durationMs: Math.round(performance.now() - startedAt)
       });
       return {
         query,
@@ -293,7 +293,7 @@ export class ModSearchService {
       query,
       searchType,
       hitCount: hits.length,
-      durationMs: Date.now() - startedAt
+      durationMs: Math.round(performance.now() - startedAt)
     });
 
     return {

@@ -268,7 +268,7 @@ async function rebuildAndPersistArtifactIndex(
 }
 
 export async function buildRebuiltArtifactData(svc: SourceService, resolved: ResolvedSourceArtifact): Promise<RebuiltArtifactData> {
-  const indexStartedAt = Date.now();
+  const indexStartedAt = performance.now();
   let files: IndexedFileRecord[] = [];
   if (resolved.sourceJarPath) {
     files = await loadFromSourceJar(svc, resolved.sourceJarPath);
@@ -317,7 +317,7 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
         symbols: [],
         totalContentBytes: 0,
         indexedAt: new Date().toISOString(),
-        indexDurationMs: Date.now() - indexStartedAt
+        indexDurationMs: Math.round(performance.now() - indexStartedAt)
       };
     }
     const decompileInputJarPath = await maybeRemapBinaryForMojang(svc, resolved);
@@ -332,7 +332,7 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
       svc.config.cacheDir,
       svc.config.vineflowerJarPath
     );
-    const decompileStartedAt = Date.now();
+    const decompileStartedAt = performance.now();
     try {
       const decompileResult = await decompileBinaryJar(decompileInputJarPath, svc.config.cacheDir, {
         vineflowerJarPath: vineflowerPath,
@@ -372,7 +372,7 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
       }
       throw caughtError;
     } finally {
-      svc.metrics.recordDuration("decompile_duration_ms", Date.now() - decompileStartedAt);
+      svc.metrics.recordDuration("decompile_duration_ms", Math.round(performance.now() - decompileStartedAt));
     }
   } else {
     throw createError({
@@ -404,7 +404,7 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
     files,
     symbols,
     indexedAt: new Date().toISOString(),
-    indexDurationMs: Date.now() - indexStartedAt,
+    indexDurationMs: Math.round(performance.now() - indexStartedAt),
     totalContentBytes: files.reduce((sum, file) => sum + file.contentBytes, 0)
   };
 }
@@ -895,7 +895,7 @@ export async function runBinaryRemapWithDeps(svc: SourceService, input: {
     now: deps.now(),
     randomSuffix: deps.randomSuffix()
   });
-  const remapStartedAt = Date.now();
+  const remapStartedAt = performance.now();
   try {
     await deps.remapJar(tinyRemapperJarPath, {
       inputJar: input.inputJar,
@@ -941,7 +941,7 @@ export async function runBinaryRemapWithDeps(svc: SourceService, input: {
     }
     throw caughtError;
   } finally {
-    svc.metrics.recordDuration("binary_remap_duration_ms", Date.now() - remapStartedAt);
+    svc.metrics.recordDuration("binary_remap_duration_ms", Math.round(performance.now() - remapStartedAt));
   }
 }
 

@@ -96,7 +96,7 @@ async function pathExists(target: string): Promise<boolean> {
 }
 
 async function probeWorkspaceDetected(projectPath: string): Promise<TaskStatusReport["workspace.detected"]> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const candidates = [
     "gradle.properties",
     "settings.gradle",
@@ -111,7 +111,7 @@ async function probeWorkspaceDetected(projectPath: string): Promise<TaskStatusRe
         evidence.push(candidate);
       }
     }
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
     if (evidence.length === 0) {
       return { status: "missing", durationMs };
     }
@@ -119,7 +119,7 @@ async function probeWorkspaceDetected(projectPath: string): Promise<TaskStatusRe
   } catch (error) {
     return {
       status: "error",
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       error: {
         code: isAppError(error) ? error.code : "ERR_PROBE_FAILED",
         detail: error instanceof Error ? error.message : String(error)
@@ -129,7 +129,7 @@ async function probeWorkspaceDetected(projectPath: string): Promise<TaskStatusRe
 }
 
 async function probeGradleReadable(projectPath: string): Promise<TaskStatusReport["gradle.readable"]> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const propertiesPath = resolve(projectPath, "gradle.properties");
   try {
     const propsExists = await pathExists(propertiesPath);
@@ -150,7 +150,7 @@ async function probeGradleReadable(projectPath: string): Promise<TaskStatusRepor
         buildScripts.push(candidate);
       }
     }
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
     if (!propsExists && buildScripts.length === 0) {
       return { status: "missing", durationMs };
     }
@@ -163,7 +163,7 @@ async function probeGradleReadable(projectPath: string): Promise<TaskStatusRepor
   } catch (error) {
     return {
       status: "error",
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       error: {
         code: isAppError(error) ? error.code : "ERR_GRADLE_READ_FAILED",
         detail: error instanceof Error ? error.message : String(error)
@@ -176,23 +176,23 @@ async function probeLoomCacheFound(
   projectPath: string,
   gradleUserHome?: string
 ): Promise<TaskStatusReport["loom.cache.found"]> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     const roots = buildVersionSourceSearchRoots({ projectPath, gradleUserHome });
     for (const root of roots) {
       if (await pathExists(root)) {
         return {
           status: "ok",
-          durationMs: Date.now() - startedAt,
+          durationMs: Math.round(performance.now() - startedAt),
           cachePath: root
         };
       }
     }
-    return { status: "missing", durationMs: Date.now() - startedAt };
+    return { status: "missing", durationMs: Math.round(performance.now() - startedAt) };
   } catch (error) {
     return {
       status: "error",
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       error: {
         code: isAppError(error) ? error.code : "ERR_LOOM_PROBE_FAILED",
         detail: error instanceof Error ? error.message : String(error)
@@ -214,7 +214,7 @@ async function probeMinecraftArtifactResolved(
   },
   stageEmitter?: StageEmitter
 ): Promise<TaskStatusReport["minecraft.artifact.resolved"]> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   // Stage notification kept outside the probe's try block: a telemetry
   // failure must not be classified as ERR_ARTIFACT_PROBE_FAILED.
   try {
@@ -239,7 +239,7 @@ async function probeMinecraftArtifactResolved(
     });
     return {
       status: "ok",
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       artifactId: output.artifactId,
       mapping: output.mappingApplied,
       ...(Array.isArray(output.warnings) && output.warnings.length > 0
@@ -249,7 +249,7 @@ async function probeMinecraftArtifactResolved(
   } catch (error) {
     return {
       status: "error",
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       error: {
         code: isAppError(error) ? error.code : "ERR_ARTIFACT_PROBE_FAILED",
         detail: error instanceof Error ? error.message : String(error)

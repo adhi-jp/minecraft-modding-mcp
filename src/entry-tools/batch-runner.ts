@@ -171,7 +171,7 @@ export async function runBatch<TEntry, TResult, TArtifact>(
     opts.entries,
     opts.concurrency,
     async (entry, index): Promise<BatchEntryResult<TResult>> => {
-      const startedAt = Date.now();
+      const startedAt = performance.now();
 
       if (abort) {
         return {
@@ -179,7 +179,7 @@ export async function runBatch<TEntry, TResult, TArtifact>(
           status: "error",
           error: buildBatchAbortedProblem(defaultEntryInstance(index)),
           warnings: [],
-          durationMs: Date.now() - startedAt
+          durationMs: Math.round(performance.now() - startedAt)
         };
       }
 
@@ -190,7 +190,7 @@ export async function runBatch<TEntry, TResult, TArtifact>(
           status: "ok",
           result,
           warnings: warnings ?? [],
-          durationMs: Date.now() - startedAt
+          durationMs: Math.round(performance.now() - startedAt)
         };
       } catch (caught) {
         const suggestedCall = opts.buildErrorSuggestedCall(entry, sharedArtifact, caught);
@@ -207,7 +207,7 @@ export async function runBatch<TEntry, TResult, TArtifact>(
           status: "error",
           error: problem,
           warnings: [],
-          durationMs: Date.now() - startedAt
+          durationMs: Math.round(performance.now() - startedAt)
         };
       }
     }

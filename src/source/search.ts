@@ -774,7 +774,7 @@ function nameDeclaringClasses(svc: SourceService, artifactId: string, page: Sear
 }
 
 export async function searchClassSource(svc: SourceService, input: SearchClassSourceRequest): Promise<SearchClassSourceOutput> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     const artifact = await getIndexedArtifact(svc, input.artifactId);
     const originalQuery = input.query.trim();
@@ -965,7 +965,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     if (match === "regex" && !scopeMatchesNoPath) {
       svc.metrics.recordSearchRegexFallback();
     }
-    const intentStartedAt = Date.now();
+    const intentStartedAt = performance.now();
 
     // The content that verified each content hit, held only while the accumulator holds
     // the hit, so the returned page's enclosing declarations need no second read.
@@ -1058,7 +1058,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       }
     }
     if (!scopeMatchesNoPath) {
-      svc.metrics.recordSearchIntentDuration(intent, Date.now() - intentStartedAt);
+      svc.metrics.recordSearchIntentDuration(intent, Math.round(performance.now() - intentStartedAt));
     }
 
     const finalizedHits = accumulator.finalize();
@@ -1128,7 +1128,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       ...(searchWarnings.length > 0 ? { warnings: searchWarnings } : {})
     };
   } finally {
-    svc.metrics.recordDuration("search_duration_ms", Date.now() - startedAt);
+    svc.metrics.recordDuration("search_duration_ms", Math.round(performance.now() - startedAt));
   }
 }
 

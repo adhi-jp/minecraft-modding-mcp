@@ -2093,7 +2093,7 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
     });
   }
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     let resolvedTarget: SourceTargetInput = { kind, value };
     let resolvedVersion: string | undefined;
@@ -2525,6 +2525,6 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
       }
     });
   } finally {
-    svc.metrics.recordDuration("resolve_duration_ms", Date.now() - startedAt);
+    svc.metrics.recordDuration("resolve_duration_ms", Math.round(performance.now() - startedAt));
   }
 }

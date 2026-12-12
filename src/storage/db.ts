@@ -150,9 +150,9 @@ export function clearIntegrityCheckRequestFiles(
 
 function runIntegrityCheck(db: SqliteDatabase, logger: Logger, mode: IntegrityCheckMode = "quick"): void {
   const resultKey = mode === "full" ? "integrity_check" : "quick_check";
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const result = db.prepare(`PRAGMA ${resultKey}`).get() as SqliteConsistencyCheckRow | undefined;
-  const durationMs = Date.now() - startedAt;
+  const durationMs = Math.round(performance.now() - startedAt);
   logger.info("SQLite consistency check completed", { durationMs, check: resultKey });
 
   if (!result || result[resultKey] !== "ok") {

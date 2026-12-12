@@ -18,6 +18,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- Elapsed times, including `mod-remap`’s `result.remap.durationMs` and the timings in `server-metrics`, now stay accurate when the system clock changes during a call.
 - An unfinished multiline Mixin annotation no longer makes validation repeatedly rescan the growing annotation through the end of the file.
 - `nbt-decode` can reject a large document before expanding all its values when the combined size of its tags and arrays exceeds the JSON response limit. Malformed input still reports a parse error.
 - `cache-manage` counts a repeated cache kind once, recognizes workspace versions and compile mappings, and ignores version and mapping names in the shared cache directory when matching managed entries. Inventory skips entries that disappear during a scan.

@@ -310,7 +310,7 @@ if (!resolvedVersion) {
 
 const validationVersion = resolvedVersion;
 const warnings: string[] = [...versionInferenceWarnings];
-const mixinDurationStart = Date.now();
+const mixinDurationStart = performance.now();
 let validMixins = 0;
 let partialMixins = 0;
 let invalidMixins = 0;
@@ -404,9 +404,9 @@ for (const result of mixinResults) {
   mixinCaughtErrors += result.caught;
   warnings.push(...result.warnings);
 }
-const mixinDurationMs = Date.now() - mixinDurationStart;
+const mixinDurationMs = Math.round(performance.now() - mixinDurationStart);
 
-const awDurationStart = Date.now();
+const awDurationStart = performance.now();
 let validAw = 0;
 let invalidAw = 0;
 let awCaughtErrors = 0;
@@ -453,9 +453,9 @@ for (const [awIndex, awPath] of accessWideners.entries()) {
     }
   }
 }
-const awDurationMs = Date.now() - awDurationStart;
+const awDurationMs = Math.round(performance.now() - awDurationStart);
 
-const atDurationStart = Date.now();
+const atDurationStart = performance.now();
 let validAt = 0;
 let invalidAt = 0;
 let atCaughtErrors = 0;
@@ -501,7 +501,7 @@ for (const [atIndex, atPath] of accessTransformers.entries()) {
     }
   }
 }
-const atDurationMs = Date.now() - atDurationStart;
+const atDurationMs = Math.round(performance.now() - atDurationStart);
 
 const invalidCount = invalidMixins + invalidAw + invalidAt;
 const partialCount = partialMixins;

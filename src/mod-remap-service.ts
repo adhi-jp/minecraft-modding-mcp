@@ -168,7 +168,7 @@ export async function remapModJar(
   const resolveTinyMappingFileFn = deps.resolveTinyMappingFile ?? resolveTinyMappingFile;
   const resolveMojangTinyFileFn = deps.resolveMojangTinyFile ?? resolveMojangTinyFile;
   const resolveTinyRemapperJarFn = deps.resolveTinyRemapperJar ?? resolveTinyRemapperJar;
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const warnings: string[] = [];
 
   // 1. Normalize input JAR path
@@ -288,7 +288,7 @@ export async function remapModJar(
       fromMapping: fromNamespace,
       targetMapping: input.targetMapping,
       resolvedTargetNamespace,
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       warnings: [...warnings, "Result served from cache."]
     };
   }
@@ -303,7 +303,7 @@ export async function remapModJar(
       fromMapping: fromNamespace,
       targetMapping: input.targetMapping,
       resolvedTargetNamespace,
-      durationMs: Date.now() - startedAt,
+      durationMs: Math.round(performance.now() - startedAt),
       warnings
     };
   }
@@ -382,7 +382,7 @@ export async function remapModJar(
       copyJarToDestination(tempOutput, cachedOutput);
     }
 
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
 
     log("info", "remap.pipeline.done", {
       inputJar: normalizedInput,

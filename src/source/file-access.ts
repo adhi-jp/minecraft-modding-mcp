@@ -198,7 +198,7 @@ function truncateUtf8ToMaxBytes(content: string, maxBytes: number): string {
 }
 
 export async function getArtifactFile(svc: SourceService, input: GetArtifactFileInput): Promise<GetArtifactFileOutput> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     if (isTraversalShapedPath(input.filePath)) {
       throw createError({
@@ -272,7 +272,7 @@ export async function getArtifactFile(svc: SourceService, input: GetArtifactFile
       })
     };
   } finally {
-    svc.metrics.recordDuration("get_file_duration_ms", Date.now() - startedAt);
+    svc.metrics.recordDuration("get_file_duration_ms", Math.round(performance.now() - startedAt));
   }
 }
 
@@ -386,7 +386,7 @@ async function readFileThroughJar(
 }
 
 export async function listArtifactFiles(svc: SourceService, input: ListArtifactFilesInput): Promise<ListArtifactFilesOutput> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     const artifact = await getIndexedArtifact(svc, input.artifactId);
     const limit = clampLimit(input.limit, 200, 2000);
@@ -420,6 +420,6 @@ export async function listArtifactFiles(svc: SourceService, input: ListArtifactF
       warnings
     };
   } finally {
-    svc.metrics.recordDuration("list_files_duration_ms", Date.now() - startedAt);
+    svc.metrics.recordDuration("list_files_duration_ms", Math.round(performance.now() - startedAt));
   }
 }

@@ -42,7 +42,7 @@ export async function remapJar(
     toNamespace
   });
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
 
   const args = [inputJar, outputJar, mappingsFile, fromNamespace, toNamespace];
 
@@ -55,7 +55,7 @@ export async function remapJar(
       normalizePathArgs: true
     });
 
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
 
     if (result.exitCode !== 0) {
       throw createError({
@@ -90,7 +90,7 @@ export async function remapJar(
 
     return { outputJar, durationMs };
   } catch (error) {
-    const durationMs = Date.now() - startedAt;
+    const durationMs = Math.round(performance.now() - startedAt);
     log("error", "remap.error", {
       inputJar,
       outputJar,

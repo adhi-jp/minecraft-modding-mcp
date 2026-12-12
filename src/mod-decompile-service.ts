@@ -262,7 +262,7 @@ export class ModDecompileService {
     }
 
     log("info", "mod-decompile.start", { jarPath });
-    const startedAt = Date.now();
+    const startedAt = performance.now();
 
     // Analyze mod metadata
     let analysis: ModAnalysisResult;
@@ -313,7 +313,7 @@ export class ModDecompileService {
     log("info", "mod-decompile.done", {
       jarPath,
       fileCount: files.length,
-      durationMs: Date.now() - startedAt
+      durationMs: Math.round(performance.now() - startedAt)
     });
 
     return result;
