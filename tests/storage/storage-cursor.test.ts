@@ -526,8 +526,9 @@ test("filesRepo.listFiles omits nextCursor on the final partial page", async () 
   assert.equal(page.items.length, 2);
   assert.equal(page.nextCursor, undefined);
 
-  const rowsPage = files.listFileRows(artifactId, { limit: 100 });
+  const rowsPage = files.listFileSizes(artifactId, { limit: 100 });
   assert.equal(rowsPage.items.length, 2);
+  assert.deepEqual(rowsPage.items[1], { filePath: "b/B.java", contentBytes: 10 });
   assert.equal(rowsPage.nextCursor, undefined);
 });
 

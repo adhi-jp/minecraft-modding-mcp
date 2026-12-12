@@ -293,6 +293,15 @@ test("file-list matches list-artifact-files page by page and its next page is a 
   })).envelope.result!;
   assert.deepEqual(second.envelope.result!.files, legacySecond.items);
   assert.equal(second.envelope.meta.pagination?.hasMore, legacySecond.nextCursor !== undefined);
+
+  const full = await catalog("file-list", {
+    target: { kind: "artifact", artifactId: jarArtifactId },
+    prefix: "com/example/",
+    limit: 3
+  });
+  assert.equal(full.envelope.result!.files.length, 3);
+  assert.deepEqual(full.envelope.meta.pagination, { hasMore: false });
+  assert.equal(full.envelope.meta.nextActions?.some((action) => action.tool === "file-list") ?? false, false);
 });
 
 test("file-read matches get-artifact-file and reports a maxBytes cut in meta.truncation", async () => {

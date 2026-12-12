@@ -1117,7 +1117,7 @@ test("a text search without hits for a query with a separator offers the same se
   }
 });
 
-test("a server with indexed search switched off offers no literal retry, since every search already scans", async () => {
+test("with indexing off, auto scans and only a token-only search needs a literal retry", async () => {
   const missing = { target: artifactTarget(MOJANG_ARTIFACT.artifactId), query: "No.such_thing", intent: "text" };
   const indexed = await search(missing);
   assert.equal(indexed.envelope.result!.status, "not_found");
@@ -1140,6 +1140,16 @@ test("a server with indexed search switched off offers no literal retry, since e
   const scanned = await run(missing);
   assert.equal(scanned.result!.status, "not_found");
   assert.equal(scanned.meta.nextActions, undefined);
+  const unavailable = await run({ ...missing, query: "getCount", queryMode: "token" });
+  assert.equal(unavailable.result!.status, "unavailable");
+  assert.match(JSON.stringify(unavailable.meta.warnings), /index.*disabled/i);
+  const retry = unavailable.meta.nextActions![0]!.params;
+  assert.equal(retry.queryMode, "literal");
+  assert.equal((await run(retry)).result!.status, "ok");
+  const alternatives = await run({ ...missing, query: "getCount|getMaxStackSize", queryMode: "token" });
+  const regex = alternatives.meta.nextActions![0]!.params;
+  assert.equal(regex.match, "regex");
+  assert.equal((await run(regex)).result!.status, "ok");
   const found = await run({ ...missing, query: "Stack.getCount" });
   assert.deepEqual(
     found.result!.hits!.map((hit) => hit.filePath),

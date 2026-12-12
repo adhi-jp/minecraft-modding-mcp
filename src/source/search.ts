@@ -593,35 +593,33 @@ function findMatchIndex(target: string, query: string, match: SearchMatch, patte
   return normalizedTarget.indexOf(normalizedQuery);
 }
 
-/**
- * Content-aware variant of findMatchIndex for searching within file text.
- */
-export function findContentMatchIndex(content: string, query: string, match: SearchMatch, pattern?: RegExp): number {
-  if (!query) {
-    return -1;
-  }
-
-  if (match === "regex") {
-    if (!pattern) {
-      return -1;
+// Case folding may expand or contract a line. Keep the folded index for ranking,
+// but locate the displayed line in the original source. Both preserve LF.
+function originalLineOffset(content: string, searched: string) {
+  let start = 0;
+  let end = searched.indexOf("\n");
+  return (index: number): number => {
+    while (end !== -1 && end < index) {
+      start = content.indexOf("\n", start) + 1;
+      end = searched.indexOf("\n", end + 1);
     }
-    pattern.lastIndex = 0;
-    const result = pattern.exec(content);
-    return result?.index ?? -1;
-  }
+    return start;
+  };
+}
 
-  if (match === "exact") {
-    return content.indexOf(query);
-  }
+function searchText(content: string, match: SearchMatch): string {
+  return match === "exact" || match === "regex" ? content : toLower(content);
+}
 
-  const normalizedContent = toLower(content);
-  const normalizedQuery = toLower(query);
-  // Both "contains" and "prefix" map to a substring search here. For free-text
-  // content, `prefix` is intentionally treated as "contains": file bodies are
-  // searched grep-style and the default match for intent=text resolves to
-  // "prefix" (see normalizeMatch), so anchoring at the start of the file would
-  // yield almost no hits. Symbol/path prefix anchoring lives in findMatchIndex.
-  return normalizedContent.indexOf(normalizedQuery);
+function firstContentMatch(content: string, query: string, match: SearchMatch, pattern?: RegExp) {
+  const searched = searchText(content, match);
+  const index = contentMatchScanner(searched, query, match, pattern)(0);
+  const offset = index < 0 || searched.length === content.length ? index : originalLineOffset(content, searched)(index);
+  return { index, offset };
+}
+
+export function findContentMatchIndex(content: string, query: string, match: SearchMatch, pattern?: RegExp): number {
+  return firstContentMatch(content, query, match, pattern).index;
 }
 
 function scoreSymbolMatch(match: SearchMatch, index: number, symbolKind: SymbolKind): number {
@@ -962,7 +960,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       // A shell's index is empty, and its own warning already says why.
       searchWarnings.push(unmatchedScopeWarning(pathScope, Boolean(artifact.binaryJarPath)));
     }
-    const accumulator = createSearchHitAccumulator(limit, cursor);
+    let accumulator = createSearchHitAccumulator(limit, cursor);
     const indexedSearchEnabled = svc.config.indexedSearchEnabled !== false;
     if (match === "regex" && !scopeMatchesNoPath) {
       svc.metrics.recordSearchRegexFallback();
@@ -999,6 +997,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit, recordWarning);
     } else if (!indexedSearchEnabled) {
       svc.metrics.recordIndexedDisabled();
+      if (tokenOnlyTextIntent && !isShellJar) searchWarnings.push(TOKEN_INDEX_DISABLED);
       if (!tokenOnlyTextIntent) {
         svc.metrics.recordSearchFallback();
         runFullScan();
@@ -1035,7 +1034,13 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         if (tokenOnlyTextIntent && isRawSqliteCorruptionError(caughtError)) {
           throw caughtError;
         }
-        svc.metrics.recordSearchFallback();
+        // A later read can fail after earlier batches have already produced hits.
+        accumulator = createSearchHitAccumulator(limit, cursor);
+        if (tokenOnlyTextIntent) {
+          if (!isShellJar) searchWarnings.push(TOKEN_INDEX_FAILED);
+        } else {
+          svc.metrics.recordSearchFallback();
+        }
         log("warn", "search.indexed_fallback", {
           artifactId: artifact.artifactId,
           intent,
@@ -1160,6 +1165,17 @@ function searchSymbolIntent(
   return windowFull;
 }
 
+/** Bound the number of source bodies alive between database reads, preserving candidate order. */
+function* contentBatches(svc: SourceService, artifactId: string, paths: string[]) {
+  const batchSize = 64;
+  for (let i = 0; i < paths.length; i += batchSize) {
+    const rows = svc.filesRepo.getFileContentsByPaths(artifactId, paths.slice(i, i + batchSize));
+    svc.metrics.recordSearchDbRoundtrip();
+    svc.metrics.recordSearchRowsScanned(rows.length);
+    yield rows;
+  }
+}
+
 function searchTextIntentIndexed(
   svc: SourceService,
   artifactId: string,
@@ -1194,23 +1210,18 @@ function searchTextIntentIndexed(
     ? budgetedScopeTest(prefixedPaths, undefined, globFilter)
     : (filePath) => !globFilter || globFilter.regex.test(filePath));
 
-  const candidateContentRows = svc.filesRepo.getFileContentsByPaths(artifactId, candidatePaths);
-  svc.metrics.recordSearchDbRoundtrip();
-  svc.metrics.recordSearchRowsScanned(candidateContentRows.length);
-
-  for (const candidate of candidateContentRows) {
-    const contentIndex = findContentMatchIndex(candidate.content, query, match);
-    if (contentIndex < 0) {
-      continue;
+  for (const rows of contentBatches(svc, artifactId, candidatePaths)) {
+    for (const candidate of rows) {
+      const { index, offset } = firstContentMatch(candidate.content, query, match);
+      if (index < 0) continue;
+      onHit({
+        filePath: candidate.filePath,
+        score: scoreTextMatch(match, index),
+        matchedIn: "content",
+        reasonCodes: ["content_match", `text_${match}`, "indexed"],
+        ...contentMatchLocation(candidate.content, offset)
+      }, candidate.content);
     }
-
-    onHit({
-      filePath: candidate.filePath,
-      score: scoreTextMatch(match, contentIndex),
-      matchedIn: "content",
-      reasonCodes: ["content_match", `text_${match}`, "indexed"],
-      ...contentMatchLocation(candidate.content, contentIndex)
-    }, candidate.content);
   }
   // The candidates do not depend on the caller's cursor, so neither does this answer.
   return { windowFull: isCandidateWindowFull(indexed), noCandidateInScope: candidatePaths.length === 0 };
@@ -1310,7 +1321,8 @@ function lineLocator(content: string) {
 
 /**
  * The next match at or after `from` under the rule of findContentMatchIndex, or -1.
- * `globalPattern` is the search's regular expression with the `g` flag added.
+ * The content is already case-folded for contains and prefix. Both match
+ * substrings anywhere in a file. Scanning past the first hit needs the g flag.
  */
 function contentMatchScanner(
   content: string,
@@ -1333,9 +1345,8 @@ function contentMatchScanner(
   if (match === "exact") {
     return (from) => content.indexOf(query, from);
   }
-  const normalizedContent = toLower(content);
   const normalizedQuery = toLower(query);
-  return (from) => normalizedContent.indexOf(normalizedQuery, from);
+  return (from) => content.indexOf(normalizedQuery, from);
 }
 
 /** Count matching lines; only the first `keep` positions are needed to build the reply. */
@@ -1346,13 +1357,15 @@ function scanMatchingLines(
   globalPattern: RegExp | undefined,
   keep: number
 ): { count: number; starts: number[] } {
-  const nextMatch = contentMatchScanner(content, query, match, globalPattern);
+  const searched = searchText(content, match);
+  const project = searched.length === content.length ? undefined : originalLineOffset(content, searched);
+  const nextMatch = contentMatchScanner(searched, query, match, globalPattern);
   const starts: number[] = [];
   let count = 0;
   for (let index = nextMatch(0); index >= 0; ) {
     count++;
-    if (starts.length < keep) starts.push(index);
-    const lineEnd = content.indexOf("\n", index);
+    if (starts.length < keep) starts.push(project ? project(index) : index);
+    const lineEnd = searched.indexOf("\n", index);
     if (lineEnd === -1) break;
     index = nextMatch(lineEnd + 1);
   }
@@ -1451,6 +1464,9 @@ function indexedSymbolWindowWarning(candidateLimit: number): string {
   return `indexed symbol search examined only its candidate window (the first ${candidateLimit} matching symbols by name) and more matched the index, so results may be incomplete. Use a longer query, narrow the scope with packagePrefix, symbolKind or fileGlob, or use match="regex" for a full symbol scan.`;
 }
 
+export const TOKEN_INDEX_DISABLED = "Token search did not run because indexed search is disabled. Use queryMode=\"literal\" to scan for the text.";
+export const TOKEN_INDEX_FAILED = "Token search could not finish because the index query failed. Use queryMode=\"literal\" to scan for the text.";
+
 const ASCII_RE = /^[\x00-\x7F]*$/;
 
 /** True when every code unit in the needle is ASCII. */
@@ -1480,16 +1496,16 @@ function searchTextIntent(
   const passesScope = directScopeTest(scope?.packagePrefix, glob);
 
   // Rows are matched a batch at a time, so a regex search runs one budgeted
-  // batch per page of rows; the hits are recorded after the batch.
+  // batch per read. Record hits outside the regex budget.
   const emitMatches = (rows: ReadonlyArray<{ filePath: string; content: string }>): void => {
     if (rows.length === 0) {
       return;
     }
     const contentIndices = runRegexBatch(regex, () =>
-      rows.map((row) => findContentMatchIndex(row.content, query, match, regex?.pattern))
+      rows.map((row) => firstContentMatch(row.content, query, match, regex?.pattern))
     );
     rows.forEach(({ filePath, content }, rowIndex) => {
-      const contentIndex = contentIndices[rowIndex]!;
+      const { index: contentIndex, offset } = contentIndices[rowIndex]!;
       if (contentIndex < 0) {
         return;
       }
@@ -1498,9 +1514,35 @@ function searchTextIntent(
         score: scoreTextMatch(match, contentIndex),
         matchedIn: "content",
         reasonCodes: ["content_match", `text_${match}`],
-        ...contentMatchLocation(content, contentIndex)
+        ...contentMatchLocation(content, offset)
       }, content);
     });
+  };
+
+  const warnTruncated = (): void => {
+    svc.metrics.recordSearchScanTruncated();
+    onWarning?.(searchScanBudgetWarning(byteBudget));
+  };
+
+  // Apply both filters to metadata before fetching any bodies. Include the
+  // entire crossing file. Only a further in-scope row proves truncation.
+  const scanPage = (rows: ReadonlyArray<{ filePath: string; contentBytes: number }>): void => {
+    const select = (): string[] => {
+      const paths: string[] = [];
+      for (const row of rows) {
+        if (!passesScope(row.filePath)) continue;
+        if (scannedBytes >= byteBudget) {
+          truncated = true;
+          break;
+        }
+        scannedBytes += row.contentBytes;
+        paths.push(row.filePath);
+      }
+      return paths;
+    };
+    const paths = isBudgeted(glob) && rows.length > 0 ? glob.budget.run(select) : select();
+    for (const batch of contentBatches(svc, artifactId, paths)) emitMatches(batch);
+    if (truncated) warnTruncated();
   };
 
   // A LIKE prefilter reduces content hydration for ASCII literals. When the
@@ -1509,43 +1551,21 @@ function searchTextIntent(
   // the scope and the substring.
   if (match !== "regex" && isAsciiNeedle(query)) {
     const candidateLimit = indexedCandidateLimitForMatch(svc, match);
-    const { filePaths, scannedRows } = svc.filesRepo.searchContentLikeCandidatePaths(
+    const candidates = svc.filesRepo.searchContentLikeCandidatePaths(
       artifactId,
       query,
       candidateLimit,
       indexedScopePathPrefix(scope)
     );
     svc.metrics.recordSearchDbRoundtrip();
-    svc.metrics.recordSearchRowsScanned(scannedRows);
+    svc.metrics.recordSearchRowsScanned(candidates.length);
 
     // The prefilter caps candidates in file_path order. At the cap, matches
     // beyond the cut can change the scored page and its cursor, so scan the
     // full scope through the paged query.
-    if (scannedRows < candidateLimit) {
+    if (candidates.length < candidateLimit) {
       svc.metrics.recordSearchLikePrefilter();
-      const scopedPaths = filePaths.filter(isBudgeted(glob)
-        ? budgetedScopeTest(filePaths, scope?.packagePrefix, glob)
-        : passesScope
-      );
-      const rows = svc.filesRepo.getFileContentsByPaths(artifactId, scopedPaths);
-      svc.metrics.recordSearchDbRoundtrip();
-      svc.metrics.recordSearchRowsScanned(rows.length);
-
-      const scanned: typeof rows = [];
-      for (const row of rows) {
-        if (scannedBytes >= byteBudget) {
-          truncated = true;
-          break;
-        }
-        scannedBytes += row.contentBytes;
-        scanned.push(row);
-      }
-      emitMatches(scanned);
-
-      if (truncated) {
-        svc.metrics.recordSearchScanTruncated();
-        onWarning?.(searchScanBudgetWarning(byteBudget));
-      }
+      scanPage(candidates);
       return;
     }
   }
@@ -1553,42 +1573,41 @@ function searchTextIntent(
   // Regex, non-ASCII needles and a full candidate window scan the scoped
   // content page by page.
   const pageSize = Math.max(1, svc.config.searchScanPageSize ?? 250);
+  // With no path filter, stream bodies directly to avoid a second lookup
+  // for every row of a dense scan.
+  if (!glob && !scope?.packagePrefix) {
+    let after = "";
+    let remaining = byteBudget;
+    while (true) {
+      const page = svc.filesRepo.scanContentPage(artifactId, after, pageSize, remaining);
+      svc.metrics.recordSearchDbRoundtrip();
+      svc.metrics.recordSearchRowsScanned(page.items.length);
+      emitMatches(page.items);
+      if (page.remainingBytes <= 0) {
+        svc.metrics.recordSearchDbRoundtrip();
+        if (page.truncated) {
+          svc.metrics.recordSearchRowsScanned(1);
+          warnTruncated();
+        }
+        return;
+      }
+      if (page.items.length < pageSize) return;
+      after = page.items.at(-1)!.filePath;
+      remaining = page.remainingBytes;
+    }
+  }
+
   const pathPrefix = indexedScopePathPrefix(scope);
   let cursor: string | undefined = undefined;
 
   while (true) {
-    const page = svc.filesRepo.listFileRows(artifactId, { limit: pageSize, cursor, prefix: pathPrefix });
+    const page = svc.filesRepo.listFileSizes(artifactId, { limit: pageSize, cursor, prefix: pathPrefix });
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(page.items.length);
 
-    // Stop checking paths at the first in-scope row beyond the byte budget.
-    // Content matching runs separately, under the query's regex budget.
-    const scanPage = (): typeof page.items => {
-      const scanned: typeof page.items = [];
-      for (const row of page.items) {
-        if (!passesScope(row.filePath)) {
-          continue;
-        }
-        if (scannedBytes >= byteBudget) {
-          truncated = true;
-          break;
-        }
-        scannedBytes += row.contentBytes;
-        scanned.push(row);
-      }
-      return scanned;
-    };
-    emitMatches(isBudgeted(glob) && page.items.length > 0 ? glob.budget.run(scanPage) : scanPage());
-
-    if (truncated || !page.nextCursor) {
-      break;
-    }
+    scanPage(page.items);
+    if (truncated || !page.nextCursor) break;
     cursor = page.nextCursor;
-  }
-
-  if (truncated) {
-    svc.metrics.recordSearchScanTruncated();
-    onWarning?.(searchScanBudgetWarning(byteBudget));
   }
 }
 

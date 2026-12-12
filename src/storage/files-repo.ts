@@ -50,10 +50,13 @@ interface SearchFileCandidateResult {
   matchedIn: "path" | "content" | "both";
 }
 
-interface ListFileRowsOptions {
-  limit: number;
-  cursor?: string;
-  prefix?: string;
+interface FileSizeRow {
+  file_path: string;
+  content_bytes: number;
+}
+
+function fileSize(row: FileSizeRow) {
+  return { filePath: row.file_path, contentBytes: row.content_bytes };
 }
 
 function invalidCursorError() {
@@ -102,15 +105,6 @@ function parseSearchCursor(cursor: string | undefined): SearchCursorPayload | un
       typeof (parsed as SearchCursorPayload).score === "number" &&
       typeof (parsed as SearchCursorPayload).filePath === "string"
   );
-}
-
-function nextCursorFromRows(rows: { file_path: string }[], limit: number): string | undefined {
-  if (rows.length === 0 || rows.length < limit) {
-    return undefined;
-  }
-
-  const last = rows[rows.length - 1];
-  return buildCursor(last.file_path);
 }
 
 function compareFilePaths(left: string, right: string): number {
@@ -192,6 +186,7 @@ export class FilesRepo {
   private readonly getContentStmt;
   private readonly listStmt;
   private readonly listRowsStmt;
+  private readonly scanContentStmt;
   private readonly searchPathStmt;
   private readonly searchContentLikePathsStmt;
   private readonly searchScopedContentLikePathsStmt;
@@ -224,12 +219,19 @@ export class FilesRepo {
       LIMIT ?
     `);
 
-    this.listRowsStmt = this.db.prepare(`
-      SELECT artifact_id, file_path, content, content_bytes, content_hash
+    this.listRowsStmt = this.db.prepare<FileSizeRow>(`
+      SELECT file_path, content_bytes
       FROM files
       WHERE artifact_id = ? AND file_path > ? AND (? IS NULL OR file_path LIKE ? ESCAPE '\\')
       ORDER BY file_path ASC
       LIMIT ?
+    `);
+
+    this.scanContentStmt = this.db.prepare<Pick<FileRow, "filePath" | "content" | "contentBytes">>(`
+      SELECT file_path AS filePath, content, content_bytes AS contentBytes
+      FROM files
+      WHERE artifact_id = ? AND file_path > ?
+      ORDER BY file_path ASC LIMIT ?
     `);
 
     this.searchPathStmt = this.db.prepare(`
@@ -241,16 +243,16 @@ export class FilesRepo {
       LIMIT ?
     `);
 
-    this.searchContentLikePathsStmt = this.db.prepare<{ file_path: string }>(`
-      SELECT file_path
+    this.searchContentLikePathsStmt = this.db.prepare<FileSizeRow>(`
+      SELECT file_path, content_bytes
       FROM files
       WHERE artifact_id = ? AND content LIKE ? ESCAPE '\\'
       ORDER BY file_path ASC
       LIMIT ?
     `);
 
-    this.searchScopedContentLikePathsStmt = this.db.prepare<{ file_path: string }>(`
-      SELECT file_path
+    this.searchScopedContentLikePathsStmt = this.db.prepare<FileSizeRow>(`
+      SELECT file_path, content_bytes
       FROM files
       WHERE artifact_id = ? AND file_path GLOB ?
         AND (content LIKE ? ESCAPE '\\' OR length(content) <> content_bytes)
@@ -340,45 +342,52 @@ export class FilesRepo {
 
   listFiles(artifactId: string, options: ListFilesOptions): PagedResult<string> {
     const cursor = parseCursor(options.cursor);
+    const limit = Math.max(1, options.limit);
     const rows = this.listStmt.all(
       artifactId,
       cursor?.sortKey ?? "",
       options.prefix ?? null,
       options.prefix != null ? `${escapeLikeNeedle(options.prefix)}%` : "",
-      Math.max(1, options.limit)
+      limit + 1
     ) as { file_path: string }[];
 
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
     return {
       items: rows.map((row) => row.file_path),
-      nextCursor: nextCursorFromRows(rows, Math.max(1, options.limit))
+      nextCursor: hasMore ? buildCursor(rows[limit - 1]!.file_path) : undefined
     };
   }
 
-  listFileRows(artifactId: string, options: ListFileRowsOptions): PagedResult<FileRow> {
+  // An unfiltered scan needs every body until the crossing file. Stop the
+  // SQLite iterator there, even in the middle of a page.
+  scanContentPage(artifactId: string, after: string, limit: number, remainingBytes: number) {
+    const items = [];
+    for (const row of this.scanContentStmt.iterate(artifactId, after, limit)) {
+      items.push(row);
+      remainingBytes -= row.contentBytes;
+      if (remainingBytes <= 0) break;
+    }
+    const last = items.at(-1);
+    const more = remainingBytes <= 0 && last ? this.listStmt.get(artifactId, last.filePath, null, "", 1) : undefined;
+    return { items, remainingBytes, truncated: more !== undefined };
+  }
+
+  listFileSizes(artifactId: string, options: ListFilesOptions) {
     const cursor = parseCursor(options.cursor);
+    const limit = Math.max(1, options.limit);
     const rows = this.listRowsStmt.all(
       artifactId,
       cursor?.sortKey ?? "",
       options.prefix ?? null,
       options.prefix != null ? `${escapeLikeNeedle(options.prefix)}%` : "",
-      Math.max(1, options.limit)
-    ) as {
-      artifact_id: string;
-      file_path: string;
-      content: string;
-      content_bytes: number;
-      content_hash: string;
-    }[];
-
+      limit + 1
+    );
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
     return {
-      items: rows.map((row) => ({
-        artifactId: row.artifact_id,
-        filePath: row.file_path,
-        content: row.content,
-        contentBytes: row.content_bytes,
-        contentHash: row.content_hash
-      })),
-      nextCursor: nextCursorFromRows(rows, Math.max(1, options.limit))
+      items: rows.map(fileSize),
+      nextCursor: hasMore ? buildCursor(rows[limit - 1]!.file_path) : undefined
     };
   }
 
@@ -394,7 +403,7 @@ export class FilesRepo {
     needle: string,
     limit: number,
     pathPrefix?: string
-  ): { filePaths: string[]; scannedRows: number } {
+  ) {
     const pattern = `%${escapeLikeNeedle(needle)}%`;
     const candidateLimit = Math.max(1, limit);
     const rows = pathPrefix
@@ -405,7 +414,7 @@ export class FilesRepo {
           candidateLimit
         )
       : this.searchContentLikePathsStmt.all(artifactId, pattern, candidateLimit);
-    return { filePaths: rows.map((row) => row.file_path), scannedRows: rows.length };
+    return rows.map(fileSize);
   }
 
   getFileContentsByPaths(artifactId: string, filePaths: string[]): FileRow[] {

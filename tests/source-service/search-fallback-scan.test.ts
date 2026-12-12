@@ -8,6 +8,79 @@ import RawDatabase, { isRawSqliteCorruptionError } from "../../src/storage/sqlit
 import { readSearchScanMetrics } from "../helpers/source-service-metrics.ts";
 import { createResolvedSearchFixture } from "../helpers/source-service-search-fixtures.ts";
 
+test("literal and regex scans read only in-scope bodies through the file crossing the byte budget", async (t) => {
+  const { service, resolved } = await createResolvedSearchFixture({
+    rootPrefix: "search-hydration-",
+    jarBaseName: "hydration",
+    sourceEntries: Object.fromEntries(["A", "B", "C", "D"].map((name) => [
+      `p/${name}.java`, `class ${name} {} // needle ${"x".repeat(600)}`
+    ])),
+    configOverrides: { searchScanMaxBytes: 1024 }
+  });
+  const reads = t.mock.method(service.filesRepo, "getFileContentsByPaths");
+  for (const match of ["contains", "regex"] as const) {
+    reads.mock.resetCalls();
+    const result = await service.searchClassSource({
+      artifactId: resolved.artifactId, query: "needle", intent: "text", match,
+      queryMode: "literal", scope: { fileGlob: "p/{B,C,D}.java" }, limit: 10
+    });
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), ["p/B.java", "p/C.java"]);
+    assert.ok(result.warnings?.some((warning) => warning.includes("scan budget")));
+    assert.deepEqual(reads.mock.calls.flatMap((call) => call.arguments[1]), ["p/B.java", "p/C.java"]);
+  }
+});
+
+test("an unfiltered regex scan stops mid-page and warns only if another file remains", async (t) => {
+  for (const count of [2, 3]) {
+    const { service, resolved } = await createResolvedSearchFixture({
+      rootPrefix: "search-stream-",
+      jarBaseName: "stream",
+      sourceEntries: Object.fromEntries(Array.from({ length: count }, (_, i) => [
+        "p/T" + i + ".java", "needle".padEnd(512)
+      ])),
+      configOverrides: { searchScanMaxBytes: 1024 }
+    });
+    const reads = t.mock.method(service.filesRepo, "scanContentPage");
+    const result = await service.searchClassSource({
+      artifactId: resolved.artifactId, query: "needle", intent: "text", match: "regex", limit: 10
+    });
+    assert.equal(result.hits.length, 2);
+    assert.equal(reads.mock.calls[0]?.result.items.length, 2);
+    assert.equal(result.warnings?.some((warning) => warning.includes("scan budget")) ?? false, count > 2);
+  }
+});
+
+test("indexed text search scores all candidates without loading all bodies in one batch", async (t) => {
+  const { service, resolved } = await createResolvedSearchFixture({
+    rootPrefix: "search-index-batch-",
+    jarBaseName: "index-batch",
+    sourceEntries: Object.fromEntries(Array.from({ length: 160 }, (_, i) => [
+      `p/Test${i}.java`, `${" ".repeat(160 - i)}needle`
+    ]))
+  });
+  const reads = t.mock.method(service.filesRepo, "getFileContentsByPaths");
+  const result = await service.searchClassSource({
+    artifactId: resolved.artifactId, query: "needle", intent: "text", match: "prefix", limit: 10
+  });
+  assert.equal(result.hits[0]?.filePath, "p/Test159.java");
+  assert.ok(reads.mock.callCount() > 1);
+  assert.equal(reads.mock.calls.flatMap((call) => call.arguments[1]).length, 160);
+
+  for (const queryMode of ["token", "auto"] as const) {
+    reads.mock.resetCalls();
+    reads.mock.mockImplementationOnce(() => { throw new Error("index read interrupted"); }, 1);
+    const retried = await service.searchClassSource({
+      artifactId: resolved.artifactId, query: "needle", intent: "text", queryMode, match: "prefix", limit: 10
+    });
+    if (queryMode === "token") {
+      assert.equal(retried.hits.length, 0);
+      assert.match(retried.warnings?.join(" ") ?? "", /index query failed/);
+    } else {
+      assert.deepEqual(retried.hits.map((hit) => hit.filePath), result.hits.map((hit) => hit.filePath));
+    }
+  }
+});
+
 test("fallback ASCII contains uses the LIKE prefilter and stays case-insensitive", async () => {
   const sourceEntries = {
     "net/minecraft/a/Upper.java": "package net.minecraft.a;\npublic class Upper { String s = \"NEEDLETOKEN\"; }",

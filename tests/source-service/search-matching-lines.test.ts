@@ -18,6 +18,7 @@ const MULTI_SOURCE = [
   "// needleToken on the last line" //                 9 (no newline after it)
 ].join("\n");
 const CRLF_PATH = "pkg/Crlf.java";
+const FOLDED_PATH = "pkg/Folded.java";
 const CRLF_SOURCE = ["package pkg;", "class Crlf {", "  int needleToken;", "  int needleToken2;", "}"].join("\r\n");
 
 let fixturePromise: Promise<SearchFixture> | undefined;
@@ -25,7 +26,7 @@ function fixture(): Promise<SearchFixture> {
   fixturePromise ??= createResolvedSearchFixture({
     rootPrefix: "search-matching-lines-",
     jarBaseName: "matching-lines",
-    sourceEntries: { [MULTI_PATH]: MULTI_SOURCE, [CRLF_PATH]: CRLF_SOURCE }
+    sourceEntries: { [MULTI_PATH]: MULTI_SOURCE, [CRLF_PATH]: CRLF_SOURCE, [FOLDED_PATH]: "İİİİİİİİİ token\ntoken\ntoken" }
   });
   return fixturePromise;
 }
@@ -41,6 +42,17 @@ async function hitOf(request: Omit<SearchClassSourceRequest, "artifactId">, file
   assert.ok(hit, `${JSON.stringify(request)} hits ${filePath}`);
   return hit as typeof hit & { matchCount?: number; matches?: Array<{ line: number; context: string; enclosingSymbol?: unknown }> };
 }
+
+test("case folding that expands text keeps first and subsequent hits on their source lines", async () => {
+  for (const queryMode of ["literal", "auto"] as const) {
+    const hit = await hitOf({ query: "token", match: "prefix", queryMode, matchesPerFile: 3 }, FOLDED_PATH);
+    assert.equal(hit.line, 1);
+    assert.equal(hit.matchCount, 3);
+    assert.deepEqual(hit.matches?.map((m) => m.line), [1, 2, 3]);
+  }
+  const multiline = await hitOf({ query: "token\ntoken", match: "contains", queryMode: "literal", matchesPerFile: 3 }, FOLDED_PATH);
+  assert.deepEqual(multiline.matches?.map((m) => m.line), [1, 2]);
+});
 
 test("repeated text lookups on the same path use the current file and cover later matches", async () => {
   const path = "pkg/Mutable.java";

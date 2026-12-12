@@ -11,6 +11,8 @@ import {
   FABRIC_MODULE_SEARCH_WARNING_OPENING,
   FABRIC_UMBRELLA_WARNING_OPENING,
   MAX_REGEX_QUERY_LENGTH,
+  TOKEN_INDEX_DISABLED,
+  TOKEN_INDEX_FAILED,
   type SearchClassSourceRequest,
   type SearchHitWithMatches
 } from "../../source/search.js";
@@ -190,10 +192,15 @@ function searchTruncation(warnings: readonly string[]): CatalogTruncation[] {
   return truncation;
 }
 
+function isTokenIndexUnavailable(warning: string): boolean {
+  return warning === TOKEN_INDEX_DISABLED || warning === TOKEN_INDEX_FAILED;
+}
+
 /**
  * `partial` when the service reports an incomplete search; otherwise `ok`
  * with hits. A search without hits is `unavailable` when it could not have
- * found the class: the artifact is a Jar-in-Jar shell, or a symbol query in
+ * found a hit. The token index may be unavailable, the artifact may be a
+ * Jar-in-Jar shell, or a symbol query in
  * another namespace than the artifact's could not be translated from
  * `mapping`. Any other search without hits is `not_found`.
  */
@@ -206,7 +213,7 @@ function searchStatus(
   if (truncation.length > 0) return "partial";
   if (output.hits.length > 0) return "ok";
   const warnings = output.warnings ?? [];
-  if (warnings.some((warning) => isShellJarWarning(warning))) return "unavailable";
+  if (warnings.some(isTokenIndexUnavailable) || warnings.some((warning) => isShellJarWarning(warning))) return "unavailable";
   const untranslated =
     input.intent === "symbol" &&
     !sameNamespace &&
@@ -425,6 +432,13 @@ function followUp(
         : 'Only match "regex" reads "|" as alternatives; this call searches each part as written and matches any of them.'
     };
   }
+  if (output.warnings?.some(isTokenIndexUnavailable)) {
+    return {
+      tool: "source-search",
+      params: { ...sameSearch, queryMode: "literal" },
+      reason: "Scan for the text without the token index."
+    };
+  }
   if (
     input.intent === "text" &&
     input.queryMode === "auto" &&
@@ -445,8 +459,8 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
   name: "source-search",
   description:
     "Search one artifact's indexed source: declarations by name (intent symbol, default), file text (text) or " +
-    "file paths (path). status: ok, not_found, partial (incomplete) or unavailable (no hit and query not " +
-    "translated from mapping, or a Jar-in-Jar shell). Pages with cursor.",
+    "file paths (path). status: ok, not_found, partial (incomplete) or unavailable (untranslated query, " +
+    "unavailable token index or Jar-in-Jar shell). Pages with cursor.",
   annotations: { readOnlyHint: true },
   inputSchema: sourceSearchInput,
   examples: [

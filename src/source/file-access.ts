@@ -402,7 +402,7 @@ export async function listArtifactFiles(svc: SourceService, input: ListArtifactF
     // naming: the index holds Java source only, while EVERY jar entry —
     // archive-root files such as fabric.mod.json and META-INF/** included — is
     // reachable by exact path.
-    if (normalizedPrefix && page.items.length === 0 && artifact.binaryJarPath) {
+    if (normalizedPrefix && !input.cursor && page.items.length === 0 && artifact.binaryJarPath) {
       warnings.push(
         "Indexed artifacts currently include Java source only; non-Java resources are not indexed. Any text entry of the backing jar — including archive-root files such as fabric.mod.json and META-INF/** — is served directly by exact path with get-artifact-file (read-through delivery)."
       );

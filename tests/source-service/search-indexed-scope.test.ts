@@ -116,8 +116,9 @@ test("SourceService indexed search finds a scoped match behind >500 out-of-scope
   }
 });
 
-test("SourceService scoped text regex reads content only under the literal scope prefix", async () => {
+test("SourceService scoped text regex reads content only under the literal scope prefix", async (t) => {
   const { service, resolved } = await getScopeFixture();
+  const reads = t.mock.method(service.filesRepo, "getFileContentsByPaths");
   for (const { scope, filePath, maxRows } of [
     { scope: { packagePrefix: "zzz.scope" }, filePath: TARGET, maxRows: 2 },
     { scope: { fileGlob: "zzz/sc_pe/*.java" }, filePath: "zzz/sc_pe/ScopedNeedleUnderscore.java", maxRows: 1 }
@@ -133,7 +134,10 @@ test("SourceService scoped text regex reads content only under the literal scope
     });
     assert.deepEqual(result.hits.map((hit) => hit.filePath), [filePath]);
     const rowsRead = counterDeltas(before, readSearchCounters(service)).search_rows_scanned!;
-    assert.ok(rowsRead > 0 && rowsRead <= maxRows, `read ${rowsRead} content rows for ${JSON.stringify(scope)}`);
+    const paths = reads.mock.calls.flatMap((call) => call.arguments[1]);
+    assert.deepEqual(paths, [filePath], "only the case-sensitive match needs a body");
+    assert.equal(rowsRead - paths.length, maxRows, "only the prefix's metadata rows are visited");
+    reads.mock.resetCalls();
   }
 });
 

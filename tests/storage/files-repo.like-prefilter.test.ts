@@ -32,25 +32,17 @@ test("filesRepo.searchContentLikeCandidatePaths returns an ASCII case-insensitiv
     }))
   );
 
-  const repo = files as unknown as {
-    searchContentLikeCandidatePaths: (
-      artifactId: string,
-      needle: string,
-      limit: number
-    ) => { filePaths: string[]; scannedRows: number };
-  };
-
   for (const needle of ["tick", "TICK", "100%", "a_b"]) {
-    const result = repo.searchContentLikeCandidatePaths(artifactId, needle, 500);
+    const result = files.searchContentLikeCandidatePaths(artifactId, needle, 500);
 
-    // Shape: only filePaths + scannedRows, never content.
-    assert.ok(Array.isArray(result.filePaths), `filePaths array for "${needle}"`);
-    assert.equal(typeof result.scannedRows, "number");
-    assert.equal((result as Record<string, unknown>).content, undefined);
+    for (const row of result) {
+      assert.equal(typeof row.contentBytes, "number");
+      assert.ok(!("content" in row));
+    }
 
     // The candidate set must be a SUPERSET of the JS case-insensitive contains set
     // (the JS post-verify in search.ts then removes any over-included extras).
-    const candidates = new Set(result.filePaths);
+    const candidates = new Set(result.map((row) => row.filePath));
     for (const expected of jsContainsMatches(needle)) {
       assert.ok(candidates.has(expected), `"${needle}" candidates must include ${expected}`);
     }
@@ -71,18 +63,10 @@ test("filesRepo.searchContentLikeCandidatePaths matches both cases of an ASCII n
     }))
   );
 
-  const repo = files as unknown as {
-    searchContentLikeCandidatePaths: (
-      artifactId: string,
-      needle: string,
-      limit: number
-    ) => { filePaths: string[]; scannedRows: number };
-  };
-
   // SQLite default LIKE is ASCII-case-insensitive, so "tick" must surface BOTH
   // the "TICK" and "tick" files — this is why the slow JS scan can be skipped.
-  const result = repo.searchContentLikeCandidatePaths(artifactId, "tick", 500);
-  const candidates = new Set(result.filePaths);
+  const result = files.searchContentLikeCandidatePaths(artifactId, "tick", 500);
+  const candidates = new Set(result.map((row) => row.filePath));
   assert.ok(candidates.has("a/Upper.java"));
   assert.ok(candidates.has("a/Lower.java"));
 });
@@ -109,15 +93,15 @@ test("filesRepo.searchContentLikeCandidatePaths reads only rows under the path p
   );
 
   const scopedResult = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/a_b/");
-  assert.deepEqual(scopedResult.filePaths, ["net/a_b/In.java"]);
-  assert.equal(scopedResult.scannedRows, 1);
+  assert.deepEqual(scopedResult.map((row) => row.filePath), ["net/a_b/In.java"]);
+  assert.equal(scopedResult.length, 1);
 
   // The limit counts only in-scope rows, so out-of-scope matches cannot fill it.
   const limited = files.searchContentLikeCandidatePaths(artifactId, "tick", 1, "net/a_b/");
-  assert.deepEqual(limited.filePaths, ["net/a_b/In.java"]);
+  assert.deepEqual(limited.map((row) => row.filePath), ["net/a_b/In.java"]);
 
   const unscoped = files.searchContentLikeCandidatePaths(artifactId, "tick", 500);
-  assert.equal(unscoped.scannedRows, scoped.length + outside.length);
+  assert.equal(unscoped.length, scoped.length + outside.length);
 });
 
 test("filesRepo.searchContentLikeCandidatePaths treats glob metacharacters in a path prefix literally", async () => {
@@ -133,7 +117,7 @@ test("filesRepo.searchContentLikeCandidatePaths treats glob metacharacters in a 
   );
 
   const result = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/a[b]*?/");
-  assert.deepEqual(result.filePaths, ["net/a[b]*?/In.java"]);
+  assert.deepEqual(result.map((row) => row.filePath), ["net/a[b]*?/In.java"]);
 });
 
 test("filesRepo.searchContentLikeCandidatePaths retains scoped content after a NUL", async () => {
@@ -149,5 +133,5 @@ test("filesRepo.searchContentLikeCandidatePaths retains scoped content after a N
   }]);
 
   const result = files.searchContentLikeCandidatePaths(artifactId, "tick", 500, "net/nul/");
-  assert.deepEqual(result.filePaths, ["net/nul/AfterNul.java"]);
+  assert.deepEqual(result.map((row) => row.filePath), ["net/nul/AfterNul.java"]);
 });
