@@ -468,7 +468,7 @@ Decode Java Edition NBT bytes into a typed JSON document (see [Typed NBT documen
 
 - Inputs: `nbtBase64` (the NBT bytes as base64; whitespace is ignored), `compression` (`none`, `gzip` or `auto`, default `auto`: the bytes are gunzipped when they start with the gzip header).
 - Result: `typedJson` (`{ rootName, root }`), `compressionDetected` (`none` or `gzip`), `inputBytes` (the decoded byte count before any inflation).
-- Errors: invalid base64 fails with `ERR_INVALID_INPUT`; a stream that is not well-formed NBT, or `compression: "gzip"` on bytes that are not gzip, fails with `ERR_NBT_PARSE_FAILED`; input over `MCP_MAX_NBT_INPUT_BYTES`, inflated bytes over `MCP_MAX_NBT_INFLATED_BYTES` and a document over `MCP_MAX_NBT_RESPONSE_BYTES` fail with `ERR_LIMIT_EXCEEDED`.
+- Errors: invalid base64 fails with `ERR_INVALID_INPUT`; a stream that is not well-formed NBT, or `compression: "gzip"` on bytes that are not gzip, fails with `ERR_NBT_PARSE_FAILED`; input over `MCP_MAX_NBT_INPUT_BYTES`, inflated bytes over `MCP_MAX_NBT_INFLATED_BYTES` and a document over `MCP_MAX_NBT_RESPONSE_BYTES` fail with `ERR_LIMIT_EXCEEDED`. For large inputs the decoder first checks whether the minimum JSON size of the tags and arrays already exceeds the response limit. It can reject the document before expanding its values. In that case `actual` is a lower bound of `limit + 1` bytes.
 - Example: `{ "nbtBase64": "CgABUgMABmFuc3dlcgAAACoA" }`
 - Replaces (8.x): `nbt-to-json`.
 - From 8.x `nbt-to-json`: `nbtBase64`, `compression` → same names and defaults. In the reply, `meta.compressionDetected` and `meta.inputBytes` move into `result`.

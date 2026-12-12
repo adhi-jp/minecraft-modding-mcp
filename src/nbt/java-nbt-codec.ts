@@ -104,13 +104,13 @@ function encodeMutf8(value: string): Buffer {
   return buffer;
 }
 
-function decodeMutf8(buffer: Buffer, start: number, end: number): string {
-  const codeUnits: number[] = [];
+function decodeMutf8(buffer: Buffer, start: number, end: number, validateOnly: boolean): string {
+  const codeUnits: number[] | undefined = validateOnly ? undefined : [];
   let i = start;
   while (i < end) {
     const b0 = buffer[i++]!;
     if ((b0 & 0x80) === 0) {
-      codeUnits.push(b0);
+      codeUnits?.push(b0);
     } else if ((b0 & 0xe0) === 0xc0) {
       if (i >= end) {
         throw parseError("Truncated MUTF-8 2-byte sequence.", { offset: i - 1 });
@@ -119,7 +119,7 @@ function decodeMutf8(buffer: Buffer, start: number, end: number): string {
       if ((b1 & 0xc0) !== 0x80) {
         throw parseError("Invalid MUTF-8 continuation byte.", { byte: b1, offset: i - 1 });
       }
-      codeUnits.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      codeUnits?.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
     } else if ((b0 & 0xf0) === 0xe0) {
       if (i + 1 >= end) {
         throw parseError("Truncated MUTF-8 3-byte sequence.", { offset: i - 1 });
@@ -129,20 +129,50 @@ function decodeMutf8(buffer: Buffer, start: number, end: number): string {
       if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) {
         throw parseError("Invalid MUTF-8 continuation byte.", { offset: i - 2 });
       }
-      codeUnits.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+      codeUnits?.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
     } else {
       throw parseError("Invalid MUTF-8 lead byte.", { byte: b0, offset: i - 1 });
     }
   }
   // NBT TAG_String is bounded by uint16 length so codeUnits.length <= 65535,
   // safely within String.fromCharCode's argument cap.
-  return String.fromCharCode(...codeUnits);
+  return codeUnits ? String.fromCharCode(...codeUnits) : "";
 }
 
+type DecodeBudget = { maxBytes: number; exceeded: () => never };
+
+const FIXED_WIDTH: Partial<Record<NbtTagName, number>> = {
+  byte: 1, short: 2, int: 4, long: 8, float: 4, double: 8
+};
+
+// The shortest typed node is {"type":"int","value":0}. Container headers
+// alone also cost at least this much, excluding all their children.
+const MIN_NODE_BYTES = 24;
+
 class NbtReader {
-  private offset = 0;
+  offset = 0;
+  private discarded?: Uint8Array;
 
   constructor(private readonly buffer: Buffer) {}
+
+  // A bit per input byte, allocated only on a duplicate key. Even millions
+  // of replacements need at most one eighth of the input size in storage.
+  markDiscarded(start: number): void {
+    this.discarded ??= new Uint8Array(Math.ceil(this.buffer.length / 8));
+    this.discarded[Math.floor(start / 8)] |= 1 << (start & 7);
+  }
+
+  isDiscarded(start: number): boolean {
+    return !!this.discarded && (this.discarded[Math.floor(start / 8)] & (1 << (start & 7))) !== 0;
+  }
+
+  // Fixed-width numeric payloads have no invalid bit patterns. Check their
+  // extent and continue parsing so malformed streams still fail as such.
+  skipNumeric(bytes: number, minimum: number): number {
+    this.ensure(bytes);
+    this.offset += bytes;
+    return minimum;
+  }
 
   private ensure(length: number): void {
     if (this.offset + length > this.buffer.length) {
@@ -210,10 +240,10 @@ class NbtReader {
     return value;
   }
 
-  readString(): string {
+  readString(validateOnly = false): string {
     const byteLength = this.readUInt16();
     this.ensure(byteLength);
-    const value = decodeMutf8(this.buffer, this.offset, this.offset + byteLength);
+    const value = decodeMutf8(this.buffer, this.offset, this.offset + byteLength, validateOnly);
     this.offset += byteLength;
     return value;
   }
@@ -312,8 +342,14 @@ class NbtWriter {
   }
 }
 
-function readPayload(reader: NbtReader, tagId: number, pointer: string): NbtNode {
+// In the size pass each subtree returns a conservative JSON byte count.
+function readPayload(reader: NbtReader, tagId: number, pointer: string, measureOnly: boolean): NbtNode | number {
   const tagName = resolveTagName(tagId, pointer);
+
+  if (measureOnly) {
+    const width = FIXED_WIDTH[tagName];
+    if (width) return reader.skipNumeric(width, MIN_NODE_BYTES);
+  }
 
   switch (tagName) {
     case "byte":
@@ -340,14 +376,18 @@ function readPayload(reader: NbtReader, tagId: number, pointer: string): NbtNode
           jsonPointer: pointer
         });
       }
+      // A digit and separator per element, plus quotes around longs.
+      if (measureOnly) return reader.skipNumeric(length, MIN_NODE_BYTES + length * 2);
       const value: number[] = [];
       for (let i = 0; i < length; i += 1) {
         value.push(reader.readInt8());
       }
       return { type: "byteArray", value };
     }
-    case "string":
-      return { type: "string", value: reader.readString() };
+    case "string": {
+      const value = reader.readString(measureOnly);
+      return measureOnly ? MIN_NODE_BYTES : { type: "string", value };
+    }
     case "list": {
       const elementTagId = reader.readUInt8();
       const elementType = resolveTagName(elementTagId, `${pointer}/elementType`) as NbtListElementType;
@@ -364,10 +404,18 @@ function readPayload(reader: NbtReader, tagId: number, pointer: string): NbtNode
           jsonPointer: pointer
         });
       }
+      const width = FIXED_WIDTH[elementType];
+      if (measureOnly && width) {
+        return reader.skipNumeric(length * width, MIN_NODE_BYTES * (1 + length));
+      }
+      let minimum = MIN_NODE_BYTES;
       const value: NbtNode[] = [];
       for (let i = 0; i < length; i += 1) {
-        value.push(readPayload(reader, elementTagId, `${pointer}/value/${i}`));
+        const child = readPayload(reader, elementTagId, `${pointer}/value/${i}`, measureOnly);
+        if (typeof child === "number") minimum += child;
+        else value.push(child);
       }
+      if (measureOnly) return minimum;
       return {
         type: "list",
         elementType,
@@ -376,20 +424,34 @@ function readPayload(reader: NbtReader, tagId: number, pointer: string): NbtNode
     }
     case "compound": {
       const value: Record<string, NbtNode> = {};
+      // Compound keys can repeat. Only the last subtree contributes to JSON.
+      let sizes: Map<string, { start: number; bytes: number }> | undefined;
+      let minimum = MIN_NODE_BYTES;
       while (true) {
         const childType = reader.readUInt8();
         if (childType === TAG_ID_BY_NAME.end) {
           break;
         }
         const childName = reader.readString();
+        const start = reader.offset;
+        const child = readPayload(reader, childType, `${pointer}/value/${childName}`, measureOnly || reader.isDiscarded(start));
+        if (measureOnly && typeof child === "number") {
+          sizes ??= new Map();
+          const previous = sizes.get(childName);
+          if (previous) reader.markDiscarded(previous.start);
+          minimum += child - (previous?.bytes ?? 0);
+          sizes.set(childName, { start, bytes: child });
+          continue;
+        }
+        // Reserve the original key position even when a later value replaces it.
         Object.defineProperty(value, childName, {
-          value: readPayload(reader, childType, `${pointer}/value/${childName}`),
+          value: typeof child === "number" ? undefined : child,
           enumerable: true,
           writable: true,
           configurable: true
         });
       }
-      return { type: "compound", value };
+      return measureOnly ? minimum : { type: "compound", value };
     }
     case "intArray": {
       const length = reader.readInt32();
@@ -399,6 +461,7 @@ function readPayload(reader: NbtReader, tagId: number, pointer: string): NbtNode
           jsonPointer: pointer
         });
       }
+      if (measureOnly) return reader.skipNumeric(length * 4, MIN_NODE_BYTES + length * 2);
       const value: number[] = [];
       for (let i = 0; i < length; i += 1) {
         value.push(reader.readInt32());
@@ -413,6 +476,7 @@ function readPayload(reader: NbtReader, tagId: number, pointer: string): NbtNode
           jsonPointer: pointer
         });
       }
+      if (measureOnly) return reader.skipNumeric(length * 8, MIN_NODE_BYTES + length * 4);
       const value: string[] = [];
       for (let i = 0; i < length; i += 1) {
         value.push(reader.readInt64().toString());
@@ -489,7 +553,7 @@ function writePayload(writer: NbtWriter, node: NbtNode, pointer: string): void {
   }
 }
 
-export function decodeJavaNbt(buffer: Buffer): TypedNbtDocument {
+export function decodeJavaNbt(buffer: Buffer, budget?: DecodeBudget): TypedNbtDocument {
   try {
     const reader = new NbtReader(buffer);
     const rootTagId = reader.readUInt8();
@@ -498,20 +562,31 @@ export function decodeJavaNbt(buffer: Buffer): TypedNbtDocument {
     }
 
     const rootName = reader.readString();
-    const root = readPayload(reader, rootTagId, "/root");
-    const document: TypedNbtDocument = { rootName, root };
+    const start = reader.offset;
+    const parse = (measure: boolean) => {
+      reader.offset = start;
+      const value = readPayload(reader, rootTagId, "/root", measure);
+      if (reader.remainingBytes() > 0) {
+        throw parseError("Trailing bytes remain after decoding NBT payload.", {
+          trailingBytes: reader.remainingBytes()
+        });
+      }
+      return value;
+    };
 
-    if (reader.remainingBytes() > 0) {
-      throw parseError("Trailing bytes remain after decoding NBT payload.", {
-        trailingBytes: reader.remainingBytes()
-      });
+    // Even a list of empty compounds consumes at least a byte per node.
+    // Avoid a second pass when the lower bound cannot exceed the budget.
+    if (budget && buffer.length * MIN_NODE_BYTES > budget.maxBytes) {
+      const minimum = parse(true);
+      if (typeof minimum === "number" && minimum > budget.maxBytes) budget.exceeded();
     }
-
+    const document = { rootName, root: parse(false) };
     assertValidTypedNbtDocument(document);
     return document;
   } catch (error) {
     if (isAppError(error)) {
       if (
+        error.code === ERROR_CODES.LIMIT_EXCEEDED ||
         error.code === ERROR_CODES.NBT_PARSE_FAILED ||
         error.code === ERROR_CODES.NBT_INVALID_TYPED_JSON
       ) {

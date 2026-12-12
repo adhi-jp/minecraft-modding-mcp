@@ -8,6 +8,19 @@ import type { TypedNbtDocument } from "../../src/nbt/typed-json.ts";
 
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 
+test("decoding skips an oversized overwritten field and preserves the original key order", (t) => {
+  const bytes = Buffer.concat([
+    Buffer.from([10, 0, 0, 9, 0, 1, 97, 1, 0, 0, 0, 100]),
+    Buffer.alloc(100),
+    Buffer.from([1, 0, 1, 98, 2, 1, 0, 1, 97, 3, 0])
+  ]);
+  const expected = decodeJavaNbt(bytes);
+  const reads = t.mock.method(bytes, "readInt8");
+  const decoded = decodeJavaNbt(bytes, { maxBytes: 200, exceeded: () => assert.fail("fits after overwrite") });
+  assert.equal(JSON.stringify(decoded), JSON.stringify(expected));
+  assert.equal(reads.mock.callCount(), 2);
+});
+
 test("decodeJavaNbt decodes a simple known Java NBT payload", () => {
   const bytes = Buffer.from("0a000152030006616e737765720000002a00", "hex");
 

@@ -14,6 +14,77 @@ import type { TypedNbtDocument } from "../../src/nbt/typed-json.ts";
 
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 
+test("decode bounds the combined numeric lists and counts only surviving compound keys", () => {
+  const limits = { maxInputBytes: 512, maxInflatedBytes: 512, maxResponseBytes: 1800 };
+  const list = (key: number, byte: number) => Buffer.concat([
+    Buffer.from([9, 0, 1, key, 1, 0, 0, 0, 60]), Buffer.alloc(60, byte)
+  ]);
+  const decode = (secondKey: number) => {
+    const bytes = Buffer.concat([Buffer.from([10, 0, 0]), list(97, 1), list(secondKey, 2), Buffer.from([0])]);
+    return nbtBase64ToTypedJson({ nbtBase64: bytes.toString("base64") }, limits);
+  };
+  assert.throws(() => decode(98), expectAppErrorCode(ERROR_CODES.LIMIT_EXCEEDED, { actual: 1801 }));
+  assert.deepEqual(decode(97).typedJson.root, {
+    type: "compound", value: { a: { type: "list", elementType: "byte", value: Array(60).fill({ type: "byte", value: 2 }) } }
+  });
+});
+
+test("decode compares duplicate keys by their decoded names, including alternate MUTF-8 spellings", () => {
+  const bytes = Buffer.concat([
+    Buffer.from([10, 0, 0, 9, 0, 1, 97, 1, 0, 0, 0, 100]), Buffer.alloc(100),
+    Buffer.from([1, 0, 2, 0xc1, 0xa1, 3, 0])
+  ]);
+  const limits = { maxInputBytes: 512, maxInflatedBytes: 512, maxResponseBytes: 200 };
+  const result = nbtBase64ToTypedJson({ nbtBase64: bytes.toString("base64") }, limits);
+  assert.deepEqual(result.typedJson.root, { type: "compound", value: { a: { type: "byte", value: 3 } } });
+});
+
+test("fixed-width decode accepts every numeric list at its exact JSON byte limit", () => {
+  for (const [tag, width] of [[1, 1], [2, 2], [3, 4], [4, 8], [5, 4], [6, 8]]) {
+    const raw = Buffer.concat([Buffer.from([9, 0, 0, tag, 0, 0, 0, 10]), Buffer.alloc(10 * width)]);
+    const input = { nbtBase64: raw.toString("base64") };
+    const { typedJson } = nbtBase64ToTypedJson(input);
+    const limits = { maxInputBytes: 512, maxInflatedBytes: 512, maxResponseBytes: Buffer.byteLength(JSON.stringify(typedJson)) };
+    assert.deepEqual(nbtBase64ToTypedJson(input, limits).typedJson, typedJson);
+    assert.throws(() => nbtBase64ToTypedJson(input, { ...limits, maxResponseBytes: limits.maxResponseBytes - 1 }),
+      expectAppErrorCode(ERROR_CODES.LIMIT_EXCEEDED));
+  }
+});
+
+test("decode bounds fixed-width collections before expansion while preserving malformed and overwritten values", () => {
+  const limits = { maxInputBytes: 10000, maxInflatedBytes: 10000, maxResponseBytes: 100 };
+  const decode = (bytes: Buffer) => nbtBase64ToTypedJson({ nbtBase64: gzipSync(bytes).toString("base64") }, limits);
+  const tooLarge = expectAppErrorCode(ERROR_CODES.LIMIT_EXCEEDED, {
+    stage: "decode-output", actual: limits.maxResponseBytes + 1
+  });
+  for (const [id, width] of [[7, 1], [11, 4], [12, 8], [9, 1]] as const) {
+    const body = Buffer.concat([Buffer.from(id === 9 ? [1, 0, 0, 0, 100] : [0, 0, 0, 100]), Buffer.alloc(100 * width)]);
+    const bytes = Buffer.concat([Buffer.from([id, 0, 0]), body]);
+    assert.throws(() => decode(bytes), tooLarge);
+    assert.throws(() => decode(bytes.subarray(0, -1)), expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED));
+    assert.throws(() => decode(Buffer.concat([bytes, Buffer.from([1])])), expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED));
+    const compound = Buffer.concat([Buffer.from([10, 0, 0, id, 0, 1, 97]), body]);
+    assert.throws(() => decode(Buffer.concat([compound, Buffer.from([0])])), tooLarge);
+    const malformedString = Buffer.concat([compound, Buffer.from([8, 0, 1, 98, 0, 2, 0xc0, 0x41, 0])]);
+    assert.throws(() => decode(malformedString), expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED));
+    const overwritten = Buffer.concat([compound, Buffer.from([1, 0, 1, 97, 3, 0])]);
+    const nested = Buffer.concat([Buffer.from([10, 0, 0, 10, 0, 1, 97]), compound.subarray(3), Buffer.from([0, 1, 0, 1, 97, 3, 0])]);
+    assert.deepEqual(decode(nested).typedJson.root, decode(overwritten).typedJson.root);
+    assert.deepEqual(decode(overwritten).typedJson.root, { type: "compound", value: { a: { type: "byte", value: 3 } } });
+  }
+});
+
+test("decode counts variable-width list elements and checks malformed tails before the response limit", () => {
+  const limits = { maxInputBytes: 512, maxInflatedBytes: 512, maxResponseBytes: 200 };
+  const decode = (bytes: Buffer) => nbtBase64ToTypedJson({ nbtBase64: bytes.toString("base64") }, limits);
+  for (const [tag, width] of [[8, 2], [10, 1]]) {
+    const raw = Buffer.concat([Buffer.from([9, 0, 0, tag, 0, 0, 0, 20]), Buffer.alloc(20 * width)]);
+    assert.throws(() => decode(raw), expectAppErrorCode(ERROR_CODES.LIMIT_EXCEEDED, { actual: 201 }));
+    assert.throws(() => decode(raw.subarray(0, -1)), expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED));
+  }
+  assert.throws(() => decode(Buffer.from([9, 0, 0, 4, 127, 255, 255, 255, 0])), expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED));
+});
+
 function buildSample(): TypedNbtDocument {
   return {
     rootName: "Root",

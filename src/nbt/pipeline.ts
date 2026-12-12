@@ -246,7 +246,11 @@ export function nbtBase64ToTypedJson(
     compressionDetected = "gzip";
   }
 
-  const typedJson = decodeJavaNbt(payload);
+  const typedJson = decodeJavaNbt(payload, {
+    maxBytes: limits.maxResponseBytes,
+    // As for inflation, the exact size would require materializing the excess.
+    exceeded: () => limitExceeded("decode-output", "typedJson", limits.maxResponseBytes + 1, limits.maxResponseBytes)
+  });
   assertByteLimit("decode-output", "typedJson", jsonUtf8Bytes(typedJson), limits.maxResponseBytes);
 
   return {
