@@ -4,6 +4,14 @@ import test from "node:test";
 import { parseMixinSource } from "../../src/mixin-parser.ts";
 import { INJECTION_CASES } from "./mixin-parser-fixtures.ts";
 
+test("an unfinished annotation leaves later injectors visible with their original lines", () => {
+  const lines = ["@Mixin(Target.class)", "class M {", "@Inject(", ...Array(1000).fill("  int field;"),
+    '@Inject(method = "tick", at = @At("HEAD"))', "void run() {}", "}"];
+  const parsed = parseMixinSource(lines.join("\n"));
+  assert.deepEqual(parsed.injections, [{ annotation: "Inject", method: "tick", line: 1004, mixinIndex: 0 }]);
+  assert.match(parsed.parseWarnings.join("\n"), /Line 3: @Inject missing method/);
+});
+
 test("parseMixinSource parses injection annotations and method arrays", () => {
   for (const testCase of INJECTION_CASES) {
     const result = parseMixinSource(testCase.source);

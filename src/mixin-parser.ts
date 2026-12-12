@@ -435,27 +435,18 @@ function decapitalize(name: string): string {
  * does not close on this line. String and char literals (with backslash escapes) are
  * skipped, so a parenthesis inside `@SuppressWarnings("(")` does not shift the balance.
  */
-function skipAnnotationArgs(line: string, open: number): number {
-  let depth = 0;
+function skipAnnotationArgs(line: string, open: number, state = { depth: 0, quote: "" }): number {
   for (let i = open; i < line.length; i++) {
     const ch = line[i];
-    if (ch === '"' || ch === "'") {
-      i++;
-      while (i < line.length && line[i] !== ch) {
-        i += line[i] === "\\" ? 2 : 1;
-      }
-      if (i >= line.length) {
-        return -1; // literal never closes on this line
-      }
-      continue;
-    }
-    if (ch === "(") {
-      depth++;
+    if (state.quote) {
+      if (ch === "\\") i++;
+      else if (ch === state.quote) state.quote = "";
+    } else if (ch === '"' || ch === "'") {
+      state.quote = ch;
+    } else if (ch === "(") {
+      state.depth++;
     } else if (ch === ")") {
-      depth--;
-      if (depth === 0) {
-        return i + 1;
-      }
+      if (--state.depth === 0) return i + 1;
     }
   }
   return -1;
@@ -675,17 +666,17 @@ function collectAnnotationSpan(
   if (!open) {
     return { text: first, endIndex: startIndex, close: -1 };
   }
-  let text = first;
-  let end = startIndex;
-  let close = skipAnnotationArgs(text, open[0].length - 1);
-  while (close < 0 && end + 1 < lines.length) {
-    end++;
-    text += "\n" + lines[end];
-    close = skipAnnotationArgs(text, open[0].length - 1);
+  // Carry the balance across lines. An unfinished annotation can run to EOF.
+  const state = { depth: 0, quote: "" };
+  for (let end = startIndex; end < lines.length; end++) {
+    const line = end === startIndex ? first : lines[end];
+    const close = skipAnnotationArgs(line, end === startIndex ? open[0].length - 1 : 0, state);
+    if (close < 0) continue;
+    if (end === startIndex) return { text: first, endIndex: end, close };
+    const text = lines.slice(startIndex, end + 1).join("\n").slice(offset);
+    return { text, endIndex: end, close: text.length - line.length + close };
   }
-  return close < 0
-    ? { text: first, endIndex: startIndex, close: -1 }
-    : { text, endIndex: end, close };
+  return { text: first, endIndex: startIndex, close: -1 };
 }
 
 /**
