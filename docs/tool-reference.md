@@ -101,7 +101,7 @@ List the Java source paths in an artifact's source index, optionally under a pat
 
 ### `file-read`
 
-Read one file inside an artifact: a source file, or a resource or data file of the backing jar.
+Read one file inside an artifact: a source file, or a resource or data file of the backing jar. For a binary `jar` target without companion sources, reading a non-Java entry can defer decompilation until an operation on the returned artifact ID needs indexed Java source.
 
 - Inputs: `target` (all kinds), `filePath`, `maxBytes`.
 - Result: `content`, `filePath`, `contentBytes`, `deliveryMode?`, `contentOmittedReason?`, `artifact`. A `maxBytes` cut is reported as `meta.truncation: [{ field: "content", limitedBy: "maxBytes" }]`.
@@ -129,6 +129,8 @@ Find fully qualified class names by simple or qualified name in an artifact, inc
 ### `source-read`
 
 Read the Java source of 1–50 classes from one artifact: a Minecraft version, a dependency, or a mod jar through a `jar` target. Read-only; `source-export` writes files.
+
+Both tools verify the declaration when looking for a nested type in its enclosing file. A matching simple name in a subpackage does not satisfy a qualified class name. If companion sources omit a class, both tools can read a current index of the binary jar with `allowDecompile: false`. When that jar contains the class and decompilation fails, the item reports the cause.
 
 - Inputs: `target` (all kinds), `classes`, `mapping` (namespace of the class names; default the artifact's served namespace, even when its original request named another), `allowDecompile` (default `true`; `false` declines source decompilation during resolution and binary or nested-JAR source fallback), `mode` (`metadata`: a member outline; `snippet`: a line window, 200 lines unless `startLine`, `endLine` or `maxLines` is set; `full`: the whole file; without `mode`, `snippet` when `startLine`, `endLine` or `maxLines` is set and `metadata` otherwise), `startLine`, `endLine` (one class only), `maxLines`, `maxChars` (characters per class; in `metadata` mode default `40000`, none in the other modes), `withProvenance` (default `false`). `mode: "metadata"` with `startLine`, `endLine` or `maxLines` fails with `ERR_INVALID_INPUT` naming those fields, since the outline is not a line window; `maxChars` applies to every mode.
 - Result: `items: [{ className, status, sourceText, totalLines, returnedRange?, outOfRange?, artifactId?, mappingApplied? }]`, `counts`, `artifact`. `returnedRange: { start, end }` is present in `snippet` and `full` mode. `outOfRange: true` marks a `startLine` past the end of the file. `withProvenance: true` adds `provenance`, `qualityFlags` and `artifactContents` to each item.

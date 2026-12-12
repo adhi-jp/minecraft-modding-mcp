@@ -1651,26 +1651,34 @@ export async function resolveBinaryFallbackArtifact(svc: SourceService, input: {
     return undefined;
   }
 
+  const fallbackResolved = await resolveSourceTargetInternal(
+    { kind: "jar", value: binaryJarPath },
+    { allowDecompile: true, preferBinaryOnly: true },
+    svc.config
+  );
+  fallbackResolved.version = fallbackResolved.version ?? input.version;
+  fallbackResolved.coordinate = fallbackResolved.coordinate ?? input.coordinate;
+  fallbackResolved.requestedMapping = input.requestedMapping;
+  fallbackResolved.mappingApplied = input.mappingApplied;
+  fallbackResolved.provenance = input.provenance;
+  fallbackResolved.qualityFlags = dedupeQualityFlags([
+    ...(fallbackResolved.qualityFlags ?? []),
+    ...input.qualityFlags,
+    "binary-fallback"
+  ]);
+  // Resolve the identity first. A declined call may still read a warm index.
+  const declined = input.allowDecompile === false && fallbackResolved.isDecompiled
+    ? decompileDeclinedError({
+        value: binaryJarPath, minecraftVersion: input.version, jarPath: binaryJarPath,
+        adjacentSourceCandidates: fallbackResolved.adjacentSourceCandidates
+      })
+    : undefined;
   try {
-    const fallbackResolved = await resolveSourceTargetInternal(
-      { kind: "jar", value: binaryJarPath },
-      { allowDecompile: input.allowDecompile ?? true, preferBinaryOnly: true },
-      svc.config
-    );
-    fallbackResolved.version = fallbackResolved.version ?? input.version;
-    fallbackResolved.coordinate = fallbackResolved.coordinate ?? input.coordinate;
-    fallbackResolved.requestedMapping = input.requestedMapping;
-    fallbackResolved.mappingApplied = input.mappingApplied;
-    fallbackResolved.provenance = input.provenance;
-    fallbackResolved.qualityFlags = dedupeQualityFlags([
-      ...(fallbackResolved.qualityFlags ?? []),
-      ...input.qualityFlags,
-      "binary-fallback"
-    ]);
-    await svc.ingestIfNeeded(fallbackResolved);
+    await svc.ingestIfNeeded(fallbackResolved, declined ? () => declined : undefined);
     return fallbackResolved;
-  } catch {
-    return undefined;
+  } catch (caught) {
+    if (declined && caught === declined) return undefined;
+    throw caught;
   }
 }
 
@@ -2013,8 +2021,8 @@ function decompileDeclinedError(input: {
   });
 }
 
-export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput, purpose?: "members"): Promise<ResolveArtifactOutput> {
-  const explicitJarMembers = purpose === "members" && input.target.kind === "jar";
+export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput, purpose?: "members" | "resource"): Promise<ResolveArtifactOutput> {
+  const binaryRead = (purpose === "members" || purpose === "resource") && input.target.kind === "jar";
   let workspaceProvenance: WorkspaceResolutionProvenance | undefined;
   let dependencyProvenance: DependencyResolutionProvenance | undefined;
   let dependencyOrigin = false;
@@ -2460,9 +2468,9 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
           adjacentSourceCandidates: resolved.adjacentSourceCandidates
         })
       : undefined;
-    const deferSourceIndex = explicitJarMembers && resolved.isDecompiled && !!resolved.binaryJarPath
+    const deferSourceIndex = binaryRead && resolved.isDecompiled && !!resolved.binaryJarPath
       && !resolved.sourceJarPath && binaryRemapGate.mappingVariant === "pass"
-      && !resolved.qualityFlags.includes("binary-jar-no-classes");
+      && (purpose === "resource" || !resolved.qualityFlags.includes("binary-jar-no-classes"));
     await svc.ingestIfNeeded(resolved, decompileDeclined, deferSourceIndex);
 
     let sampleEntries: string[] | undefined;

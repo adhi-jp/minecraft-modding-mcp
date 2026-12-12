@@ -774,7 +774,7 @@ export class SourceService {
     this.refreshCacheMetrics();
   }
 
-  async resolveArtifact(input: ResolveArtifactInput, purpose?: "members"): Promise<ResolveArtifactOutput> {
+  async resolveArtifact(input: ResolveArtifactInput, purpose?: "members" | "resource"): Promise<ResolveArtifactOutput> {
     return artifactResolver.resolveArtifact(this, input, purpose);
   }
 

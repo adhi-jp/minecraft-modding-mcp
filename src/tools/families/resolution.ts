@@ -370,7 +370,10 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
   handler: async (input, call) => {
     // A class file's path names its class; a resource path is the same in every namespace.
     const recovery = CLASS_FILE_PATH.test(input.filePath) ? {} : obfuscatedArtifactRetry(input.target);
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, {}, recovery);
+    const target = await resolveCatalogTarget(
+      call.services, input.target as CatalogTarget, {}, recovery,
+      input.filePath.toLowerCase().endsWith(".java") ? undefined : "resource"
+    );
     const output = await call.services.getArtifactFile({
       artifactId: target.artifactId,
       filePath: input.filePath,

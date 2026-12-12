@@ -18,6 +18,9 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `file-read` can read resources from a binary `jar` target without first decompiling its classes. You can reuse the returned artifact ID for a later source lookup.
+- `source-read` and `source-export` check qualified names before returning an enclosing class or a same-named class in a subpackage. When a sources jar lacks a class, `allowDecompile: false` now permits reading an existing index of its binary jar. If decompilation fails for a class present in that jar, the item reports the underlying failure.
+- `source-export` releases each file’s text after writing it, reducing memory use on large batches.
 - `source-search` now reports `unavailable` with a retry when a token-only text search cannot use the index. It also reports the correct source lines and match count when ignoring case changes the length of a line.
 - Text scans check the scope and scan budget before loading file bodies. Indexed text searches read candidates in batches to reduce peak memory use.
 - `file-list` stops on a full last page. A prefix with no matches triggers the resource hint only on the first page.

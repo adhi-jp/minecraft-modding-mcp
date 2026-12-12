@@ -305,23 +305,31 @@ function resolveReadableClassFile(
   svc: SourceService, artifactId: string, className: string
 ): { filePath?: string; row?: FileRow } {
   const classPath = classNameToClassPath(className);
+  const qualified = normalizePathStyle(className.trim()).replaceAll("/", ".");
   if (classPath.includes("$")) {
-    const candidates = exactDollarClassFiles(svc, artifactId, classPath);
-    const first = candidates.next().value;
+    let first: FileRow | undefined;
+    for (const row of exactDollarClassFiles(svc, artifactId, classPath)) {
+      first ??= row;
+      if (matchQualifiedClassDeclaration(row, qualified, true)) return { filePath: row.filePath, row };
+    }
     if (first) {
-      // Only inspect declarations when more than one exact file could hold the class.
-      const second = candidates.next().value;
-      if (second && !matchQualifiedClassDeclaration(first, className, true)) {
-        for (let row: FileRow | void = second; row; row = candidates.next().value) {
-          if (matchQualifiedClassDeclaration(row, className, true)) return { filePath: row.filePath, row };
-        }
+      // Local and anonymous classes have compiler-generated names. Preserve
+      // direct binary file names even if a declaration cannot be parsed.
+      if (/\$\d/.test(qualified) ||
+          (first.filePath === classPath + ".java" && qualified === classPath.replaceAll("/", "."))) {
+        return { filePath: first.filePath, row: first };
       }
-      return { filePath: first.filePath, row: first };
+      return {};
     }
   }
 
   const filePath = resolveClassFilePath(svc, artifactId, className, classPath);
-  return filePath === undefined ? {} : { filePath, row: svc.filesRepo.getFileContent(artifactId, filePath) };
+  if (filePath === undefined) return {};
+  const row = svc.filesRepo.getFileContent(artifactId, filePath);
+  // A prefix search may have found a same-named file in a subpackage.
+  if (row && filePath !== classPath + ".java" && qualified.includes(".") &&
+      !matchQualifiedClassDeclaration(row, qualified, true)) return {};
+  return { filePath, row };
 }
 
 type ClassNameLookupInput = {
@@ -1337,37 +1345,25 @@ export async function findClassIncludingNested(
   };
 }
 
-/**
- * A class whose source was not found but whose bytecode is in the binary jar
- * the declined fallback would have decompiled is not missing: this call
- * declined the decompilation its source needs. The error offers the same
- * read with decompilation allowed or a bytecode member lookup.
- */
-async function throwIfDecompileDeclined(
-  binaryJarPath: string | undefined,
-  input: { artifactId: string; className: string; lookupClassName: string; mode: SourceMode; mapping?: SourceMapping }
-): Promise<void> {
-  if (binaryJarPath === undefined) {
-    return;
-  }
+/** Attribute a shared binary fallback failure only to a class that jar actually contains. */
+async function binaryContainsClass(binaryJarPath: string, lookupName: string): Promise<boolean> {
   let entries: Set<string>;
   try {
-    entries = await shareWithinCall(`declined-class-entries\u0000${binaryJarPath}`, async () =>
+    entries = await shareWithinCall(`fallback-class-entries\u0000${binaryJarPath}`, async () =>
       new Set((await listJarEntries(binaryJarPath)).filter((entry) => entry.endsWith(".class") && isSecureJarEntryPath(entry)))
     );
   } catch {
-    return;
+    return false;
   }
-  const lookupName = input.lookupClassName;
   let binaryName = lookupName.replaceAll(".", "/");
   while (!entries.has(`${binaryName}.class`)) {
     // A dotted nested name can have several inner parts. Try moving each
     // trailing segment from the package into the binary name in turn.
     const separator = binaryName.lastIndexOf("/");
-    if (separator < 0 || lookupName.includes("$") || lookupName.includes("/")) return;
+    if (separator < 0 || lookupName.includes("$") || lookupName.includes("/")) return false;
     binaryName = `${binaryName.slice(0, separator)}$${binaryName.slice(separator + 1)}`;
   }
-  throw buildClassDecompileDeclinedError(input);
+  return true;
 }
 
 function buildClassDecompileDeclinedError(input: {
@@ -1507,7 +1503,10 @@ export async function getClassSource(
     const fallbackResolved = await shareWithinCall(
       `binary-fallback\u0000${JSON.stringify(fallbackInput)}`,
       () => svc.resolveBinaryFallbackArtifact(fallbackInput)
-    );
+    ).catch(async (caught: unknown) => {
+      if (await binaryContainsClass(normalizedBinaryJarPath, activeLookupClassName)) throw caught;
+      return undefined;
+    });
     if (!fallbackResolved && input.allowDecompile === false) {
       // A binary jar without source resolves only through the decompiler.
       fallbackDeclined = normalizedBinaryJarPath;
@@ -1637,7 +1636,11 @@ export async function getClassSource(
     matchedPath = fallback.filePath ?? matchedPath;
   }
   if (!row) {
-    await throwIfDecompileDeclined(fallbackDeclined, { artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping });
+    if (fallbackDeclined && await binaryContainsClass(fallbackDeclined, activeLookupClassName)) {
+      throw buildClassDecompileDeclinedError({
+        artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping
+      });
+    }
     throw buildClassSourceNotFoundError(svc, {
       artifactId: activeArtifactId,
       requestedArtifactId: artifactId,

@@ -689,11 +689,13 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
 
     // Created and resolved once, when the first class is written.
     let outputDirReady: Promise<string> | undefined;
+    type WrittenSource = ReadOutcome<Pick<GetClassSourceOutput, "artifactId" | "mappingApplied" | "totalLines">>
+      & { path: string; limitedBy: string | undefined };
     // One class at a time: two classes can share a file (a class and its nested class).
     const outcomes = await mapWithConcurrencyLimit(
       input.classes,
       1,
-      async (className): Promise<(ReadOutcome<GetClassSourceOutput> & { path: string }) | FailedItem> => {
+      async (className): Promise<WrittenSource | FailedItem> => {
         let output: GetClassSourceOutput;
         let path: string;
         try {
@@ -741,7 +743,9 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
           const errno = (caught as NodeJS.ErrnoException).code;
           return writeFailure(className, outputDir, path, typeof errno === "string" ? errno : undefined);
         }
-        return { className, output, path };
+        // Retain only reply metadata after the source has been written.
+        const { artifactId, mappingApplied, totalLines } = output;
+        return { className, output: { artifactId, mappingApplied, totalLines }, path, limitedBy: sourceTruncation(output) };
       }
     );
 
@@ -749,7 +753,7 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
     const items = outcomes.map((outcome, index) => {
       if (!("output" in outcome)) return outcome;
       // The snippet window cuts the text written to the file, as it cuts source-read's sourceText.
-      const limitedBy = sourceTruncation(outcome.output);
+      const { limitedBy } = outcome;
       if (limitedBy !== undefined) truncation.push({ field: `items[${index}].path`, limitedBy });
       return {
         className: outcome.className,

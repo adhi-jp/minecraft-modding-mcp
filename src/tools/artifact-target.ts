@@ -394,7 +394,7 @@ export async function resolveCatalogTarget(
   requestedTarget: CatalogTarget,
   tuning: ResolveTuning = {},
   recovery: DefaultNamespaceRecovery = {},
-  purpose?: "members"
+  purpose?: "members" | "resource"
 ): Promise<ResolvedCatalogTarget> {
   if (requestedTarget.kind === "artifact") {
     const row = services.getArtifact(requestedTarget.artifactId!);

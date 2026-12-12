@@ -31,6 +31,7 @@ import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
 import { createJar } from "../helpers/zip.ts";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
+import { RESOLUTION_TOOL_SPECS } from "../../src/tools/families/resolution.ts";
 import { exportPathFor, SOURCE_TOOL_SPECS } from "../../src/tools/families/source.ts";
 import { defined } from "../../src/tools/items.ts";
 import { finalizeNextActions } from "../../src/tools/next-actions.ts";
@@ -418,6 +419,58 @@ test("source-export follows the translated class's source filename while default
   assert.equal(existsSync(join(outputDir, "com/mojang/NamedClass.java")), false);
 });
 
+test("file-read can serve a binary jar resource before its first Java source read", async (t) => {
+  const fixture = mkdtempSync(join(root, "resource-only-"));
+  const jar = join(fixture, "lib.jar");
+  await createJar(jar, {
+    "com/example/Main.class": buildClassFile({ internalName: "com/example/Main" }),
+    "assets/sample.json": JSON.stringify({ ok: true })
+  });
+  const service = new SourceService(buildTestConfig(fixture, { vineflowerJarPath }));
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  const runs = t.mock.method(javaRunner, "run", async (options: JavaProcessOptions) => {
+    const output = join(options.args.at(-1)!, "com/example");
+    mkdirSync(output, { recursive: true });
+    writeFileSync(join(output, "Main.java"), "package com.example; public class Main {}");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const spec = RESOLUTION_TOOL_SPECS.find((entry) => entry.name === "file-read")!;
+  const read = async (target: object, filePath: string) => (await runCatalogTool(
+    spec, { target, filePath }, injectedRuntime(service)
+  )).structuredContent as Envelope;
+  const resource = await read({ kind: "jar", jarPath: jar }, "assets/sample.json");
+  assert.equal(resource.result?.content, JSON.stringify({ ok: true }), JSON.stringify(resource));
+  const resourcesOnly = join(fixture, "assets.jar");
+  await createJar(resourcesOnly, { "assets/sample.json": "{}" });
+  const assets = await read({ kind: "jar", jarPath: resourcesOnly }, "assets/sample.json");
+  assert.equal(assets.result?.content, "{}", JSON.stringify(assets));
+  assert.equal(runs.mock.callCount(), 0);
+  const target = { kind: "artifact", artifactId: resource.result!.artifact.artifactId };
+  const listed = await service.listArtifactFiles({ artifactId: target.artifactId, limit: 10 });
+  assert.deepEqual(listed.items, ["com/example/Main.java"]);
+  const source = await read(target, "com/example/Main.java");
+  assert.match(source.result?.content, /class Main/, JSON.stringify(source));
+  assert.equal(runs.mock.callCount(), 1);
+});
+
+test("a broken binary fallback reports the cause for a present class and keeps a real miss", async (t) => {
+  const fixture = mkdtempSync(join(root, "fallback-failure-"));
+  const jar = join(fixture, "lib.jar");
+  await createJar(jar, { "p/Main.class": buildClassFile({ internalName: "p/Main" }) });
+  await createJar(join(fixture, "lib-sources.jar"), { "p/Other.java": "package p; public class Other {}" });
+  const service = new SourceService(buildTestConfig(fixture, { vineflowerJarPath }));
+  t.mock.method(javaRunner, "assertAvailable", async () => {
+    throw createError({ code: ERROR_CODES.JAVA_UNAVAILABLE, message: "Java unavailable" });
+  });
+  t.mock.method(javaRunner, "run", async () => {
+    throw createError({ code: ERROR_CODES.JAVA_UNAVAILABLE, message: "Java unavailable" });
+  });
+  const reply = await injected("source-read", {
+    target: { kind: "jar", jarPath: jar }, classes: ["p.Main", "p.Absent"], mode: "full"
+  }, service);
+  assert.deepEqual(reply.result?.items.map((item) => item.error?.code), ["ERR_JAVA_UNAVAILABLE", "ERR_CLASS_NOT_FOUND"]);
+});
+
 test("source-read and source-export honor per-call decompilation policy for partial sources and initial resolution", async (t) => {
   const runs = { calls: [] as JavaProcessOptions[] };
   t.mock.method(javaRunner, "assertAvailable", async () => {});
@@ -508,6 +561,9 @@ test("source-read and source-export honor per-call decompilation policy for part
           { artifactId: resolved.artifactId, className: "com.example.Main", mode: "full" },
           { includeSourceFilePath: true }
         );
+        const cached = await injected(name, { ...args, allowDecompile: false }, service);
+        assert.equal(cached.result?.items?.[0]?.status, "ok", JSON.stringify(cached));
+        assert.equal(runs.calls.length, beforeRuns + 1);
         assert.equal(fallbackRead.sourceFilePath, "com/example/Main.java", "the path comes from the binary fallback artifact");
       }
 
@@ -1914,6 +1970,28 @@ test("source-export names files after the source file read: a dotted nested name
   assert.equal(gson!.status, "ok", JSON.stringify(gson));
   assert.equal(gson!.path, join(outputDir, "com", "google", "gson", "internal", "$Gson$Types.java"));
   assert.equal(readFileSync(gson!.path, "utf8"), GSON_TYPES_SOURCE.replace(/\n$/, ""));
+});
+
+test("qualified source reads and exports reject a missing nested type and a same-named subpackage class", async () => {
+  const fixture = mkdtempSync(join(root, "qualified-class-"));
+  const jar = join(fixture, "types-sources.jar");
+  await createJar(jar, {
+    "p/Outer.java": "package p;\npublic class Outer {\n  public class Inner {}\n}",
+    "p/Outer$Inner.java": "package p;\nclass GeneratedStub {}",
+    "p/sub/Other.java": "package p.sub;\npublic class Other {}"
+  });
+  const service = new SourceService(buildTestConfig(fixture));
+  const classes = ["p.Outer$Missing", "p.Outer.Missing", "p.Other", "p/Outer$Inner", "p.Outer.Inner", "p.sub.Other"];
+  for (const name of ["source-read", "source-export"]) {
+    const reply = await injected(name, {
+      target: { kind: "jar", jarPath: jar }, classes, mode: "full",
+      ...(name === "source-export" ? { outputDir: join(fixture, "exports") } : {})
+    }, service);
+    const nested = reply.result?.items[3];
+    assert.match(name === "source-read" ? nested.sourceText : readFileSync(nested.path, "utf8"), /class Inner/);
+    assert.deepEqual(reply.result?.items.map((item) => item.status),
+      ["not_found", "not_found", "not_found", "ok", "ok", "ok"], JSON.stringify(reply));
+  }
 });
 
 test("class-find resolves the declared class identity", async (t) => {
