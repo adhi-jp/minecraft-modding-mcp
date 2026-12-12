@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import { existsSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { chmod, mkdtemp, mkdir, readFile, readdir, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -229,7 +231,7 @@ test("cache registry lists and deletes corrupt top-level binary-remap directorie
 });
 
 test("cache registry matches artifact-index entries by mapping, scope, and projectPath selectors", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cache-registry-artifacts-"));
+  const root = await mkdtemp(join(tmpdir(), "cache-registry-artifacts-1.21.1-"));
   const workspace = join(root, "workspace");
   const loomCache = join(workspace, ".gradle", "loom-cache");
   await mkdir(loomCache, { recursive: true });
@@ -285,6 +287,12 @@ test("cache registry matches artifact-index entries by mapping, scope, and proje
   });
 
   assert.deepEqual(result.entries.map((entry) => entry.entryId), ["artifact-merged"]);
+  for (const [version, count] of [["1.21.1", 0], ["1.21", 1]] as const) {
+    const preview = await registry.deleteEntries({
+      cacheKinds: ["artifact-index"], selector: { version }, executionMode: "preview"
+    });
+    assert.equal(preview.deletedEntries, count);
+  }
 });
 
 test("cache registry reports healthy artifact-index entries while the WAL database is open", async () => {
@@ -391,6 +399,97 @@ test("cache registry summarizes and lists workspace context cache entries", asyn
   const list = await registry.listEntries({ cacheKinds: ["workspace"] });
   assert.equal(list.entries.length, 1);
   assert.equal(list.entries[0]?.entryId, "/tmp/project-a");
+  const byBuild = (mapping: string) => registry.listEntries({
+    cacheKinds: ["workspace"],
+    selector: { version: "1.21.10", mapping }
+  });
+  assert.deepEqual((await byBuild("mojang")).entries, list.entries);
+  assert.deepEqual((await byBuild("yarn")).entries, []);
+});
+
+test("one cache entry counts once even if a kind is requested twice", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cache-registry-repeat-"));
+  const registry = createCacheRegistry({ cacheDir: root, sqlitePath: join(root, "db") });
+  await mkdir(join(root, "registries"));
+  await writeFile(join(root, "registries", "1.21.1.json"), "{}");
+  const cacheKinds: "registry"[] = ["registry", "registry"];
+  const input = { cacheKinds, selector: { version: "1.21.1" } };
+  const summary = await registry.summarize(input);
+  assert.equal(summary.kinds.registry.entryCount, 1);
+  assert.equal(summary.kinds.registry.totalBytes, 2);
+  assert.equal((await registry.listEntries(input)).entries.length, 1);
+  assert.equal((await registry.verifyEntries(input)).checkedEntries, 1);
+  for (const executionMode of ["preview", "apply"] as const) {
+    const result = await registry.deleteEntries({ ...input, executionMode });
+    assert.equal(result.deletedEntries, 1);
+    assert.equal(result.deletedBytes, 2);
+  }
+});
+
+test("a file removed during a cache listing does not hide the remaining files", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cache-registry-race-"));
+  const registry = createCacheRegistry({ cacheDir: root, sqlitePath: join(root, "db") });
+  const dir = join(root, "registries");
+  await mkdir(dir);
+  const transient = join(dir, "report.tmp");
+  await writeFile(transient, "{}");
+  await writeFile(join(dir, "report.json"), "{}");
+  const stat = fs.stat;
+  const probe = t.mock.method(fs, "stat", async (path, ...args) => {
+    if (path === transient) await fs.unlink(transient);
+    return stat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const listed = await registry.listEntries({ cacheKinds: ["registry"] });
+    assert.equal(existsSync(transient), false);
+    assert.deepEqual(listed.entries.map((entry) => entry.entryId), ["report.json"]);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("binary remap inventory sees a repaired jar when its directory is replaced before stat", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cache-remap-repair-"));
+  const registry = createCacheRegistry({ cacheDir: root, sqlitePath: join(root, "db") });
+  const jar = join(root, "remapped", "fixed.jar");
+  await mkdir(jar, { recursive: true });
+  const stat = fs.stat;
+  const probe = t.mock.method(fs, "stat", async (path, ...args) => {
+    if (path === jar) {
+      await fs.rmdir(jar);
+      await writeFile(jar, "jar");
+    }
+    return stat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const listed = await registry.listEntries({ cacheKinds: ["binary-remap"] });
+    assert.equal(listed.entries[0]?.status, "healthy");
+    assert.equal(listed.entries[0]?.sizeBytes, 3);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a version or mapping in the cache root cannot select every file for deletion", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cache-yarn-1.21.1-"));
+  const registry = createCacheRegistry({ cacheDir: root, sqlitePath: join(root, "db") });
+  await mkdir(join(root, "registries"));
+  for (const version of ["1.21.1", "1.21.10"]) {
+    await writeFile(join(root, "registries", version + ".json"), "{}");
+  }
+  const cacheKinds: "registry"[] = ["registry"];
+  const unrelated = await registry.listEntries({ cacheKinds, selector: { mapping: "yarn" } });
+  assert.deepEqual(unrelated.entries, []);
+  for (const executionMode of ["preview", "apply"] as const) {
+    const result = await registry.deleteEntries({ cacheKinds, selector: { version: "1.21.1" }, executionMode });
+    assert.equal(result.deletedEntries, 1);
+    assert.equal(existsSync(join(root, "registries", "1.21.10.json")), true);
+    assert.equal(existsSync(join(root, "registries", "1.21.1.json")), executionMode === "preview");
+  }
 });
 
 test("cache registry deletes a single workspace entry by projectPath selector", async () => {

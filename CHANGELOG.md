@@ -18,6 +18,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `cache-manage` counts a repeated cache kind once, recognizes workspace versions and compile mappings, and ignores version and mapping names in the shared cache directory when matching managed entries. Inventory skips entries that disappear during a scan.
+- Failed nested jar writes now clean up the partial temporary file.
 - A network failure downloading Mojang client mappings no longer blocks a lookup that available Tiny mappings can answer. The next lookup retries the download.
 - Applying `mod-remap` to a Mojang-named jar with `toMapping: "yarn"` now reports `ERR_REMAP_FAILED` before attempting to download Yarn mappings.
 - `file-read` can read resources from a binary `jar` target without first decompiling its classes. You can reuse the returned artifact ID for a later source lookup.

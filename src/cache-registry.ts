@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { mapWithConcurrencyLimit } from "./concurrency.js";
 import { deleteDecompiledFile } from "./decompiler/vineflower.js";
@@ -121,6 +121,12 @@ function kindRoot(config: CacheRegistryConfig, cacheKind: PublicCacheKind): stri
   }
 }
 
+// A writer may rename a temporary file or evict an entry during inventory.
+function ignoreVanished(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  return undefined;
+}
+
 async function listFilesRecursive(root: string): Promise<string[]> {
   if (!existsSync(root)) {
     return [];
@@ -130,7 +136,8 @@ async function listFilesRecursive(root: string): Promise<string[]> {
   const pending = [root];
   while (pending.length > 0) {
     const current = pending.pop()!;
-    const entries = await readdir(current, { withFileTypes: true });
+    const entries = await readdir(current, { withFileTypes: true }).catch(ignoreVanished);
+    if (!entries) continue;
     for (const entry of entries) {
       const fullPath = join(current, entry.name);
       if (entry.isDirectory()) {
@@ -435,7 +442,16 @@ function rollupStatus(entries: CacheEntry[], rootExists: boolean): CacheHealthSt
   return "healthy";
 }
 
-function matchesSelector(entry: CacheEntry, selector: PreparedSelector | undefined, runtimeInfo?: PathRuntimeInfo): boolean {
+// External artifacts retain their original paths. For managed files, exclude
+// parent directories shared by every entry from version and mapping inference.
+function artifactIdentityPath(path: string | null | undefined, cacheDir: string): string | undefined {
+  if (!path) return undefined;
+  const suffix = relative(cacheDir, path);
+  return suffix === ".." || suffix.startsWith(".." + sep) || isAbsolute(suffix) ? path : suffix;
+}
+
+function matchesSelector(entry: CacheEntry, selector: PreparedSelector | undefined, config: CacheRegistryConfig): boolean {
+  const runtimeInfo = config.pathRuntimeInfo;
   if (!selector) {
     return true;
   }
@@ -450,14 +466,18 @@ function matchesSelector(entry: CacheEntry, selector: PreparedSelector | undefin
     return false;
   }
   if (selector.version) {
-    const version = typeof maybeMeta.version === "string" ? maybeMeta.version : undefined;
-    if (version !== selector.version && !pathContainsVersion(entry.path, selector.version)) {
+    const version = entry.cacheKind === "workspace" ? maybeMeta.minecraftVersion : maybeMeta.version;
+    // A version in the shared cache root says nothing about the entry.
+    const versionPath = entry.cacheKind === "artifact-index"
+      ? artifactIdentityPath(entry.path, config.cacheDir) ?? ""
+      : entry.entryId;
+    if (version !== selector.version && !pathContainsVersion(versionPath, selector.version)) {
       return false;
     }
   }
   if (selector.mapping) {
     const mappings = new Set(
-      [maybeMeta.mapping, maybeMeta.requestedMapping, maybeMeta.mappingApplied]
+      [maybeMeta.mapping, maybeMeta.requestedMapping, maybeMeta.mappingApplied, maybeMeta.compileMapping]
         .filter((value): value is string => typeof value === "string")
     );
     if (!mappings.has(selector.mapping)) {
@@ -531,6 +551,8 @@ async function artifactIndexEntries(config: CacheRegistryConfig, now: number): P
         ? row.original_binary_jar_path ?? row.binary_jar_path
         : row.binary_jar_path ?? undefined;
       const sourceJarPath = row.source_jar_path ?? undefined;
+      const binaryPath = artifactIdentityPath(binaryJarPath, config.cacheDir);
+      const sourcePath = artifactIdentityPath(sourceJarPath, config.cacheDir);
       const entry: CacheEntry = {
         cacheKind: "artifact-index",
         entryId: row.artifact_id,
@@ -540,14 +562,14 @@ async function artifactIndexEntries(config: CacheRegistryConfig, now: number): P
         meta: {
           artifactId: row.artifact_id,
           updatedAt: row.updated_at,
-          version: row.version ?? inferVersion(binaryJarPath, sourceJarPath),
+          version: row.version ?? inferVersion(binaryPath, sourcePath),
           requestedMapping: row.requested_mapping ?? undefined,
           mappingApplied: row.mapping_applied ?? undefined,
-          mapping: row.mapping_applied ?? row.requested_mapping ?? inferMapping(binaryJarPath, sourceJarPath, ...qualityFlags),
+          mapping: row.mapping_applied ?? row.requested_mapping ?? inferMapping(binaryPath, sourcePath, ...qualityFlags),
           binaryJarPath,
           sourceJarPath,
           projectPath: inferProjectPath(binaryJarPath ?? sourceJarPath, config.pathRuntimeInfo),
-          scope: inferScope(binaryJarPath, sourceJarPath, ...qualityFlags) ?? "vanilla",
+          scope: inferScope(binaryPath, sourcePath, ...qualityFlags) ?? "vanilla",
           partial: qualityFlags.some((flag) => flag.includes("partial")),
           // A WAL file only shows that a connection (usually ours) has the database open.
           // SQLite transactions already serialize row deletes; it says nothing about this entry.
@@ -608,11 +630,12 @@ async function fileBackedEntries(
   const entryFiles = cacheKind === "downloads"
     ? files.filter((filePath) => !isDownloadSidecarPath(filePath))
     : files;
-  return mapWithConcurrencyLimit(entryFiles, CACHE_STAT_CONCURRENCY, async (filePath): Promise<CacheEntry> => {
-    const fileStat = await stat(filePath);
+  const entries = await mapWithConcurrencyLimit(entryFiles, CACHE_STAT_CONCURRENCY, async (filePath): Promise<CacheEntry | undefined> => {
+    const fileStat = await stat(filePath).catch(ignoreVanished);
+    if (!fileStat) return undefined;
     const sidecarBytes = cacheKind === "downloads" ? await downloadSidecarSizeBytes(filePath) : 0;
     const normalizedEntryId = filePath.slice(root.length + 1);
-    const inferredScope = inferScope(filePath, normalizedEntryId) ?? (cacheKind === "decompiled-source" ? "vanilla" : undefined);
+    const inferredScope = inferScope(normalizedEntryId) ?? (cacheKind === "decompiled-source" ? "vanilla" : undefined);
     return {
       cacheKind,
       entryId: normalizedEntryId,
@@ -621,8 +644,8 @@ async function fileBackedEntries(
       status: "healthy",
       meta: {
         updatedAt: fileStat.mtime.toISOString(),
-        version: inferVersion(filePath, normalizedEntryId),
-        mapping: inferMapping(filePath, normalizedEntryId),
+        version: inferVersion(normalizedEntryId),
+        mapping: inferMapping(normalizedEntryId),
         scope: inferredScope,
         projectPath: inferProjectPath(filePath, config.pathRuntimeInfo),
         // Health follows the cached artifact's own bytes: a zero-byte jar stays
@@ -639,6 +662,7 @@ async function fileBackedEntries(
       }
     };
   });
+  return entries.filter((entry) => entry !== undefined);
 }
 
 /**
@@ -720,7 +744,8 @@ async function binaryRemapEntries(config: CacheRegistryConfig): Promise<CacheEnt
   const entries: CacheEntry[] = [];
   // Do not recurse here: a corrupt `<artifactId>.jar` directory must remain one
   // selectable cache entry so `selector.artifactId` can remove it recursively.
-  const dirents = await readdir(root, { withFileTypes: true });
+  const dirents = await readdir(root, { withFileTypes: true }).catch(ignoreVanished);
+  if (!dirents) return [];
   for (const entry of dirents.sort((left, right) => left.name.localeCompare(right.name))) {
     if (!entry.isFile() && !entry.isDirectory()) {
       continue;
@@ -731,11 +756,17 @@ async function binaryRemapEntries(config: CacheRegistryConfig): Promise<CacheEnt
     }
 
     const filePath = join(root, entry.name);
-    const fileStat = await stat(filePath);
-    const corrupt = parsed.corrupt || entry.isDirectory();
-    const sizeBytes = entry.isDirectory()
-      ? await directoryFileSizeBytes(filePath)
+    const fileStat = await stat(filePath).catch(ignoreVanished);
+    if (!fileStat) continue;
+    const corrupt = parsed.corrupt || fileStat.isDirectory();
+    const sizeBytes = fileStat.isDirectory()
+      ? await directoryFileSizeBytes(filePath).catch((error: NodeJS.ErrnoException) => {
+          // A concurrent repair replaced this corrupt directory with a jar.
+          if (error.code === "ENOTDIR") return undefined;
+          throw error;
+        })
       : fileStat.size;
+    if (sizeBytes === undefined) continue;
     entries.push({
       cacheKind: "binary-remap",
       entryId: entry.name,
@@ -744,11 +775,11 @@ async function binaryRemapEntries(config: CacheRegistryConfig): Promise<CacheEnt
       status: corrupt ? "corrupt" : "healthy",
       meta: {
         updatedAt: fileStat.mtime.toISOString(),
-        version: inferVersion(filePath, entry.name),
-        mapping: inferMapping(filePath, entry.name),
-        scope: inferScope(filePath, entry.name),
+        version: inferVersion(entry.name),
+        mapping: inferMapping(entry.name),
+        scope: inferScope(entry.name),
         projectPath: inferProjectPath(filePath, config.pathRuntimeInfo),
-        partial: entry.isFile() && fileStat.size === 0,
+        partial: fileStat.isFile() && fileStat.size === 0,
         corrupt,
         inUse: false,
         jarPath: filePath,
@@ -832,12 +863,15 @@ export interface CacheRegistry {
 export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry {
   const workspaceCache = config.workspaceContextCache ?? getProcessWorkspaceContextCache();
 
+  function selectKinds(kinds?: PublicCacheKind[]) {
+    return kinds?.length ? [...new Set(kinds)] : PUBLIC_CACHE_KINDS;
+  }
+
   async function collectEntries(
-    cacheKinds: PublicCacheKind[] | undefined,
+    selectedKinds: readonly PublicCacheKind[],
     selector: CacheSelector | undefined,
     detectCorruption = false
   ): Promise<CacheEntry[]> {
-    const selectedKinds = cacheKinds?.length ? cacheKinds : [...PUBLIC_CACHE_KINDS];
     const preparedSelector = prepareSelector(selector, config.pathRuntimeInfo);
     const detectCorruptionForKinds = detectCorruption || selector?.status === "corrupt";
     const now = Date.now();
@@ -862,12 +896,12 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
           : deriveEntryStatus(entry, config, now, { entryPathExists: true })
       }));
 
-    return sortEntries(enriched.filter((entry) => matchesSelector(entry, preparedSelector, config.pathRuntimeInfo)));
+    return sortEntries(enriched.filter((entry) => matchesSelector(entry, preparedSelector, config)));
   }
 
   return {
     async summarize(input) {
-      const selectedKinds = input.cacheKinds?.length ? input.cacheKinds : [...PUBLIC_CACHE_KINDS];
+      const selectedKinds = selectKinds(input.cacheKinds);
       const entries = await collectEntries(selectedKinds, input.selector);
       const kinds: Partial<Record<PublicCacheKind, CacheKindSummary>> = {};
 
@@ -895,19 +929,19 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
     },
 
     async listEntries(input) {
-      const entries = await collectEntries(input.cacheKinds, input.selector);
+      const entries = await collectEntries(selectKinds(input.cacheKinds), input.selector);
       const limit = Math.max(1, input.limit ?? 50);
       return paginateEntries(entries, limit, input.cursor);
     },
 
     async inspectEntries(input) {
-      const entries = await collectEntries(input.cacheKinds, input.selector);
+      const entries = await collectEntries(selectKinds(input.cacheKinds), input.selector);
       const limit = Math.max(1, input.limit ?? 50);
       return entries.slice(0, limit);
     },
 
     async verifyEntries(input) {
-      const entries = await collectEntries(input.cacheKinds, input.selector, true);
+      const entries = await collectEntries(selectKinds(input.cacheKinds), input.selector, true);
       const unhealthy = entries.filter((entry) => entry.status !== "healthy");
       const warningStatuses = [...new Set(unhealthy.map((entry) => entry.status))];
       return {
@@ -920,7 +954,7 @@ export function createCacheRegistry(config: CacheRegistryConfig): CacheRegistry 
     },
 
     async deleteEntries(input) {
-      const entries = await collectEntries(input.cacheKinds, input.selector);
+      const entries = await collectEntries(selectKinds(input.cacheKinds), input.selector);
       const selectedBytes = entries.reduce((total, entry) => total + entry.sizeBytes, 0);
       const warnings: string[] = [];
       const undeletedEntries: CacheEntry[] = [];

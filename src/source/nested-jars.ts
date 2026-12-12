@@ -274,13 +274,9 @@ function nestedJarCachePath(
   return join(cacheDir, NESTED_JAR_CACHE_DIRNAME, `${digest}.jar`);
 }
 
-/**
- * Seam for injecting the temp->final rename primitive so tests can simulate a
- * non-race rename failure (e.g. EBUSY/EPERM/ENOSPC), which cannot be provoked
- * for real against a plain filesystem under the allowed test commands.
- * Defaults to the module-level `rename` from node:fs/promises.
- */
+/** Tests can simulate a partial write or failed rename without filling a disk. */
 interface ExtractNestedJarDeps {
+  writeFile?: typeof writeFile;
   rename?: typeof rename;
 }
 
@@ -338,21 +334,17 @@ export async function extractNestedJar(
   }
   await mkdir(dirname(finalPath), { recursive: true });
   const tempPath = `${finalPath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}`;
-  await writeFile(tempPath, bytes);
   try {
+    await (deps.writeFile ?? writeFile)(tempPath, bytes);
     await renameFn(tempPath, finalPath);
-  } catch (renameError) {
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
     // A concurrent extraction of the same entry may have won the rename.
-    // The content-addressed final file being present makes this call a
-    // success; anything else is a real failure. Either way, best-effort
-    // remove the orphaned temp file before returning/rethrowing.
     try {
       await access(finalPath);
     } catch {
-      await rm(tempPath, { force: true }).catch(() => {});
-      throw renameError;
+      throw error;
     }
-    await rm(tempPath, { force: true });
   }
   return finalPath;
 }

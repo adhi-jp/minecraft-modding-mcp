@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, stat } from "node:fs/promises";
+import { mkdtemp, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -331,6 +331,18 @@ test("extractNestedJar removes its temp file on a non-race rename failure", asyn
   const leftoverEntries = await readdir(nestedJarCacheDir);
   const leakedTempFiles = leftoverEntries.filter((name) => name.includes(".tmp."));
   assert.deepEqual(leakedTempFiles, [], `expected no orphaned temp files, found: ${leakedTempFiles.join(", ")}`);
+
+  const diskFull = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+  await assert.rejects(
+    extractNestedJar(cacheDir, shellPath, "test-signature", "META-INF/jars/api.jar", undefined, {
+      writeFile: async (path) => {
+        await writeFile(path, inner.subarray(0, 8));
+        throw diskFull;
+      }
+    }),
+    (error) => error === diskFull
+  );
+  assert.deepEqual(await readdir(nestedJarCacheDir), []);
 });
 
 // The per-entry cap must not become a denial of service of its own: one
