@@ -45,6 +45,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Documentation
 
+- The tool reference explains which class files `version-compare` excludes and when the stdio supervisor forwards a cancellation without a protocol claim.
 - `file-list` is now described, in its tool description, in both READMEs and in the tool reference, as listing the Java source paths in an artifact's source index. Other jar entries, such as files under `assets/` and `data/`, are not listed; read one with `file-read` by its exact path. The tool itself is unchanged.
 - The tool reference now says that the number of index candidates an indexed `source-search` examines is not a guarantee: a later 9.x release may examine more, which can add hits to a search that its candidate window cuts today and change their order and cursors.
 - The tool reference now says that enum constants are not indexed as symbols, so a `symbol` search does not find them and a `text` search does.
