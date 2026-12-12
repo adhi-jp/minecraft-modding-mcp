@@ -18,6 +18,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- A network failure downloading Mojang client mappings no longer blocks a lookup that available Tiny mappings can answer. The next lookup retries the download.
+- Applying `mod-remap` to a Mojang-named jar with `toMapping: "yarn"` now reports `ERR_REMAP_FAILED` before attempting to download Yarn mappings.
 - `file-read` can read resources from a binary `jar` target without first decompiling its classes. You can reuse the returned artifact ID for a later source lookup.
 - `source-read` and `source-export` check qualified names before returning an enclosing class or a same-named class in a subpackage. When a sources jar lacks a class, `allowDecompile: false` now permits reading an existing index of its binary jar. If decompilation fails for a class present in that jar, the item reports the underlying failure.
 - `source-export` releases each file’s text after writing it, reducing memory use on large batches.

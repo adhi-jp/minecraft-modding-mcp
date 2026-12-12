@@ -6,7 +6,7 @@ import { getHeapStatistics } from "node:v8";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
 import { assertVersionPathSegment } from "./path-resolver.js";
-import { createError, ERROR_CODES } from "./errors.js";
+import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "./page-cursor.js";
 import { resolveGradleUserHomePath } from "./gradle-paths.js";
 import { defaultDownloadPath, downloadToCache } from "./repo-downloader.js";
@@ -173,6 +173,11 @@ function estimateGraphRetainedBytes(graph: LoadedGraph): number {
 /* parsers extracted to src/mapping/parsers/{symbol-records,normalize,proguard,tiny}.ts */
 
 
+function requestedNamespacePath(graph: LoadedGraph, source: SourceMapping, target: SourceMapping) {
+  if (graph.mojangFailure && (source === "mojang" || target === "mojang")) throw graph.mojangFailure;
+  return namespacePath(graph, source, target);
+}
+
 /** Projection can give two differently stored descriptors the same target symbol.
  * Path candidates are already ordered by confidence, so keep the first one. */
 function distinctTargetMethods(candidates: MappingLookupCandidate[]): MappingLookupCandidate[] {
@@ -323,7 +328,7 @@ export class MappingService {
     if (graph.unobfuscatedRuntime) {
       mappingContext.unobfuscatedRuntime = true;
     }
-    const path = namespacePath(graph, sourceMapping, targetMapping);
+    const path = requestedNamespacePath(graph, sourceMapping, targetMapping);
     if (!path) {
       return {
         querySymbol,
@@ -521,7 +526,7 @@ export class MappingService {
       input.projectPath,
       input.gradleUserHome
     );
-    const path = namespacePath(graph, sourceMapping, targetMapping);
+    const path = requestedNamespacePath(graph, sourceMapping, targetMapping);
     if (!path) {
       throw createError({
         code: ERROR_CODES.MAPPING_UNAVAILABLE,
@@ -622,7 +627,7 @@ export class MappingService {
     if (graph.unobfuscatedRuntime) {
       mappingContext.unobfuscatedRuntime = true;
     }
-    const path = namespacePath(graph, sourceMapping, targetMapping);
+    const path = requestedNamespacePath(graph, sourceMapping, targetMapping);
 
     if (!path) {
       return {
@@ -834,6 +839,7 @@ export class MappingService {
 
     const priority = mappingPriorityFromInput(this.config.mappingSourcePriority, input.sourcePriority);
     const graph = await this.loadGraph(version, priority, "full", undefined, input.gradleUserHome);
+    if (graph.mojangFailure && classNameMapping === "mojang") throw graph.mojangFailure;
     const warnings = [...graph.warnings];
     const unobfuscatedRuntime = graph.unobfuscatedRuntime === true;
     const includeKinds = normalizeIncludedKinds(input.includeKinds);
@@ -1738,12 +1744,19 @@ export class MappingService {
       warnings: []
     };
 
-    const mojangLoad = await this.loadMojangPairs(version);
-    graph.warnings.push(...mojangLoad.warnings);
-    if (mojangLoad.transient) {
+    try {
+      const mojangLoad = await this.loadMojangPairs(version);
+      graph.warnings.push(...mojangLoad.warnings);
+      if (mojangLoad.transient) graph.transient = true;
+      this.mergePairs(graph.pairs, mojangLoad.pairs, "mojang-client-mappings", mojangLoad.mappingArtifact);
+    } catch (error) {
+      // A full graph can serve Tiny-only requests. Joined callers that do
+      // need Mojang names still receive the original transport error.
+      if (mode !== "full" || !isAppError(error) || error.code !== ERROR_CODES.REPO_FETCH_FAILED) throw error;
+      graph.mojangFailure = error;
       graph.transient = true;
+      graph.warnings.push("Failed to download Mojang client mappings. Only Tiny mappings are available for this lookup.");
     }
-    this.mergePairs(graph.pairs, mojangLoad.pairs, "mojang-client-mappings", mojangLoad.mappingArtifact);
 
     if (mode === "full") {
       let tinyLoaded = false;
@@ -1780,6 +1793,7 @@ export class MappingService {
       }
 
       if (!tinyLoaded) {
+        if (graph.mojangFailure) throw graph.mojangFailure;
         graph.warnings.push(...deferredTinyWarnings);
         graph.warnings.push("No intermediary/yarn tiny mappings were found for this version.");
         if (attemptedTinyTransient) {

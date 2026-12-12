@@ -227,6 +227,22 @@ export async function remapModJar(
     analysis.modVersion
   );
 
+  if (fromNamespace === "mojang" && resolvedTargetNamespace === "yarn") {
+    throw createError({
+      code: ERROR_CODES.REMAP_FAILED,
+      message: "Mojang-mapped Fabric/Quilt input jars cannot be remapped to yarn with the available mapping files.",
+      details: {
+        inputJar: normalizedInput,
+        mcVersion,
+        fromMapping: fromNamespace,
+        targetMapping: input.targetMapping,
+        resolvedTargetNamespace,
+        nextAction:
+          'Use targetMapping="mojang" for Mojang-mapped inputs, or rebuild the mod against intermediary mappings before requesting yarn output.'
+      }
+    });
+  }
+
   // 4. Resolve the mapping identity BEFORE the cache key so the key reflects
   // which mappings produced the jar. Yarn builds are mutable (Fabric publishes
   // new builds per MC version), so the resolved yarn coordinate is the identity;
@@ -290,22 +306,6 @@ export async function remapModJar(
       durationMs: Date.now() - startedAt,
       warnings
     };
-  }
-
-  if (fromNamespace === "mojang" && resolvedTargetNamespace === "yarn") {
-    throw createError({
-      code: ERROR_CODES.REMAP_FAILED,
-      message: "Mojang-mapped Fabric/Quilt input jars cannot be remapped to yarn with the available mapping files.",
-      details: {
-        inputJar: normalizedInput,
-        mcVersion,
-        fromMapping: fromNamespace,
-        targetMapping: input.targetMapping,
-        resolvedTargetNamespace,
-        nextAction:
-          'Use targetMapping="mojang" for Mojang-mapped inputs, or rebuild the mod against intermediary mappings before requesting yarn output.'
-      }
-    });
   }
 
   // 5. Resolve tiny-remapper

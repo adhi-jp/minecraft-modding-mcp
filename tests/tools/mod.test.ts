@@ -800,16 +800,7 @@ test("mod-remap fails like remap-mod-jar on a missing jar and names jarPath for 
 });
 
 test("mod-remap previews a Mojang-named jar for yarn and refuses on apply with a hint naming toMapping", async () => {
-  // A cached Yarn build for 1.21.1 keeps the mapping lookup offline; the
-  // refusal comes after it, once the jar's names are found to be Mojang names.
-  const yarnDir = join(cacheDir, "mappings", "yarn");
-  mkdirSync(yarnDir, { recursive: true });
-  writeFileSync(
-    join(yarnDir, "1.21.1.meta.json"),
-    JSON.stringify({ coordinate: "net.fabricmc:yarn:1.21.1+build.3", fetchedAt: Date.now() })
-  );
-  writeFileSync(join(yarnDir, "net.fabricmc:yarn:1.21.1+build.3.tiny"), "tiny\t2\t0\tintermediary\tnamed\n");
-
+  // No cached Yarn build. The detected input namespace alone rules out this conversion.
   const preview = await catalog("mod-remap", { jarPath: fabricJar, toMapping: "yarn" });
   assert.equal(preview.isError, false, "the preview does not read the jar's namespace");
 

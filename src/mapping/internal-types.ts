@@ -68,6 +68,8 @@ export type CandidateAccumulator = {
 };
 
 export type LoadedGraph = {
+  /** A shared Tiny graph may still be usable when the client mapping download failed. */
+  mojangFailure?: import("../errors.js").AppError;
   version: string;
   /**
    * True when the runtime already uses deobfuscated names, so the graph is

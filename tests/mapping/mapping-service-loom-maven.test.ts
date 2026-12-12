@@ -838,6 +838,41 @@ function findFromObfuscated(
   }>;
 }
 
+test("a Mojang network error spares concurrent Tiny lookups and is retried on the next graph", async () => {
+  const { MappingService } = await import("../../src/mapping-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "mapping-mojang-offline-"));
+  try {
+    const jars = await buildMavenJars(root);
+    const maven = serveFrom(jars, { intermediary: REPO_A, yarn: REPO_A }, [REPO_A]);
+    let offline = true;
+    const { fetchFn, calls } = routedFetch((url, init) => {
+      if (url !== CLIENT_MAPPINGS_URL) return maven(url, init);
+      if (offline) throw new TypeError("fetch failed");
+      return new Response(TEST_MOJANG_CLIENT_MAPPINGS);
+    });
+    const service = new MappingService(
+      buildTestConfig(root, { sourceRepos: [REPO_A], fetchRetries: 0 }),
+      createVersionServiceStub(CLIENT_MAPPINGS_URL), fetchFn
+    );
+    const lookup = (targetMapping: "yarn" | "mojang") => service.findMapping({
+      version: MAVEN_VERSION, projectPath: root, ...queryFromSymbol("intermediary.pkg.InterClass"),
+      sourceMapping: "intermediary", targetMapping
+    });
+    const [tiny] = await Promise.all([lookup("yarn"), assert.rejects(lookup("mojang"), { code: "ERR_REPO_FETCH_FAILED" })]);
+    assert.ok(tiny.candidates.length > 0);
+    assert.match(tiny.warnings.join(" "), /client mappings/i);
+    assert.deepEqual(graphCacheKeysFor(service, MAVEN_VERSION), []);
+    assert.equal(calls.filter((url) => url === CLIENT_MAPPINGS_URL).length, 1);
+    offline = false;
+    const recovered = await lookup("mojang");
+    assert.ok(recovered.candidates.length > 0);
+    assert.equal(graphCacheKeysFor(service, MAVEN_VERSION).length, 1);
+    assert.equal(calls.filter((url) => url === CLIENT_MAPPINGS_URL).length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("MappingService loads the Maven intermediary jar again after a 503 and caches the recovered graph", async () => {
   const { MappingService } = await import("../../src/mapping-service.ts");
   const root = await mkdtemp(join(tmpdir(), "mapping-service-maven-intermediary-503-"));
