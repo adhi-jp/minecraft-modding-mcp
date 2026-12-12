@@ -1165,14 +1165,22 @@ function searchSymbolIntent(
   return windowFull;
 }
 
-/** Bound the number of source bodies alive between database reads, preserving candidate order. */
-function* contentBatches(svc: SourceService, artifactId: string, paths: string[]) {
-  const batchSize = 64;
-  for (let i = 0; i < paths.length; i += batchSize) {
-    const rows = svc.filesRepo.getFileContentsByPaths(artifactId, paths.slice(i, i + batchSize));
+/** Finish processing each batch before allocating the next one, preserving candidate order. */
+function forEachContentBatch(
+  svc: SourceService,
+  artifactId: string,
+  paths: string[],
+  visit: (rows: ReadonlyArray<{ filePath: string; content: string }>) => void
+): void {
+  const batchSize = 100;
+  const readBatch = (batch: string[]): void => {
+    const rows = svc.filesRepo.getFileContentsByPaths(artifactId, batch);
     svc.metrics.recordSearchDbRoundtrip();
     svc.metrics.recordSearchRowsScanned(rows.length);
-    yield rows;
+    visit(rows);
+  };
+  for (let i = 0; i < paths.length; i += batchSize) {
+    readBatch(paths.slice(i, i + batchSize));
   }
 }
 
@@ -1210,7 +1218,7 @@ function searchTextIntentIndexed(
     ? budgetedScopeTest(prefixedPaths, undefined, globFilter)
     : (filePath) => !globFilter || globFilter.regex.test(filePath));
 
-  for (const rows of contentBatches(svc, artifactId, candidatePaths)) {
+  forEachContentBatch(svc, artifactId, candidatePaths, (rows) => {
     for (const candidate of rows) {
       const { index, offset } = firstContentMatch(candidate.content, query, match);
       if (index < 0) continue;
@@ -1222,7 +1230,7 @@ function searchTextIntentIndexed(
         ...contentMatchLocation(candidate.content, offset)
       }, candidate.content);
     }
-  }
+  });
   // The candidates do not depend on the caller's cursor, so neither does this answer.
   return { windowFull: isCandidateWindowFull(indexed), noCandidateInScope: candidatePaths.length === 0 };
 }
@@ -1541,7 +1549,7 @@ function searchTextIntent(
       return paths;
     };
     const paths = isBudgeted(glob) && rows.length > 0 ? glob.budget.run(select) : select();
-    for (const batch of contentBatches(svc, artifactId, paths)) emitMatches(batch);
+    forEachContentBatch(svc, artifactId, paths, emitMatches);
     if (truncated) warnTruncated();
   };
 

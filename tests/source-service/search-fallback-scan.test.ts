@@ -55,7 +55,7 @@ test("indexed text search scores all candidates without loading all bodies in on
     rootPrefix: "search-index-batch-",
     jarBaseName: "index-batch",
     sourceEntries: Object.fromEntries(Array.from({ length: 160 }, (_, i) => [
-      `p/Test${i}.java`, `${" ".repeat(160 - i)}needle`
+      `p/Test${i}.java`, `${" ".repeat(160 - i)}needle${i < 80 ? " other" : ""}`
     ]))
   });
   const reads = t.mock.method(service.filesRepo, "getFileContentsByPaths");
@@ -65,6 +65,13 @@ test("indexed text search scores all candidates without loading all bodies in on
   assert.equal(result.hits[0]?.filePath, "p/Test159.java");
   assert.ok(reads.mock.callCount() > 1);
   assert.equal(reads.mock.calls.flatMap((call) => call.arguments[1]).length, 160);
+
+  reads.mock.resetCalls();
+  const smaller = await service.searchClassSource({
+    artifactId: resolved.artifactId, query: "other", intent: "text", match: "prefix", limit: 10
+  });
+  assert.equal(smaller.hits.length, 10);
+  assert.equal(reads.mock.callCount(), 1);
 
   for (const queryMode of ["token", "auto"] as const) {
     reads.mock.resetCalls();
