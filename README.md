@@ -81,7 +81,7 @@ The stdio transport auto-detects newline-delimited and `Content-Length` framing,
 
 #### Skills in Claude Code
 
-The bundled skills require version 9 or later. To use the v9 release candidate, use `@adhisang/minecraft-modding-mcp@rc` for both the `npx` setup above and the global install below.
+The bundled skills require version 9 or later.
 
 Where Claude Code supports skills from MCP servers (v2.1.331 and later), it lists the bundled skills as `minecraft-modding:minecraft-mod-development` and `minecraft-modding:minecraft-nbt-editing` (`<server>:<skill>`, where `<server>` is the name given to `claude mcp add`). Type `/` to check; in the terminal or VS Code, `/skills` lists them too.
 

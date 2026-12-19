@@ -7,6 +7,13 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [9.0.0] - 2026-12-19
+
+### Changed
+
+- **Breaking — version 9, now the stable release, serves the catalog tools and no longer registers the 8.x tools unless `MCP_DEPRECATED_TOOLS=on`.** A client upgrading from 8.x finds only the catalog tools listed, and a call to an 8.x tool name such as `find-class` fails as an unknown tool. Move each call to its catalog tool: `docs/tool-reference.md` (section "Tool catalog") says where every input of each 8.x tool went. To keep the 8.x tools working meanwhile, as deprecated aliases, set `MCP_DEPRECATED_TOOLS=on` in the server's environment. The 9.0.0-rc.0 through 9.0.0-rc.5 sections below list what changed since 8.2.0; the entries marked **Breaking** are under 9.0.0-rc.0. Tool inputs and reply formats are unchanged from 9.0.0-rc.5.
+- Installing `@adhisang/minecraft-modding-mcp` without a version, as the `npx` and `npm install -g` commands in `README.md` do, now gives version 9 with its bundled skills; before, it gave 8.2.0. `README.md` and `docs/README-ja.md` therefore no longer tell you to add `@rc` for the skills. If your server configuration names `@adhisang/minecraft-modding-mcp@rc`, remove `@rc` to follow stable releases.
+
 ## [9.0.0-rc.5] - 2026-12-15
 
 ### Changed

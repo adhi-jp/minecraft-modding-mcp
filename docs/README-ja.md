@@ -71,7 +71,7 @@ stdio トランスポートは、改行区切り形式と `Content-Length` フ�
 
 #### Claude Code のスキル
 
-同梱スキルは v9 から利用できます。v9 のリリース候補を使う場合は、上の `npx` による登録と下のグローバルインストールのどちらでも、パッケージ名に `@adhisang/minecraft-modding-mcp@rc` を指定してください。
+同梱スキルは v9 から利用できます。
 
 MCP サーバーのスキルに対応した Claude Code(v2.1.331 以降)では、同梱のスキルが `minecraft-modding:minecraft-mod-development` と `minecraft-modding:minecraft-nbt-editing` として表示されます(`<server>:<skill>` 形式で、`<server>` は `claude mcp add` に付けた名前)。`/` を入力して確認します。ターミナルと VS Code では `/skills` でも確認できます。
 
