@@ -1,14 +1,13 @@
-import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { DECOMPILE_SIGNATURE_QUALIFIER, jarArtifactIdentity } from "./artifact-identity.js";
 import { createError, ERROR_CODES } from "./errors.js";
 import { log } from "./logger.js";
-import { decompileBinaryJar, getDecompileCompletionIdentity } from "./decompiler/vineflower.js";
+import { getDecompileCompletionIdentity, listDecompiledJavaFiles } from "./decompiler/vineflower.js";
 import { resolveVineflowerJar } from "./vineflower-resolver.js";
 import { analyzeModJar, type ModAnalysisResult } from "./mod-analyzer.js";
-import { buildJarSignature, validateAndNormalizeJarPath } from "./path-resolver.js";
+import { validateAndNormalizeJarPath } from "./path-resolver.js";
 import { sliceToMaxCharsSafe, writeSourceToOutputFile } from "./text-truncate.js";
 import { sourcePathToFqcn } from "./source/shared-utils.js";
 import type { Config } from "./types.js";
@@ -67,11 +66,6 @@ type CachedDecompilation = {
   completionIdentity: string;
 };
 
-function modDecompileCacheKey(jarPath: string): string {
-  const stats = statSync(jarPath);
-  return createHash("sha256").update(`${jarPath}|${buildJarSignature(stats)}`).digest("hex");
-}
-
 function classNameToFilePath(className: string): string {
   return className.replaceAll(".", "/") + ".java";
 }
@@ -86,7 +80,7 @@ function clampPositiveInt(value: number | undefined): number | undefined {
 export class ModDecompileService {
   /** Read by the mod search, which shares this service's content limit. */
   readonly config: Config;
-  // Cache: jarPath hash → decompiled output dir + file list
+  // Cache: unremapped binary artifact ID → decompiled output dir + file list
   private readonly decompileCache = new Map<string, CachedDecompilation>();
   private readonly inflightDecompiles = new Map<string, Promise<CachedDecompilation>>();
 
@@ -230,7 +224,11 @@ export class ModDecompileService {
     jarPath: string,
     warnings: string[]
   ): Promise<CachedDecompilation> {
-    const cacheKey = modDecompileCacheKey(jarPath);
+    // Share the source indexer's output for the very same unremapped bytes.
+    // Companion sources and remapped binaries have separate identities.
+    const { artifactId: cacheKey } = await jarArtifactIdentity(jarPath, {
+      signatureQualifier: DECOMPILE_SIGNATURE_QUALIFIER
+    });
     const existingDecompile = this.inflightDecompiles.get(cacheKey);
     if (existingDecompile) {
       return existingDecompile;
@@ -284,14 +282,14 @@ export class ModDecompileService {
     );
 
     // Decompile
-    const decompileResult = await decompileBinaryJar(jarPath, this.config.cacheDir, {
+    const decompileResult = await listDecompiledJavaFiles(jarPath, this.config.cacheDir, {
       vineflowerJarPath: vineflowerPath,
       timeoutMs: DECOMPILE_TIMEOUT_MS,
       maxMemoryMb: this.config.decompileMaxMemoryMb,
       signature: cacheKey
     });
 
-    const files = decompileResult.javaFiles.map((entry) => entry.filePath);
+    const files = decompileResult.javaFiles;
     const result = {
       outputDir: decompileResult.outputDir,
       completionIdentity: decompileResult.completionIdentity,

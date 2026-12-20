@@ -9,9 +9,13 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
-- Replacing a JAR while preserving its size and modification time could leave class listings or remapped output stale. Mod remapping may rebuild existing cached results once after the update.
+- Replacing a JAR while preserving its size and modification time could leave class listings, decompiled source or remapped output stale. Mod decompilation and remapping may rebuild existing cached results once after the update.
 - A `dependency` lookup now picks up changes to the project's `gradle.properties`, the available Gradle module versions and the umbrella POM used to select a version. Previously it could keep using an outdated version for up to five minutes.
 - The deprecated `manage-cache` now rejects a `jarPath` or `projectPath` that becomes empty after normalization, such as `/`. A cleanup with such a selector could otherwise delete unrelated entries.
+
+### Performance
+
+- `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it. Using both tools could run Java twice and keep two copies of the generated source.
 
 ## [9.0.0] - 2026-12-19
 

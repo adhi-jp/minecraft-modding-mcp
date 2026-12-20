@@ -8,7 +8,7 @@
  *    and paging parity against the 8.x single and batch tools);
  *  - a binary-only Fabric mod jar read through a `jar` target and through
  *    the 8.x mod tools. The decompiler is a stub (javaRunner is mocked) that
- *    writes fixed sources; both paths decompile through it.
+ *    writes fixed sources shared by both paths.
  */
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -2407,13 +2407,14 @@ test("a mod jar read through a jar target matches the 8.x mod tools", async () =
 
   const read = await catalog("source-read", { target: { kind: "jar", jarPath: modJarPath }, classes, mode: "full" });
   assert.deepEqual(read.envelope.result!.items!.map((item) => item.status), ["ok", "ok"], JSON.stringify(read.envelope));
+  assert.equal(runs.calls.length, 1, "the jar target decompiles the binary once");
   for (const [index, className] of classes.entries()) {
     const legacy = (await eightX("get-mod-class-source", { jarPath: modJarPath, className })).envelope.result!;
     const text = read.envelope.result!.items![index]!.sourceText as string;
     assert.ok(text.includes("package com.example.mod;"), "positive control: decompiled text was read");
     assert.equal(normalize(text), normalize(legacy.content), className);
   }
-  assert.ok(runs.calls.length >= 2, "both paths ran the decompiler");
+  assert.equal(runs.calls.length, 1, "the mod tools reuse the completed decompilation");
   const legacyRead = (await eightX("get-class-source", {
     target: { kind: "jar", value: modJarPath },
     className: classes[0],

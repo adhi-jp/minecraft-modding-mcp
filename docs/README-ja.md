@@ -255,6 +255,8 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 
 バイナリ JAR 内の `fabric.mod.json` などを直接読むには、`file-read` に `jar` ターゲットを指定します。後で Java ソースを読むときも同じアーティファクト ID を使えます。ソースが一部しかない場合、`source-read` と `source-export` は `allowDecompile: false` でもキャッシュ済みのデコンパイル結果を利用できます。
 
+同じローカルのバイナリ JAR を調べるとき、内容が変わらずリマップも不要なら、`source-search` と `mod-search` はデコンパイル結果を共有できます。
+
 バージョンを省略した `dependency` ターゲットでは、プロジェクトの `gradle.properties` など、バージョンの判定に使ったファイルの変更を確認します。バージョンを変更したらターゲットをもう一度解決し、新しいアーティファクト ID を取得してください。
 
 <!-- BEGIN GENERATED TOOL TABLE: catalog -->

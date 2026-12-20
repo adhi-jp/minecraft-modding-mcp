@@ -1,7 +1,7 @@
 import { access, constants, lstat, mkdir, open, readFile, rm } from "node:fs/promises";
 import { mkdirSync, rmSync, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, join, relative, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 
 import fastGlob from "fast-glob";
 
@@ -21,13 +21,10 @@ const VINEFLOWER_FLAG_PROFILES: ReadonlyArray<{ label: string; flags: string[] }
   { label: "safe",    flags: ["-din=0", "-rbr=0", "-dgs=0"] },
 ];
 
-interface DecompileResult {
+interface DecompileResult<T = { filePath: string; content: string }> {
   outputDir: string;
   completionIdentity: string;
-  javaFiles: Array<{
-    filePath: string;
-    content: string;
-  }>;
+  javaFiles: T[];
   decompileProfile?: string;
 }
 
@@ -192,13 +189,55 @@ async function runVineflower(
   }
 }
 
-export async function decompileBinaryJar(
+export function decompileBinaryJar(
   binaryJarPath: string,
   cacheDir: string,
   options?: DecompileBinaryOptions
 ): Promise<DecompileResult> {
-  const normalizedBinaryJarPath = normalizeBinaryJarPath(binaryJarPath);
+  return decompileWithReader(binaryJarPath, cacheDir, options, readJavaFiles);
+}
 
+/** Mod tools select the files they need and read those bodies themselves. */
+export function listDecompiledJavaFiles(
+  binaryJarPath: string,
+  cacheDir: string,
+  options: DecompileBinaryOptions
+): Promise<DecompileResult<string>> {
+  return decompileWithReader(binaryJarPath, cacheDir, options, async (_dir, names) => names);
+}
+
+// Indexing and mod searches can reach the same directory concurrently.
+// A second caller must check the completion marker after the first finishes
+// so it cannot clear an active writer's output. Each keeps its own reader,
+// timeout and retry policy, including after a failed attempt.
+const pendingOutputs = new Map<string, Promise<unknown>>();
+
+async function decompileWithReader<T>(
+  binaryJarPath: string,
+  cacheDir: string,
+  options: DecompileBinaryOptions | undefined,
+  readFiles: (dir: string, names: string[]) => Promise<T[]>
+): Promise<DecompileResult<T>> {
+  const normalized = normalizeBinaryJarPath(binaryJarPath);
+  const outputDir = decompileOutputDir(cacheDir, normalized, options?.signature ?? basename(normalized));
+  const key = resolve(outputDir);
+  const previous = pendingOutputs.get(key);
+  const run = () => prepareDecompiledFiles(normalized, outputDir, options, readFiles);
+  const pending = previous ? previous.then(run, run) : run();
+  pendingOutputs.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    if (pendingOutputs.get(key) === pending) pendingOutputs.delete(key);
+  }
+}
+
+async function prepareDecompiledFiles<T>(
+  normalizedBinaryJarPath: string,
+  outputDir: string,
+  options: DecompileBinaryOptions | undefined,
+  readFiles: (dir: string, names: string[]) => Promise<T[]>
+): Promise<DecompileResult<T>> {
   if (!options?.vineflowerJarPath) {
     throw createError({
       code: ERROR_CODES.DECOMPILER_UNAVAILABLE,
@@ -214,8 +253,6 @@ export async function decompileBinaryJar(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxMemoryMb = options.maxMemoryMb ?? DEFAULT_MAX_MEMORY_MB;
-  const signature = options.signature ?? basename(normalizedBinaryJarPath);
-  const outputDir = decompileOutputDir(cacheDir, normalizedBinaryJarPath, signature);
 
   try {
     await mkdir(outputDir, { recursive: true });
@@ -225,7 +262,7 @@ export async function decompileBinaryJar(
       try {
         const existingJavaFiles = await collectJavaFiles(outputDir);
         if (existingJavaFiles.length > 0) {
-          const results = await readJavaFiles(outputDir, existingJavaFiles);
+          const results = await readFiles(outputDir, existingJavaFiles);
           if (await getDecompileCompletionIdentity(outputDir) === completionIdentity) {
             emitDecompileLog("decompile.done", {
               durationMs: Math.round(performance.now() - startedAt),
@@ -282,7 +319,7 @@ export async function decompileBinaryJar(
           });
         }
 
-        const javaFiles = await readJavaFiles(outputDir, javaFileNames);
+        const javaFiles = await readFiles(outputDir, javaFileNames);
 
         const completionIdentity = await markDecompileComplete(outputDir, profile.label);
 

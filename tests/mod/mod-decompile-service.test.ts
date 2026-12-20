@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
 
+import { DECOMPILE_SIGNATURE_QUALIFIER, jarArtifactIdentity } from "../../src/artifact-identity.ts";
 import { ERROR_CODES } from "../../src/errors.ts";
 import { createCacheRegistry } from "../../src/cache-registry.ts";
 import { javaRunner } from "../../src/java-process.ts";
 import { ModDecompileService } from "../../src/mod-decompile-service.ts";
+import { ModSearchService } from "../../src/mod-search-service.ts";
+import { SourceService } from "../../src/source-service.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -449,8 +452,46 @@ async function createFabricBinaryJar(jarPath: string, modId: string): Promise<vo
   });
 }
 
+for (const order of ["source first", "mod first", "concurrent"] as const) {
+  test(`source and mod searches share one decompilation of an unchanged local binary (${order})`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "shared-decompile-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const jarPath = join(root, "demo.jar");
+    const vineflowerJarPath = join(root, "vineflower.jar");
+    await createFabricBinaryJar(jarPath, "shared-mod");
+    await writeFile(vineflowerJarPath, "vineflower fixture");
+    const config = buildTestConfig(root, { vineflowerJarPath });
+    const source = new SourceService(config);
+    const mod = new ModSearchService(new ModDecompileService(config));
+    t.mock.method(javaRunner, "assertAvailable", async () => undefined);
+    const generate = t.mock.method(javaRunner, "run", async ({ args }) => {
+      const output = join(args.at(-1)!, "com/example");
+      await mkdir(output, { recursive: true });
+      await writeFile(join(output, "Demo.java"), "package com.example;\npublic class Demo {\n  int token;\n}");
+      return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+    });
+    const searchSource = async () => {
+      const { artifactId } = await source.resolveArtifact({ target: { kind: "jar", value: jarPath }, mapping: "obfuscated" });
+      const result = await source.searchClassSource({ artifactId, query: "token", intent: "text" });
+      assert.deepEqual(result.hits.map((hit) => hit.filePath), ["com/example/Demo.java"]);
+    };
+    const searchMod = async () => {
+      const result = await mod.searchModSource({ jarPath, query: "to.en", searchType: "content" });
+      assert.deepEqual(result.hits.map((hit) => hit.file), ["com/example/Demo.java"]);
+    };
+    if (order === "concurrent") {
+      await Promise.all([searchSource(), searchMod()]);
+    } else {
+      await (order === "source first" ? searchSource() : searchMod());
+      await utimes(jarPath, 1700000000, 1700000000);
+      await (order === "source first" ? searchMod() : searchSource());
+    }
+    assert.equal(generate.mock.callCount(), 1);
+  });
+}
+
 /**
- * Replicates modDecompileCacheKey() + decompileOutputDir() so the on-disk
+ * Replicates the source indexer's choice of decompileOutputDir() so the on-disk
  * Vineflower cache can be pre-populated for a given jar, and returns the
  * service-level cache key so eviction can be asserted directly.
  */
@@ -458,9 +499,9 @@ async function seedDecompileCache(
   cacheDir: string,
   jarRealPath: string
 ): Promise<{ serviceCacheKey: string; outputDir: string }> {
-  const stats = statSync(jarRealPath);
-  const signature = `${Math.trunc(stats.mtimeMs)}:${stats.size}`;
-  const serviceCacheKey = createHash("sha256").update(`${jarRealPath}|${signature}`).digest("hex");
+  const { artifactId: serviceCacheKey } = await jarArtifactIdentity(jarRealPath, {
+    signatureQualifier: DECOMPILE_SIGNATURE_QUALIFIER
+  });
   const digest = createHash("sha256").update(jarRealPath).update(serviceCacheKey).digest("hex");
   const outputDir = join(cacheDir, "decompiled", digest);
   await mkdir(join(outputDir, "com/example"), { recursive: true });
@@ -519,6 +560,28 @@ for (const repairFrom of ["the same service", "another service"] as const) {
     assert.equal(generate.mock.callCount(), 1);
   });
 }
+
+test("decompileModJar refreshes memory and disk results when a replacement preserves size and mtime", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "mod-decompile-replace-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "demo.jar");
+  const replacement = join(root, "replacement.jar");
+  const config = buildTestConfig(root, { vineflowerJarPath: join(root, "vineflower.jar") });
+  const service = new ModDecompileService(config);
+  const install = async (id: string) => {
+    await createFabricBinaryJar(replacement, id);
+    await utimes(replacement, 1700000000, 1700000000);
+    await rename(replacement, jarPath);
+    await seedDecompileCache(config.cacheDir, realpathSync(jarPath));
+  };
+  await install("first");
+  const old = await service.decompileModJar({ jarPath });
+  assert.equal(old.modId, "first");
+  await install("other");
+  const current = await service.decompileModJar({ jarPath });
+  assert.equal(current.modId, "other");
+  assert.notEqual(current.outputDir, old.outputDir);
+});
 
 test("decompileModJar dedups concurrent requests for the same jar via the in-flight map", async () => {
   const root = await mkdtemp(join(tmpdir(), "mod-decompile-inflight-"));
