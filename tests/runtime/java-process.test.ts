@@ -798,13 +798,13 @@ async function installLoggingFakeJava(): Promise<{ binDir: string; logPath: stri
 const { appendFileSync } = require("node:fs");
 const [label, runMs, termDelayMs] = process.argv.slice(4);
 const log = (event) => appendFileSync(${JSON.stringify(logPath)}, event + " " + label + "\\n");
-log("start");
 process.on("SIGTERM", () => {
   setTimeout(() => {
     log("end");
     process.exit(143);
   }, Number(termDelayMs));
 });
+log("start");
 setTimeout(() => {
   log("end");
   process.exit(0);

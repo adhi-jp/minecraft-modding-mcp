@@ -529,10 +529,11 @@ const generator = outputIndex >= 0;
 const label = generator ? "registry" : args[args.indexOf("-jar") + 2];
 const runMs = Number(generator ? process.env.FAKE_REGISTRY_RUN_MS : args[args.indexOf("-jar") + 3]);
 const log = (event) => fs.appendFileSync(${JSON.stringify(logPath)}, event + " " + label + "\\n");
-log("start");
 process.on("SIGTERM", () => {
   setTimeout(() => { log("end"); process.exit(143); }, Number(process.env.FAKE_REGISTRY_TERM_MS ?? 0));
 });
+// The parent can deliver SIGTERM immediately after it sees this event.
+log("start");
 setTimeout(() => {
   if (generator) {
     const registryPath = path.join(args[outputIndex + 1], "reports", "registries.json");
