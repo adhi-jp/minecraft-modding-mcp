@@ -90,15 +90,18 @@ export function buildClassSourceSnippet(input: SnippetBuildInput): SnippetBuildR
     truncated = clippedByRange || clippedByMax;
   }
 
+  let partialLastLine = false;
   if (input.maxChars != null && sourceText.length > input.maxChars) {
-    sourceText = sliceToMaxCharsSafe(sourceText, input.maxChars);
+    const uncut = sourceText;
+    sourceText = sliceToMaxCharsSafe(uncut, input.maxChars);
     charsTruncated = true;
     truncated = true;
     if (input.mode !== "metadata") {
+      const endsWithNewline = sourceText.endsWith("\n");
       const survivingNewlines = (sourceText.match(/\n/g) ?? []).length;
-      returnedEnd = sourceText.endsWith("\n")
-        ? returnedStart + survivingNewlines - 1
-        : returnedStart + survivingNewlines;
+      returnedEnd = returnedStart + survivingNewlines - (endsWithNewline ? 1 : 0);
+      // The final line is also complete if only its separator was cut off.
+      partialLastLine = !endsWithNewline && uncut[sourceText.length] !== "\n";
     }
   }
 
@@ -107,21 +110,11 @@ export function buildClassSourceSnippet(input: SnippetBuildInput): SnippetBuildR
   // source, so its returnedStart/returnedEnd are not line-addressable and a
   // char cut must not yield a (bogus) line continuation.
   if (truncated && input.mode !== "metadata") {
-    if (charsTruncated) {
-      // A mid-line character cut may leave the final returned line partial.
-      // Count only the complete (newline-terminated) lines and resume from the
-      // first line not fully returned, re-reading any partial line in full.
-      // Require forward progress: when the cut lands inside the first returned
-      // line (no complete line returned), resuming at the same startLine with
-      // the same maxChars would loop, so emit no continuation — the caller must
-      // raise maxChars instead.
-      const completeLines = (sourceText.match(/\n/g) ?? []).length;
-      const resume = returnedStart + completeLines;
-      if (resume > returnedStart && resume <= totalLines) {
-        nextStartLine = resume;
-      }
-    } else if (returnedEnd < totalLines) {
-      nextStartLine = returnedEnd + 1;
+    // Re-read a partial line in full. A cut inside the first line cannot
+    // advance with the same maxChars, so do not suggest a looping call.
+    const resume = partialLastLine ? returnedEnd : returnedEnd + 1;
+    if (resume > returnedStart && resume <= totalLines) {
+      nextStartLine = resume;
     }
   }
 

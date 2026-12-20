@@ -218,6 +218,18 @@ test("buildClassSourceSnippet applies maxChars after maxLines and flags charsTru
   assert.equal(result.nextStartLine, 3);
 });
 
+test("a character cut immediately before or after a newline advances past the completed line", async () => {
+  const { buildClassSourceSnippet } = await import("../../src/source/class-source/snippet-builder.ts");
+  const input = {
+    filePath: "a/Snippet.java", content: "before\r\nabc\r\ndef\r\n\r\nghi",
+    mode: "snippet" as const, startLine: 2, endLine: 5, maxLines: undefined
+  };
+  for (const [maxChars, nextLine] of [[2, undefined], [3, 3], [4, 3], [5, 3], [7, 4], [8, 4], [9, 5]] as const) {
+    const result = buildClassSourceSnippet({ ...input, maxChars });
+    assert.equal(result.nextStartLine, nextLine, JSON.stringify(result.sourceText));
+  }
+});
+
 test("buildClassSourceSnippet maxChars only (no maxLines) still truncates and flags both", async () => {
   const { buildClassSourceSnippet } = await import(
     "../../src/source/class-source/snippet-builder.ts"

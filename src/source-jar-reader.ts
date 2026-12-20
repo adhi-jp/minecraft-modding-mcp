@@ -359,8 +359,11 @@ function entryNotFoundError(jarPath: string, normalizedTargetPath: string): Erro
   });
 }
 
-export function decodeUtf8OrThrow(contentBuffer: Buffer, jarPath: string, entryPath: string): string {
+export function decodeUtf8OrThrow(contentBuffer: Buffer, jarPath: string, entryPath: string, truncated = false): string {
   try {
+    // A streaming decoder holds back an incomplete final character but
+    // rejects malformed bytes in the prefix. Never reuse that decoder.
+    if (truncated) return new TextDecoder("utf-8", { fatal: true }).decode(contentBuffer, { stream: true });
     return UTF8_DECODER.decode(contentBuffer);
   } catch {
     throw createError({

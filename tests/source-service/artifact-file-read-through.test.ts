@@ -218,6 +218,31 @@ test("an invalid-UTF-8 text entry is rejected instead of silently corrupted", as
   );
 });
 
+test("a capped text read rejects malformed UTF-8 in the prefix and drops a split character", async () => {
+  const { service, artifactId } = await resolveFixtureArtifact({
+    "invalid.txt": Buffer.from([0x61, 0xff, 0x62, 0x63, 0x64]),
+    "tail.txt": Buffer.from([0x61, 0x62, 0x80, 0x80, 0x80]),
+    "LICENSE": Buffer.from([0x61, 0x62, 0x80, 0x80, 0x80]),
+    "valid.txt": "aあいう"
+  });
+  await assert.rejects(
+    service.getArtifactFile({ artifactId, filePath: "invalid.txt", maxBytes: 3 }),
+    expectAppErrorCode("ERR_INVALID_INPUT")
+  );
+  const result = await service.getArtifactFile({ artifactId, filePath: "valid.txt", maxBytes: 5 });
+  assert.equal(result.content, "aあ");
+  assert.equal(result.truncated, true);
+  // A continuation byte outside the limit must not swallow valid ASCII,
+  // or hide another invalid continuation byte inside the limit.
+  assert.equal((await service.getArtifactFile({ artifactId, filePath: "tail.txt", maxBytes: 2 })).content, "ab");
+  await assert.rejects(
+    service.getArtifactFile({ artifactId, filePath: "tail.txt", maxBytes: 3 }),
+    expectAppErrorCode("ERR_INVALID_INPUT")
+  );
+  const unknown = await service.getArtifactFile({ artifactId, filePath: "LICENSE", maxBytes: 3 });
+  assert.ok(unknown.contentOmittedReason);
+});
+
 // ---------------------------------------------------------------------------
 // Root-level and META-INF entries (regression: read-through used to be gated
 // on an assets/ + data/ path prefix, so the two files an agent reaches for

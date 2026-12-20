@@ -269,7 +269,7 @@ When a fully qualified class name matches an indexed file path, `source-read` an
 
 To read a resource such as `fabric.mod.json` directly from a binary JAR, use `file-read` with a `jar` target. You can reuse the artifact ID for Java source later.
 
-`source-search` checks all indexed candidates in scope before choosing a page. For a common word, narrow the files with `packagePrefix` or `fileGlob` to reduce the work on each page. A scan that reaches its byte budget returns `status: "partial"`.
+`source-search` checks all indexed candidates in scope before choosing a page. For a common word, narrow the files with `packagePrefix` or `fileGlob` to reduce the work on each page. A scan that reaches its byte budget returns `status: "partial"`. When reading a hit, `file-read` cuts UTF-8 text at a character boundary and `source-read` skips completed lines in its continuation.
 
 For a local binary JAR, `source-search` and `mod-search` can reuse the same decompilation if the JAR's contents are unchanged and no remapping is needed. In `mod-search`, use `content` for a Java record header. Field and method searches recognize names after type annotations.
 

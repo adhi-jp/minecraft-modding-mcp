@@ -132,7 +132,7 @@ function classifyReadThroughEntry(filePath: string): ReadThroughKind {
  * A NUL byte, a strict-UTF-8 decode failure, or a high C0 control-byte ratio
  * all mean "do not hand this back as text".
  */
-function sniffUtf8Text(buffer: Buffer): string | undefined {
+function sniffUtf8Text(buffer: Buffer, truncated: boolean): string | undefined {
   if (buffer.length === 0) {
     return "";
   }
@@ -141,7 +141,7 @@ function sniffUtf8Text(buffer: Buffer): string | undefined {
   }
   let decoded: string;
   try {
-    decoded = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(buffer, { stream: truncated });
   } catch {
     return undefined;
   }
@@ -152,15 +152,6 @@ function sniffUtf8Text(buffer: Buffer): string | undefined {
     }
   }
   return control / buffer.length > SNIFF_MAX_CONTROL_RATIO ? undefined : decoded;
-}
-
-/** Trims a capped buffer back to a UTF-8 character boundary at `limit`. */
-function trimToUtf8Boundary(buffer: Buffer, limit: number): Buffer {
-  let cut = Math.min(limit, buffer.length);
-  while (cut > 0 && ((buffer[cut] ?? 0) & 0xc0) === 0x80) {
-    cut -= 1;
-  }
-  return buffer.subarray(0, cut);
 }
 
 /**
@@ -191,10 +182,10 @@ function clampLimit(limit: number | undefined, fallback: number, max: number): n
 }
 
 function truncateUtf8ToMaxBytes(content: string, maxBytes: number): string {
-  if (Buffer.byteLength(content, "utf8") <= maxBytes) {
-    return content;
-  }
-  return trimToUtf8Boundary(Buffer.from(content, "utf8"), maxBytes).toString("utf8");
+  // Buffer.write stops before any character that would straddle the cap.
+  const prefix = Buffer.allocUnsafe(maxBytes);
+  const written = prefix.write(content, "utf8");
+  return prefix.toString("utf8", 0, written);
 }
 
 export async function getArtifactFile(svc: SourceService, input: GetArtifactFileInput): Promise<GetArtifactFileOutput> {
@@ -297,10 +288,8 @@ async function readFileThroughJar(
         );
   let capped: CappedJarEntry;
   try {
-    // Read at most the cap (+ slack to trim back to a UTF-8 boundary); an
-    // oversized entry is never fully materialized in memory. Known-binary
-    // entries are metadata-only probes (no content read at all).
-    capped = await readJarEntryCapped(binaryJarPath, filePath, kind === "binary" ? 0 : cap + 4);
+    // Known-binary entries use a zero-byte cap for a metadata-only probe.
+    capped = await readJarEntryCapped(binaryJarPath, filePath, cap);
   } catch (error) {
     if (!isAppError(error) || error.code !== ERROR_CODES.SOURCE_NOT_FOUND) {
       // Unsafe paths and unreadable/corrupt jars are their own failures;
@@ -353,14 +342,10 @@ async function readFileThroughJar(
   }
 
   const truncated = capped.entrySize > cap;
-  // Trim the capped prefix back to a UTF-8 character boundary before decoding;
-  // the tail past the cap is dropped by design.
-  const trimmed = truncated ? trimToUtf8Boundary(capped.buffer, cap) : capped.buffer;
-
   if (kind === "unknown") {
     // No extension to go on: decide from the bytes rather than refuse a text
     // entry (META-INF/services/*, LICENSE files) on the strength of its name.
-    const sniffed = sniffUtf8Text(trimmed);
+    const sniffed = sniffUtf8Text(capped.buffer, truncated);
     if (sniffed === undefined) {
       return omitBinary(
         "Entry has no known text extension and its bytes are not UTF-8 text; binary content is not delivered. Size and existence are reported instead."
@@ -374,9 +359,7 @@ async function readFileThroughJar(
     };
   }
 
-  const content = truncated
-    ? trimmed.toString("utf8")
-    : decodeUtf8OrThrow(capped.buffer, binaryJarPath, filePath);
+  const content = decodeUtf8OrThrow(capped.buffer, binaryJarPath, filePath, truncated);
   return {
     ...base,
     content,
