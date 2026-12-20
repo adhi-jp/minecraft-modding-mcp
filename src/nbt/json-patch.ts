@@ -39,7 +39,11 @@ function invalidPatch(message: string, details?: Record<string, unknown>): never
   throw createError({
     code: ERROR_CODES.JSON_PATCH_INVALID,
     message,
-    details: { nextAction: INVALID_PATCH_NEXT_ACTION, ...details }
+    details: {
+      nextAction: INVALID_PATCH_NEXT_ACTION,
+      ...details,
+      fieldErrors: [{ path: typeof details?.opIndex === "number" ? `patch.${details.opIndex}` : "patch", message }]
+    }
   });
 }
 
@@ -51,11 +55,18 @@ function unsupportedFeature(message: string, details?: Record<string, unknown>):
   });
 }
 
-function patchConflict(message: string, details?: Record<string, unknown>): never {
+function patchConflict(
+  message: string,
+  details: { opIndex: number; jsonPointer: string; [key: string]: unknown }
+): never {
   throw createError({
     code: ERROR_CODES.JSON_PATCH_CONFLICT,
     message,
-    details: { nextAction: PATCH_CONFLICT_NEXT_ACTION, ...details }
+    details: {
+      nextAction: PATCH_CONFLICT_NEXT_ACTION,
+      ...details,
+      fieldErrors: [{ path: details.jsonPointer || "typedJson", message: `patch[${details.opIndex}] failed. ${message}` }]
+    }
   });
 }
 
@@ -262,9 +273,10 @@ function readValueAtPath(root: unknown, tokens: string[], opIndex: number): unkn
   }
 
   let cursor: unknown = root;
+  let pointer = "";
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
-    const pointer = `/${tokens.slice(0, i + 1).join("/")}`;
+    pointer += `/${escapePointerToken(token)}`;
 
     if (Array.isArray(cursor)) {
       const index = parseArrayIndex(token, cursor.length, {

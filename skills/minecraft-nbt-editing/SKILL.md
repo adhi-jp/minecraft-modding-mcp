@@ -146,11 +146,15 @@ The reply of `nbt-patch` carries `typedJson`, `appliedOps`, `testOps`, and
   payload.
 - `ERR_JSON_PATCH_CONFLICT`: a `test` failed, a path does not exist, or an
   operation would leave invalid typed NBT. The whole patch is rejected and no
-  document is returned; re-read the document and fix the patch.
+  document is returned. Check `error.fieldErrors[0].path` for the JSON Pointer
+  (`typedJson` for the document root) and its message for the zero-based
+  operation index. Re-read the document and fix the patch.
 - `ERR_JSON_PATCH_INVALID`: a malformed operation, such as a path without a
-  leading `/` or a missing `value`.
+  leading `/` or a missing `value`. A path such as `patch.1` refers to the
+  second operation.
 - `ERR_NBT_PARSE_FAILED`: the bytes are not well-formed NBT, or
-  `compression: "gzip"` was forced on bytes that are not gzip. Retry once with
+  `compression: "gzip"` was forced on bytes that are not gzip. Byte offsets
+  in `error.fieldErrors` refer to the uncompressed stream. Retry once with
   `compression: "auto"` and keep the detected format for the re-encode. If it
   still fails, check that the input is a raw NBT payload, uncompressed or
   gzip, and not a region file or a payload in another compression.

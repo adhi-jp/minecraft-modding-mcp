@@ -160,6 +160,36 @@ test("nbt-decode matches nbt-to-json on uncompressed and gzip payloads for every
   }
 });
 
+test("NBT failures identify the failing byte, string or patch operation through MCP", async () => {
+  const truncated = await catalog("nbt-decode", { nbtBase64: PAYLOAD.subarray(0, 8).toString("base64") });
+  assert.equal(truncated.envelope.error?.fieldErrors?.[0]?.path, "nbtBase64");
+  assert.match(truncated.envelope.error?.fieldErrors?.[0]?.message, /byte offset 7\b/);
+
+  const encoded = await catalog("nbt-encode", {
+    typedJson: { rootName: "", root: { type: "compound", value: { "a/b~c": { type: "string", value: "界".repeat(22000) } } } }
+  });
+  assert.equal(encoded.envelope.error?.code, "ERR_NBT_ENCODE_FAILED");
+  assert.equal(encoded.envelope.error?.fieldErrors?.[0]?.path, "/root/value/a~1b~0c/value");
+  assert.match(encoded.envelope.error?.hints?.join(" ") ?? "", /could not be written as Java NBT.*error\.fieldErrors.*nbt-decode/);
+  const conflict = await catalog("nbt-patch", {
+    typedJson: SMALL_DOCUMENT,
+    patch: [
+      { op: "test", path: "/rootName", value: SMALL_DOCUMENT.rootName },
+      { op: "test", path: "/root/value/a~1b~0c/value", value: 5 }
+    ]
+  });
+  assert.equal(conflict.envelope.error?.code, "ERR_JSON_PATCH_CONFLICT");
+  assert.equal(conflict.envelope.error?.fieldErrors?.[0]?.path, "/root/value/a~1b~0c");
+  assert.match(conflict.envelope.error?.fieldErrors?.[0]?.message, /patch\[1\]/);
+
+  const invalid = await catalog("nbt-patch", {
+    typedJson: SMALL_DOCUMENT,
+    patch: [{ op: "test", path: "/rootName", value: SMALL_DOCUMENT.rootName }, { op: "remove", path: "root" }]
+  });
+  assert.equal(invalid.envelope.error?.code, "ERR_JSON_PATCH_INVALID");
+  assert.equal(invalid.envelope.error?.fieldErrors?.[0]?.path, "patch.1");
+});
+
 test("nbt-decode fails like nbt-to-json on invalid base64, a malformed stream and a payload over the configured limit", async () => {
   const oversized = Buffer.alloc(INPUT_LIMIT + 4, 0).toString("base64");
   const cases: Array<[string, Record<string, unknown>, string]> = [

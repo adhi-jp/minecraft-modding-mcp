@@ -396,3 +396,19 @@ test("applyJsonPatch rejects traversal into a non-container value", () => {
     expectAppErrorCode(ERROR_CODES.JSON_PATCH_CONFLICT)
   );
 });
+
+test("compound entry conflicts preserve escaped JSON pointers for writes and reads", () => {
+  const source = buildDocument();
+  const path = "/root/value/a~1b~0";
+  for (const operation of [
+    { op: "add", path, value: { type: "int", value: "bad" } },
+    { op: "test", path: path + "/value", value: 1 }
+  ]) {
+    assert.throws(
+      () => applyJsonPatch(source, [operation]),
+      expectAppErrorCode(ERROR_CODES.JSON_PATCH_CONFLICT, {
+        opIndex: 0, jsonPointer: operation.op === "test" ? path : path + "/value"
+      })
+    );
+  }
+});

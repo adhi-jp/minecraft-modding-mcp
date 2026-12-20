@@ -2,11 +2,22 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import test from "node:test";
 
-import { ERROR_CODES } from "../../src/errors.ts";
+import { ERROR_CODES, isAppError } from "../../src/errors.ts";
 import { decodeJavaNbt, encodeJavaNbt } from "../../src/nbt/java-nbt-codec.ts";
 import type { TypedNbtDocument } from "../../src/nbt/typed-json.ts";
 
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
+
+test("a malformed compound child reports a reusable JSON Pointer even for slash and tilde keys", () => {
+  // A compound with a byte array named a/b~c and a negative length.
+  const bytes = Buffer.from([10, 0, 0, 7, 0, 5, 97, 47, 98, 126, 99, 255, 255, 255, 255, 0]);
+  assert.throws(() => decodeJavaNbt(bytes), (error) => {
+    assert.ok(isAppError(error));
+    assert.equal(error.code, ERROR_CODES.NBT_PARSE_FAILED);
+    assert.equal(error.details?.jsonPointer, "/root/value/a~1b~0c");
+    return true;
+  });
+});
 
 test("decoding skips an oversized overwritten field and preserves the original key order", (t) => {
   const bytes = Buffer.concat([
@@ -311,8 +322,12 @@ test("decodeJavaNbt rejects a MUTF-8 string with an invalid continuation byte", 
   const bytes = Buffer.from("0a000008000173" + "0002" + "c241" + "00", "hex");
   assert.throws(
     () => decodeJavaNbt(bytes),
-    expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED)
+    expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED, { offset: 10 })
   );
+  for (const [encoded, offset] of [["e04180", 10], ["e08041", 11]] as const) {
+    const payload = Buffer.from("0a0000080001730003" + encoded + "00", "hex");
+    assert.throws(() => decodeJavaNbt(payload), expectAppErrorCode(ERROR_CODES.NBT_PARSE_FAILED, { offset }));
+  }
 });
 
 test("decodeJavaNbt never promises a reported offset when none is present in details", () => {

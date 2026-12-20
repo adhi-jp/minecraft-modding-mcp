@@ -1,6 +1,6 @@
 import { createError, ERROR_CODES, isAppError } from "../errors.js";
 
-import { assertValidTypedNbtDocument, type TypedNbtDocument } from "./typed-json.js";
+import { assertValidTypedNbtDocument, escapePointerToken, type TypedNbtDocument } from "./typed-json.js";
 import type { NbtListElementType, NbtNode, NbtTagName } from "./types.js";
 
 const TAG_ID_BY_NAME: Record<NbtTagName, number> = {
@@ -28,27 +28,31 @@ const TAG_NAME_BY_ID: Record<number, NbtTagName> = Object.fromEntries(
 // rejections reach the client with nothing actionable at all. A caller-supplied
 // `nextAction` still wins: the spread comes last.
 const PARSE_NEXT_ACTION =
-  "The payload is not a well-formed Java NBT stream at the reported offset. Check that " +
+  "The payload is not a well-formed Java NBT stream. Check that " +
   "nbtBase64 holds the whole file and that compression matches how it was written " +
   '(use compression "auto" to detect gzip).';
 const ENCODE_NEXT_ACTION =
-  "The typed document could not be written as Java NBT. Correct the node named by " +
-  "jsonPointer, then retry; round-tripping a real payload through nbt-to-json yields a " +
-  "document this encoder accepts.";
+  "The typed document could not be written as Java NBT. Check the node named in error.fieldErrors and retry. " +
+  "Decoding a real payload with nbt-to-json gives you a document this encoder accepts.";
 
 function parseError(message: string, details?: Record<string, unknown>) {
+  const path = typeof details?.jsonPointer === "string" ? details.jsonPointer : "nbtBase64";
+  const issue = typeof details?.offset === "number"
+    ? `${message} Check byte offset ${details.offset} in the uncompressed NBT stream.`
+    : message;
   return createError({
     code: ERROR_CODES.NBT_PARSE_FAILED,
     message,
-    details: { nextAction: PARSE_NEXT_ACTION, ...details }
+    details: { nextAction: PARSE_NEXT_ACTION, ...details, fieldErrors: [{ path, message: issue }] }
   });
 }
 
 function encodeError(message: string, details?: Record<string, unknown>) {
+  const path = typeof details?.jsonPointer === "string" ? details.jsonPointer : "typedJson";
   return createError({
     code: ERROR_CODES.NBT_ENCODE_FAILED,
     message,
-    details: { nextAction: ENCODE_NEXT_ACTION, ...details }
+    details: { nextAction: ENCODE_NEXT_ACTION, ...details, fieldErrors: [{ path, message }] }
   });
 }
 
@@ -82,8 +86,12 @@ function mutf8ByteLength(value: string): number {
   return length;
 }
 
-function encodeMutf8(value: string): Buffer {
-  const buffer = Buffer.allocUnsafe(mutf8ByteLength(value));
+function encodeMutf8(value: string, jsonPointer: string): Buffer {
+  const byteLength = mutf8ByteLength(value);
+  if (byteLength > 0xffff) {
+    throw encodeError("NBT string length exceeds uint16.", { byteLength, jsonPointer });
+  }
+  const buffer = Buffer.allocUnsafe(byteLength);
   let offset = 0;
   for (let i = 0; i < value.length; i += 1) {
     const c = value.charCodeAt(i);
@@ -127,7 +135,7 @@ function decodeMutf8(buffer: Buffer, start: number, end: number, validateOnly: b
       const b1 = buffer[i++]!;
       const b2 = buffer[i++]!;
       if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) {
-        throw parseError("Invalid MUTF-8 continuation byte.", { offset: i - 2 });
+        throw parseError("Invalid MUTF-8 continuation byte.", { offset: (b1 & 0xc0) !== 0x80 ? i - 2 : i - 1 });
       }
       codeUnits?.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
     } else {
@@ -328,11 +336,8 @@ class NbtWriter {
     this.chunks.push(chunk);
   }
 
-  writeString(value: string): void {
-    const encoded = encodeMutf8(value);
-    if (encoded.length > 0xffff) {
-      throw encodeError("NBT string length exceeds uint16.", { byteLength: encoded.length });
-    }
+  writeString(value: string, jsonPointer: string): void {
+    const encoded = encodeMutf8(value, jsonPointer);
     this.writeUInt16(encoded.length);
     this.chunks.push(encoded);
   }
@@ -434,7 +439,7 @@ function readPayload(reader: NbtReader, tagId: number, pointer: string, measureO
         }
         const childName = reader.readString();
         const start = reader.offset;
-        const child = readPayload(reader, childType, `${pointer}/value/${childName}`, measureOnly || reader.isDiscarded(start));
+        const child = readPayload(reader, childType, `${pointer}/value/${escapePointerToken(childName)}`, measureOnly || reader.isDiscarded(start));
         if (measureOnly && typeof child === "number") {
           sizes ??= new Map();
           const previous = sizes.get(childName);
@@ -520,7 +525,7 @@ function writePayload(writer: NbtWriter, node: NbtNode, pointer: string): void {
       writer.writeInt8Array(node.value);
       return;
     case "string":
-      writer.writeString(node.value);
+      writer.writeString(node.value, `${pointer}/value`);
       return;
     case "list":
       writer.writeUInt8(TAG_ID_BY_NAME[node.elementType]);
@@ -532,8 +537,9 @@ function writePayload(writer: NbtWriter, node: NbtNode, pointer: string): void {
     case "compound":
       for (const [name, child] of Object.entries(node.value)) {
         writer.writeUInt8(TAG_ID_BY_NAME[child.type]);
-        writer.writeString(name);
-        writePayload(writer, child, `${pointer}/value/${name}`);
+        // Report the container for an oversized key, without echoing that key.
+        writer.writeString(name, `${pointer}/value`);
+        writePayload(writer, child, `${pointer}/value/${escapePointerToken(name)}`);
       }
       writer.writeUInt8(TAG_ID_BY_NAME.end);
       return;
@@ -558,7 +564,7 @@ export function decodeJavaNbt(buffer: Buffer, budget?: DecodeBudget): TypedNbtDo
     const reader = new NbtReader(buffer);
     const rootTagId = reader.readUInt8();
     if (rootTagId === TAG_ID_BY_NAME.end) {
-      throw parseError("Root NBT tag cannot be TAG_End.");
+      throw parseError("Root NBT tag cannot be TAG_End.", { offset: 0 });
     }
 
     const rootName = reader.readString();
@@ -568,7 +574,7 @@ export function decodeJavaNbt(buffer: Buffer, budget?: DecodeBudget): TypedNbtDo
       const value = readPayload(reader, rootTagId, "/root", measure);
       if (reader.remainingBytes() > 0) {
         throw parseError("Trailing bytes remain after decoding NBT payload.", {
-          trailingBytes: reader.remainingBytes()
+          trailingBytes: reader.remainingBytes(), offset: reader.offset
         });
       }
       return value;
@@ -593,14 +599,7 @@ export function decodeJavaNbt(buffer: Buffer, budget?: DecodeBudget): TypedNbtDo
         throw error;
       }
     }
-    // Unlike every other parseError() call site in this module, nothing here
-    // has an offset to report - do not inherit PARSE_NEXT_ACTION's "at the
-    // reported offset" promise.
-    throw parseError("Failed to decode Java NBT payload.", {
-      nextAction:
-        "The payload is not a well-formed Java NBT stream. Check that nbtBase64 holds the whole " +
-        'file and that compression matches how it was written (use compression "auto" to detect gzip).'
-    });
+    throw parseError("Failed to decode Java NBT payload.");
   }
 }
 
@@ -609,7 +608,7 @@ export function encodeJavaNbt(document: TypedNbtDocument): Buffer {
   try {
     const writer = new NbtWriter();
     writer.writeUInt8(TAG_ID_BY_NAME[document.root.type]);
-    writer.writeString(document.rootName);
+    writer.writeString(document.rootName, "/rootName");
     writePayload(writer, document.root, "/root");
     return writer.toBuffer();
   } catch (error) {
