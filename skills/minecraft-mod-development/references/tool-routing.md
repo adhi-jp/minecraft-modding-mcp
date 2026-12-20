@@ -166,10 +166,9 @@ are in `references/failure-handling.md`.
   treating such a miss as absence, search the whole identifier or set
   `queryMode: "literal"`, which checks every file for the substring.
   `queryMode: "token"` with `match: "regex"` is rejected.
-- `status: "partial"` means the search was cut short: `limitedBy:
-  "candidateWindow"` (the index read only its window of candidates) or
-  `"scanBudget"` (a scan stopped at its byte budget). The warning says how to
-  narrow it; do not read a partial page as complete.
+- Indexed searches check every candidate in scope before ranking a page.
+  A scan that reaches its byte budget reports `status: "partial"` and
+  `limitedBy: "scanBudget"`. Use the warning to narrow the scope and retry.
 - A text hit's `matchCount` counts its matching lines; `matches[]` lists the
   first `matchesPerFile` (default 5, up to 50), and a shorter list is reported
   in `meta.truncation` as `hits[].matches`.

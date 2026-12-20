@@ -28,6 +28,8 @@ export async function createJar(
   for (const [rawName, rawContent] of Object.entries(entries)) {
     const entryName = rawName.replaceAll("\\", "/");
     const nameBuffer = Buffer.from(entryName, "utf8");
+    // ZIP readers otherwise interpret non-ASCII file names as CP437.
+    const flags = nameBuffer.length === entryName.length ? 0 : 0x0800;
     const contentBuffer =
       typeof rawContent === "string" ? Buffer.from(rawContent, "utf8") : rawContent;
     const checksum = crc32(contentBuffer);
@@ -35,7 +37,7 @@ export async function createJar(
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
-    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(flags, 6);
     localHeader.writeUInt16LE(0, 8);
     localHeader.writeUInt16LE(0, 10);
     localHeader.writeUInt16LE(0, 12);
@@ -52,7 +54,7 @@ export async function createJar(
     centralHeader.writeUInt32LE(0x02014b50, 0);
     centralHeader.writeUInt16LE(20, 4);
     centralHeader.writeUInt16LE(20, 6);
-    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(flags, 8);
     centralHeader.writeUInt16LE(0, 10);
     centralHeader.writeUInt16LE(0, 12);
     centralHeader.writeUInt16LE(0, 14);

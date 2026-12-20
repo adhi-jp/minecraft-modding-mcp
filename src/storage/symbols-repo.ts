@@ -156,12 +156,15 @@ export class SymbolsRepo {
   }
 
   /**
-   * Streams candidates in the same order as findScopedSymbols. The caller
-   * applies the limit after verifying an exact path filter. Consume
+   * Streams in findScopedSymbols order by default. A caller that ranks the
+   * results itself can skip the sort so SQLite can use a path filter
+   * without first collecting every matching symbol name. Consume
    * synchronously without executing other statements on this connection.
    */
-  *iterateScopedSymbols(options: Omit<FindScopedSymbolsOptions, "limit">): IterableIterator<SymbolRow> {
-    const selection = this.prepareScopedSymbols(options, false);
+  *iterateScopedSymbols(
+    options: Omit<FindScopedSymbolsOptions, "limit"> & { orderByName?: boolean }
+  ): IterableIterator<SymbolRow> {
+    const selection = this.prepareScopedSymbols(options, false, options.orderByName);
     if (!selection) {
       return;
     }
@@ -171,7 +174,7 @@ export class SymbolsRepo {
     }
   }
 
-  private prepareScopedSymbols(options: FindScopedSymbolsOptions, useLimit: boolean) {
+  private prepareScopedSymbols(options: FindScopedSymbolsOptions, useLimit: boolean, orderByName = true) {
     const normalizedQuery = options.query.trim();
     if (!normalizedQuery) {
       return undefined;
@@ -249,7 +252,7 @@ export class SymbolsRepo {
       FROM symbols
       WHERE artifact_id = ?
       ${where.length > 0 ? `AND ${where.join("\n      AND ")}` : ""}
-      ORDER BY symbol_name ASC, file_path ASC, line ASC
+      ${orderByName ? "ORDER BY symbol_name ASC, file_path ASC, line ASC" : ""}
       ${useLimit ? "LIMIT ?" : ""}
     `;
     return { statement: this.prepareCached(sql), params };

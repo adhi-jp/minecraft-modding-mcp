@@ -28,17 +28,7 @@ import { getIndexedArtifact } from "./indexer.js";
 type SearchIntent = "symbol" | "text" | "path";
 type SearchMatch = "exact" | "prefix" | "contains" | "regex";
 
-interface IndexedSymbolHit {
-  symbol: {
-    filePath: string;
-    symbolKind: string;
-    symbolName: string;
-    qualifiedName: string | undefined;
-    line: number;
-  };
-  score: number;
-  matchIndex: number;
-}
+type KindedSymbol = SymbolRow & { symbolKind: SymbolKind };
 
 const SYMBOL_KINDS: SymbolKind[] = ["class", "interface", "enum", "record", "method", "field"];
 export const MAX_REGEX_QUERY_LENGTH = 200;
@@ -346,14 +336,19 @@ function globToSqlLike(pattern: string): string {
 }
 
 /**
- * The LIKE filter of a symbol candidate query for a glob without `**`.
- * For alternation and for a budgeted literal glob, use only the literal
- * prefix, a superset of the selected paths that SQLite can test without
- * backtracking over the glob's wildcards.
+ * The LIKE filter of a symbol candidate query.
+ * For alternation and budgeted globs, use only the literal prefix so
+ * SQLite cannot backtrack over a complex wildcard pattern. A recursive
+ * directory can match zero directories, so its slash must be optional
+ * in the SQL prefilter too. The exact glob still runs in JavaScript.
  */
 function symbolFilePathLike(glob: string, alternation: boolean, prefixOnly: boolean): string | undefined {
   if (!alternation && !prefixOnly) {
-    return globToSqlLike(glob);
+    const pattern = glob.replaceAll("**/", "*");
+    // After optional directories are collapsed, two question marks separated
+    // only by stars can match one supplementary character in JS. Two LIKE
+    // underscores would require two whole characters.
+    if (!/\?\**\?/.test(pattern)) return globToSqlLike(pattern);
   }
   const prefix = globLiteralPrefix(glob, alternation);
   return prefix ? `${globToSqlLike(prefix)}%` : undefined;
@@ -973,8 +968,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     // the hit, so the returned page's enclosing declarations need no second read.
     const hitContents = new WeakMap<SearchSourceHit, string>();
     const recordHit = (hit: SearchSourceHit, content?: string): void => {
-      accumulator.add(hit);
-      if (content !== undefined) {
+      if (accumulator.add(hit) && content !== undefined) {
         hitContents.set(hit, content);
       }
     };
@@ -982,7 +976,6 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       searchWarnings.push(warning);
     };
     const tokenOnlyTextIntent = intent === "text" && queryMode === "token";
-    let indexedWindowFull = false;
     const runFullScan = (): void => {
       if (intent === "path") {
         searchPathIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit);
@@ -993,7 +986,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     if (scopeMatchesNoPath) {
       // Skipped: the page stays empty and records no search-path metrics.
     } else if (intent === "symbol") {
-      indexedWindowFull = searchSymbolIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit);
+      searchSymbolIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit);
     } else if (queryMode === "literal" && intent === "text") {
       svc.metrics.recordSearchFallback();
       searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit, recordWarning);
@@ -1011,15 +1004,13 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       try {
         if (intent === "path") {
           const outcome = searchPathIntentIndexed(svc, artifact.artifactId, query, match, searchScope, recordHit);
-          indexedWindowFull = outcome.windowFull;
           if (outcome.containedButNoneStarted) {
             searchWarnings.push(pathPrefixMissWarning(query));
           }
         } else {
           const outcome = searchTextIntentIndexed(svc, artifact.artifactId, query, match, searchScope, recordHit);
-          indexedWindowFull = outcome.windowFull;
           // A shell's index is empty, and its own warning already says why.
-          if (!outcome.windowFull && outcome.noCandidateInScope && queryMode === "auto" && !isShellJar) {
+          if (outcome.noCandidateInScope && queryMode === "auto" && !isShellJar) {
             searchWarnings.push(noTokenMatchWarning(query));
           }
         }
@@ -1095,15 +1086,6 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     if (input.classNameForm === "binary") {
       nameDeclaringClasses(svc, artifact.artifactId, page);
     }
-    // The cut is reported on the window's last page: the one without a next
-    // cursor, whether or not the window's hits filled it.
-    if (indexedWindowFull && !finalizedHits.nextCursorHit) {
-      searchWarnings.push(
-        intent === "symbol"
-          ? indexedSymbolWindowWarning(indexedCandidateLimit(svc))
-          : indexedCandidateWindowWarning(intent, indexedCandidateLimitForMatch(svc, match))
-      );
-    }
     svc.metrics.recordSearchRowsReturned(page.length);
     const nextCursor = finalizedHits.nextCursorHit
       ? encodeSearchCursor(finalizedHits.nextCursorHit, cursorContext)
@@ -1134,11 +1116,6 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
   }
 }
 
-/**
- * Runs a symbol search. Returns true when the indexed lookup read only its
- * candidate window while more symbols matched in the index, so the hits may
- * be incomplete.
- */
 function searchSymbolIntent(
   svc: SourceService,
   artifactId: string,
@@ -1147,24 +1124,21 @@ function searchSymbolIntent(
   scope: ResolvedScope | undefined,
   regex: CallerRegex | undefined,
   onHit: (hit: SearchSourceHit) => void
-): boolean {
-  const { hits: matchedSymbols, windowFull } = findSymbolHits(svc, artifactId, query, match, scope, regex);
-
-  for (const item of matchedSymbols) {
+): void {
+  findSymbolHits(svc, artifactId, query, match, scope, regex, (symbol, index) => {
     onHit({
-      filePath: item.symbol.filePath,
-      score: item.score,
+      filePath: symbol.filePath,
+      score: scoreSymbolMatch(match, index, symbol.symbolKind),
       matchedIn: "symbol",
       reasonCodes: [`symbol_${match}`],
       symbol: {
-        symbolKind: item.symbol.symbolKind as SymbolKind,
-        symbolName: item.symbol.symbolName,
-        qualifiedName: item.symbol.qualifiedName,
-        line: item.symbol.line
+        symbolKind: symbol.symbolKind,
+        symbolName: symbol.symbolName,
+        qualifiedName: symbol.qualifiedName,
+        line: symbol.line
       }
     });
-  }
-  return windowFull;
+  });
 }
 
 /** Finish processing each batch before allocating the next one, preserving candidate order. */
@@ -1186,6 +1160,47 @@ function forEachContentBatch(
   }
 }
 
+/**
+ * SQL token matches, LIKE and index rank do not establish a hit or its
+ * final score. Verify every candidate before the page accumulator chooses
+ * a page. Only paths in the current batch and the surviving hits stay live.
+ */
+function forEachIndexedPathBatch(
+  svc: SourceService,
+  artifactId: string,
+  mode: "text" | "path",
+  query: string,
+  match: SearchMatch,
+  scope: ResolvedScope | undefined,
+  visit: (paths: string[]) => void
+): void {
+  const candidates = svc.filesRepo.iterateFileCandidatePaths(artifactId, {
+    query, match, mode, pathPrefix: indexedScopePathPrefix(scope)
+  });
+  const glob = scopePathGlob(scope);
+  const flush = (paths: string[]) => {
+    const inScope = isBudgeted(glob)
+      ? budgetedScopeTest(paths, scope?.packagePrefix, glob)
+      : directScopeTest(scope?.packagePrefix, glob);
+    const selected = paths.filter(inScope);
+    if (selected.length > 0) visit(selected);
+  };
+  svc.metrics.recordSearchDbRoundtrip();
+  let scanned = 0;
+  let batch: string[] = [];
+  for (const filePath of candidates) {
+    scanned += 1;
+    batch.push(filePath);
+    if (batch.length === 1000) {
+      flush(batch);
+      batch = [];
+    }
+  }
+  if (batch.length > 0) flush(batch);
+  svc.metrics.recordSearchRowsScanned(scanned);
+  if (scanned === 0) svc.metrics.recordSearchIndexedZeroShortcircuit();
+}
+
 function searchTextIntentIndexed(
   svc: SourceService,
   artifactId: string,
@@ -1193,48 +1208,37 @@ function searchTextIntentIndexed(
   match: SearchMatch,
   scope: ResolvedScope | undefined,
   onHit: (hit: SearchSourceHit, content: string) => void
-): { windowFull: boolean; noCandidateInScope: boolean } {
-  const candidateLimit = indexedCandidateLimitForMatch(svc, match);
-  const pathPrefix = indexedScopePathPrefix(scope);
-  const indexed = svc.filesRepo.searchFileCandidates(artifactId, {
-    query,
-    match,
-    limit: candidateLimit,
-    mode: "text",
-    ...(pathPrefix ? { pathPrefix } : {})
-  });
-  svc.metrics.recordSearchDbRoundtrip(indexed.dbRoundtrips);
-  svc.metrics.recordSearchRowsScanned(indexed.scannedRows);
+): { noCandidateInScope: boolean } {
+  const verify = ({ filePath, content }: { filePath: string; content: string }): void => {
+    const { index, offset } = firstContentMatch(content, query, match);
+    if (index < 0) return;
+    onHit({
+      filePath,
+      score: scoreTextMatch(match, index),
+      matchedIn: "content",
+      reasonCodes: ["content_match", `text_${match}`, "indexed"],
+      ...contentMatchLocation(content, offset)
+    }, content);
+  };
 
-  if (indexed.items.length === 0) {
-    svc.metrics.recordSearchIndexedZeroShortcircuit();
-    return { windowFull: false, noCandidateInScope: true };
+  if (!scope?.packagePrefix && !scope?.fileGlob) {
+    let scanned = 0;
+    svc.metrics.recordSearchDbRoundtrip();
+    for (const row of svc.filesRepo.iterateTextCandidateContents(artifactId, query, match)) {
+      scanned++;
+      verify(row);
+    }
+    svc.metrics.recordSearchRowsScanned(scanned);
+    if (!scanned) svc.metrics.recordSearchIndexedZeroShortcircuit();
+    return { noCandidateInScope: scanned === 0 };
   }
 
-  const globFilter = scopePathGlob(scope);
-  const prefixedPaths = indexed.items
-    .filter((candidate) => candidate.matchedIn !== "path")
-    .map((candidate) => candidate.filePath)
-    .filter((filePath) => checkPackagePrefix(filePath, scope?.packagePrefix));
-  const candidatePaths = prefixedPaths.filter(isBudgeted(globFilter)
-    ? budgetedScopeTest(prefixedPaths, undefined, globFilter)
-    : (filePath) => !globFilter || globFilter.regex.test(filePath));
-
-  forEachContentBatch(svc, artifactId, candidatePaths, (rows) => {
-    for (const candidate of rows) {
-      const { index, offset } = firstContentMatch(candidate.content, query, match);
-      if (index < 0) continue;
-      onHit({
-        filePath: candidate.filePath,
-        score: scoreTextMatch(match, index),
-        matchedIn: "content",
-        reasonCodes: ["content_match", `text_${match}`, "indexed"],
-        ...contentMatchLocation(candidate.content, offset)
-      }, candidate.content);
-    }
+  let noCandidateInScope = true;
+  forEachIndexedPathBatch(svc, artifactId, "text", query, match, scope, (paths) => {
+    noCandidateInScope = false;
+    forEachContentBatch(svc, artifactId, paths, (rows) => rows.forEach(verify));
   });
-  // The candidates do not depend on the caller's cursor, so neither does this answer.
-  return { windowFull: isCandidateWindowFull(indexed), noCandidateInScope: candidatePaths.length === 0 };
+  return { noCandidateInScope };
 }
 
 function searchPathIntentIndexed(
@@ -1244,66 +1248,26 @@ function searchPathIntentIndexed(
   match: SearchMatch,
   scope: ResolvedScope | undefined,
   onHit: (hit: SearchSourceHit) => void
-): { windowFull: boolean; containedButNoneStarted: boolean } {
-  const candidateLimit = indexedCandidateLimitForMatch(svc, match);
-  const pathPrefix = indexedScopePathPrefix(scope);
-  const indexed = svc.filesRepo.searchFileCandidates(artifactId, {
-    query,
-    limit: candidateLimit,
-    mode: "path",
-    ...(pathPrefix ? { pathPrefix } : {})
+): { containedButNoneStarted: boolean } {
+  let contained = false;
+  let matched = false;
+  forEachIndexedPathBatch(svc, artifactId, "path", query, match, scope, (paths) => {
+    for (const filePath of paths) {
+      const index = findMatchIndex(filePath, query, match);
+      if (index < 0) {
+        if (match === "prefix" && !contained && !matched) contained = findMatchIndex(filePath, query, "contains") >= 0;
+        continue;
+      }
+      matched = true;
+      onHit({
+        filePath,
+        score: scorePathMatch(match, index),
+        matchedIn: "path",
+        reasonCodes: ["path_match", `path_${match}`, "indexed"]
+      });
+    }
   });
-  svc.metrics.recordSearchDbRoundtrip(indexed.dbRoundtrips);
-  svc.metrics.recordSearchRowsScanned(indexed.scannedRows);
-
-  if (indexed.items.length === 0) {
-    svc.metrics.recordSearchIndexedZeroShortcircuit();
-    return { windowFull: false, containedButNoneStarted: false };
-  }
-
-  const globFilter = scopePathGlob(scope);
-  const candidateRows: Array<{ filePath: string; pathIndex: number }> = [];
-  const inScope = isBudgeted(globFilter)
-    ? budgetedScopeTest(
-        indexed.items.filter((candidate) => candidate.matchedIn !== "content").map((candidate) => candidate.filePath),
-        scope?.packagePrefix,
-        globFilter
-      )
-    : directScopeTest(scope?.packagePrefix, globFilter);
-
-  for (const candidate of indexed.items) {
-    if (candidate.matchedIn === "content") {
-      continue;
-    }
-
-    if (!inScope(candidate.filePath)) {
-      continue;
-    }
-
-    const pathIndex = findMatchIndex(candidate.filePath, query, match);
-    if (pathIndex < 0) {
-      continue;
-    }
-
-    candidateRows.push({
-      filePath: candidate.filePath,
-      pathIndex
-    });
-  }
-  for (const candidate of candidateRows) {
-    onHit({
-      filePath: candidate.filePath,
-      score: scorePathMatch(match, candidate.pathIndex),
-      matchedIn: "path",
-      reasonCodes: ["path_match", `path_${match}`, "indexed"]
-    });
-  }
-  // Only an empty prefix search reads the examined candidates again.
-  const containedButNoneStarted = match === "prefix" && candidateRows.length === 0
-    && indexed.items.some((candidate) => candidate.matchedIn !== "content"
-      && inScope(candidate.filePath)
-      && findMatchIndex(candidate.filePath, query, "contains") >= 0);
-  return { windowFull: isCandidateWindowFull(indexed), containedButNoneStarted };
+  return { containedButNoneStarted: contained && !matched };
 }
 
 /** Line number and surrounding lines of the match at `contentIndex`, as search-mod-source reports them. */
@@ -1405,22 +1369,6 @@ function applyMatchingLines(
   }
 }
 
-/**
- * True when the index held more candidates than the window it returned: the
- * repository reports that with a continuation cursor, which the single-window
- * indexed search never follows.
- */
-function isCandidateWindowFull(indexed: { nextCursor?: string }): boolean {
-  return indexed.nextCursor !== undefined;
-}
-
-function indexedCandidateWindowWarning(intent: SearchIntent, candidateLimit: number): string {
-  const fullScan = intent === "text"
-    ? 'queryMode="literal" for a full substring scan'
-    : 'match="regex" for a full path scan';
-  return `indexed ${intent} search examined only its candidate window (the first ${candidateLimit} index candidates) and more matched the index, so results may be incomplete. Use ${fullScan}, or narrow the scope with packagePrefix or a fileGlob that starts with a literal directory.`;
-}
-
 function noTokenMatchWarning(query: string): string {
   return `indexed text search: no file in the searched scope has index tokens matching "${query}". A possible cause: the index compares each query word with whole tokens, the last word with the start of a token when match is "prefix", and an identifier such as removeBarriers is one token, so a word that starts inside an identifier is not found this way. queryMode: "literal" scans file text for the query as a substring.`;
 }
@@ -1468,10 +1416,6 @@ function isResourceShapedGlob(glob: string): boolean {
     return true;
   }
   return (segments[0] === "assets" || segments[0] === "data") && !/\.java$/i.test(lastSegment);
-}
-
-function indexedSymbolWindowWarning(candidateLimit: number): string {
-  return `indexed symbol search examined only its candidate window (the first ${candidateLimit} matching symbols by name) and more matched the index, so results may be incomplete. Use a longer query, narrow the scope with packagePrefix, symbolKind or fileGlob, or use match="regex" for a full symbol scan.`;
 }
 
 export const TOKEN_INDEX_DISABLED = "Token search did not run because indexed search is disabled. Use queryMode=\"literal\" to scan for the text.";
@@ -1560,7 +1504,7 @@ function searchTextIntent(
   // miss because of Unicode case folding or a NUL. JavaScript verifies both
   // the scope and the substring.
   if (match !== "regex" && isAsciiNeedle(query)) {
-    const candidateLimit = indexedCandidateLimitForMatch(svc, match);
+    const candidateLimit = likePrefilterLimit(svc, match);
     const candidates = svc.filesRepo.searchContentLikeCandidatePaths(
       artifactId,
       query,
@@ -1667,120 +1611,29 @@ function searchPathIntent(
   }
 }
 
-/**
- * Keeps the first in-scope symbol candidates in index order. SQLite reads
- * names and paths between budget runs. Leaving the loop closes its iterator.
- */
-function collectScopedSymbolCandidates(
-  candidates: Iterable<SymbolRow>,
-  glob: Required<PathGlob>,
-  limit: number
-): { items: SymbolRow[]; rowsScanned: number } {
-  const items: SymbolRow[] = [];
-  const batchSize = Math.min(SYMBOL_REGEX_BATCH_SIZE, limit);
-  let rowsScanned = 0;
-  let batch: SymbolRow[] = [];
-  const filterBatch = (): void => {
-    glob.budget.run(() => {
-      for (const symbol of batch) {
-        if (glob.regex.test(symbol.filePath)) {
-          items.push(symbol);
-          if (items.length === limit) {
-            break;
-          }
-        }
-      }
-    });
-    batch = [];
-  };
-
-  for (const symbol of candidates) {
-    rowsScanned += 1;
-    batch.push(symbol);
-    if (batch.length === batchSize) {
-      filterBatch();
-      if (items.length === limit) {
-        break;
-      }
-    }
-  }
-  if (batch.length > 0) {
-    filterBatch();
-  }
-  return { items, rowsScanned };
-}
-
 function findSymbolHits(
   svc: SourceService,
   artifactId: string,
   query: string,
   match: SearchMatch,
   scope: ResolvedScope | undefined,
-  regex: CallerRegex | undefined
-): { hits: IndexedSymbolHit[]; windowFull: boolean } {
-  if (match !== "regex") {
-    const globFilter = scopePathGlob(scope);
-    const sqlGlob = scope?.fileGlob && !scope.fileGlob.includes("**")
-      ? normalizePathStyle(scope.fileGlob)
-      : undefined;
-    const alternation = scope?.fileGlobAlternation === true;
-    // The literal pattern would have narrowed the SQL window. Once SQLite
-    // uses only its prefix, count candidates after the exact glob test.
-    const streamedGlob = sqlGlob !== undefined && !alternation && isBudgeted(globFilter) ? globFilter : undefined;
-    const filePathLike = sqlGlob === undefined
-      ? undefined
-      : symbolFilePathLike(sqlGlob, alternation, streamedGlob !== undefined);
-    const candidateLimit = indexedCandidateLimit(svc);
-    const options = {
-      artifactId,
-      query,
-      match,
-      symbolKind: scope?.symbolKind,
-      packagePrefix: scope?.packagePrefix,
-      filePathLike
-    };
-    // One row past the window tells a full window from an exhausted index.
-    const scoped: { items: SymbolRow[]; rowsScanned?: number } = streamedGlob
-      ? collectScopedSymbolCandidates(svc.symbolsRepo.iterateScopedSymbols(options), streamedGlob, candidateLimit + 1)
-      : svc.symbolsRepo.findScopedSymbols({ ...options, limit: candidateLimit + 1 });
-    const windowFull = scoped.items.length > candidateLimit;
-    const candidates = windowFull ? scoped.items.slice(0, candidateLimit) : scoped.items;
-    svc.metrics.recordSearchDbRoundtrip();
-    svc.metrics.recordSearchRowsScanned(scoped.rowsScanned ?? candidates.length);
-
-    const uncheckedGlob = streamedGlob ? undefined : globFilter;
-    const passesGlob = isBudgeted(uncheckedGlob)
-      ? budgetedScopeTest(candidates.map((symbol) => symbol.filePath), undefined, uncheckedGlob)
-      : (filePath: string) => !uncheckedGlob || uncheckedGlob.regex.test(filePath);
-    const result: IndexedSymbolHit[] = [];
-    for (const symbol of candidates) {
-      if (uncheckedGlob && !passesGlob(symbol.filePath)) {
-        continue;
-      }
-      if (!isSymbolKind(symbol.symbolKind)) {
-        continue;
-      }
-      const index = findMatchIndex(symbol.symbolName, query, match);
-      if (index < 0) {
-        continue;
-      }
-      result.push({
-        symbol,
-        score: scoreSymbolMatch(match, index, symbol.symbolKind),
-        matchIndex: index
+  regex: CallerRegex | undefined,
+  emit: (symbol: KindedSymbol, index: number) => void
+): void {
+  const glob = scopePathGlob(scope);
+  const filePathLike = match !== "regex" && scope?.fileGlob
+    ? symbolFilePathLike(normalizePathStyle(scope.fileGlob), scope.fileGlobAlternation === true, isBudgeted(glob))
+    : undefined;
+  // LIKE is only a prefilter. For example its % can cross directories
+  // where a single * cannot. Verify the exact glob in both search paths.
+  const candidates = match === "regex"
+    ? svc.symbolsRepo.iterateSymbolsForArtifact(artifactId, scope?.symbolKind)
+    : svc.symbolsRepo.iterateScopedSymbols({
+        artifactId, query, match, symbolKind: scope?.symbolKind, packagePrefix: scope?.packagePrefix,
+        filePathLike, orderByName: filePathLike === undefined
       });
-    }
-    return { hits: result, windowFull };
-  }
-
-  // Stream rows instead of materializing every symbol: regex scans on large
-  // artifacts only keep matching rows in memory this way.
-  const candidates = svc.symbolsRepo.iterateSymbolsForArtifact(artifactId, scope?.symbolKind);
   svc.metrics.recordSearchDbRoundtrip();
   let rowsScanned = 0;
-  const result: IndexedSymbolHit[] = [];
-  const glob = scopePathGlob(scope);
-  type KindedSymbol = IndexedSymbolHit["symbol"] & { symbolKind: SymbolKind };
   let batch: KindedSymbol[] = [];
   // Under a complex reading, rows whose file path the glob has yet to test,
   // buffered outside any budget and tested SYMBOL_REGEX_BATCH_SIZE at a time.
@@ -1793,14 +1646,7 @@ function findSymbolHits(
     );
     batch.forEach((symbol, row) => {
       const index = indices[row]!;
-      if (index < 0) {
-        return;
-      }
-      result.push({
-        symbol,
-        score: scoreSymbolMatch(match, index, symbol.symbolKind),
-        matchIndex: index
-      });
+      if (index >= 0) emit(symbol, index);
     });
     batch = [];
   };
@@ -1823,7 +1669,8 @@ function findSymbolHits(
 
   for (const symbol of candidates) {
     rowsScanned += 1;
-    if (!checkPackagePrefix(symbol.filePath, scope?.packagePrefix)) {
+    // The indexed lookup already applied packagePrefix using SQLite LIKE.
+    if (match === "regex" && !checkPackagePrefix(symbol.filePath, scope?.packagePrefix)) {
       continue;
     }
 
@@ -1854,16 +1701,10 @@ function findSymbolHits(
     matchBatch();
   }
   svc.metrics.recordSearchRowsScanned(rowsScanned);
-
-  return { hits: result, windowFull: false };
 }
 
-function indexedCandidateLimit(svc: SourceService): number {
-  return Math.min(Math.max(svc.config.maxSearchHits * 5, 500), 5000);
-}
-
-function indexedCandidateLimitForMatch(svc: SourceService, match: SearchMatch): number {
-  const base = indexedCandidateLimit(svc);
+function likePrefilterLimit(svc: SourceService, match: SearchMatch): number {
+  const base = Math.min(Math.max(svc.config.maxSearchHits * 5, 500), 5000);
   if (match === "exact" || match === "prefix") {
     // Exact/prefix matches are more selective — fewer candidates needed
     return Math.min(base, 500);

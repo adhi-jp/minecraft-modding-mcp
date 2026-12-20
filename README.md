@@ -269,6 +269,8 @@ When a fully qualified class name matches an indexed file path, `source-read` an
 
 To read a resource such as `fabric.mod.json` directly from a binary JAR, use `file-read` with a `jar` target. You can reuse the artifact ID for Java source later.
 
+`source-search` checks all indexed candidates in scope before choosing a page. For a common word, narrow the files with `packagePrefix` or `fileGlob` to reduce the work on each page. A scan that reaches its byte budget returns `status: "partial"`.
+
 For a local binary JAR, `source-search` and `mod-search` can reuse the same decompilation if the JAR's contents are unchanged and no remapping is needed. In `mod-search`, use `content` for a Java record header. Field and method searches recognize names after type annotations.
 
 A `dependency` target without an explicit version rechecks the files used to infer the version, including the project's `gradle.properties`. Resolve the target again after changing versions to obtain the new artifact ID.

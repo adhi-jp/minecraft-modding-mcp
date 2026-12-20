@@ -11,10 +11,8 @@ import {
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { withTempDir } from "../helpers/temp-dir.ts";
 
-// Indexed text/path search reads one bounded candidate window (500 rows for
-// exact/prefix, 1000 for contains at maxSearchHits=200). The scope fixture puts
-// more out-of-scope candidates than either window ahead of the in-scope files,
-// so an in-scope hit is only reachable when the scope narrows the window itself.
+// Both name and content candidates outside the scope precede the target,
+// including more than one batch of paths.
 const OUT_OF_SCOPE_COUNT = 1_040;
 const SCOPED_PAGE_COUNT = 30;
 const FILLER = Array.from({ length: 40 }, (_, index) => `  int filler${index} = ${index};`);
@@ -76,6 +74,8 @@ const scopeCases: Array<{
   scope: { packagePrefix?: string; fileGlob?: string };
   expected: string[];
 }> = [
+  { name: "recursive fileGlob without a directory prefix", scope: { fileGlob: "**/*Target.java" }, expected: [TARGET] },
+  { name: "brace alternatives without a shared prefix", scope: { fileGlob: "{zzz/scope,missing}/*.java" }, expected: [TARGET] },
   { name: "packagePrefix", scope: { packagePrefix: "zzz.scope" }, expected: [TARGET] },
   {
     name: "packagePrefix with a literal underscore",
@@ -105,7 +105,6 @@ test("SourceService indexed search finds a scoped match behind >500 out-of-scope
           artifactId: resolved.artifactId,
           query: intent === "text" ? "scopedneedle" : "ScopedNeedle",
           intent,
-          // prefix keeps the text window at 500; contains opens the path window to 1000.
           match: intent === "text" ? "prefix" : "contains",
           scope: testCase.scope,
           limit: 20
@@ -248,10 +247,8 @@ test("SourceService scoped indexed search pages through every in-scope hit exact
   }
 });
 
-// A common token matched by 700 of 3000 files spans more than one candidate
-// window and more than one BM25 score band, so the page depends on exactly
-// which candidates the window selects. Expectations are the output of the
-// release search code on this fixture; an unscoped query must keep them.
+// The 700 matches crossed the old text window but fit the old contains
+// path window. Only the text page should change when all hits are ranked.
 function buildCommonTokenEntries(): Record<string, string> {
   const entries: Record<string, string> = {};
   for (let i = 0; i < 700; i += 1) {
@@ -267,7 +264,7 @@ function buildCommonTokenEntries(): Record<string, string> {
   return entries;
 }
 
-test("SourceService unscoped indexed search keeps its page-one candidates and order", async (t) => {
+test("unscoped search scores all verified hits and keeps the order and cursor of a search that already fit", async (t) => {
   const { service, resolved } = await createResolvedSearchFixture({
     rootPrefix: "service-indexed-page-one-",
     jarBaseName: "server-indexed-page-one",
@@ -289,10 +286,15 @@ test("SourceService unscoped indexed search keeps its page-one candidates and or
         "333 u/p1/F0046.java", "333 u/p1/F0253.java", "333 u/p1/F0460.java", "333 u/p1/F0667.java",
         "333 u/p2/F0092.java", "333 u/p2/F0299.java", "333 u/p2/F0506.java", "333 u/p3/F0138.java",
         "333 u/p3/F0345.java", "333 u/p3/F0552.java", "333 u/p4/F0184.java", "333 u/p4/F0391.java",
-        "333 u/p4/F0598.java", "333 u/p5/F0023.java", "333 u/p5/F0437.java", "333 u/p5/F0644.java"
+        "333 u/p4/F0598.java", "333 u/p5/F0023.java", "333 u/p5/F0230.java", "333 u/p5/F0437.java"
       ]
     );
     assert.ok(result.nextCursor);
+    // Every occurrence of this exact token is also a literal substring.
+    const literal = await service.searchClassSource({
+      artifactId: resolved.artifactId, query: "commontok", intent: "text", queryMode: "literal", limit: 20
+    });
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), literal.hits.map((hit) => hit.filePath));
   });
 
   await t.test("path intent", async () => {
@@ -313,7 +315,14 @@ test("SourceService unscoped indexed search keeps its page-one candidates and or
         "305 u/p0/F0144.java", "305 u/p0/F0153.java", "305 u/p0/F0162.java", "305 u/p0/F0171.java"
       ]
     );
-    assert.ok(result.nextCursor);
+    const cursor = JSON.parse(Buffer.from(result.nextCursor!, "base64").toString());
+    assert.deepEqual(cursor, {
+      score: 305, filePath: "u/p0/F0171.java", symbolName: "", line: 0,
+      contextKey: JSON.stringify({
+        artifactId: resolved.artifactId, query: "F0", intent: "path", match: "contains", queryMode: "auto",
+        packagePrefix: "", fileGlob: "", symbolKind: ""
+      })
+    });
   });
 });
 
@@ -342,56 +351,46 @@ function getWindowFixture(): Promise<SearchFixture> {
   return windowFixturePromise;
 }
 
-const WINDOW_WARNING_RE = /candidate window/;
-
-test("SourceService indexed search warns when a short page comes from a full candidate window", async (t) => {
+test("indexed phrase and path-prefix search verify candidates past 600 false positives", async () => {
   const { service, resolved } = await getWindowFixture();
-
-  await t.test("text intent", async () => {
-    const result = await service.searchClassSource({
-      artifactId: resolved.artifactId,
-      query: "windowhead windowtail",
-      intent: "text",
-      limit: 20
-    });
-    assert.deepEqual(result.hits, []);
-    const warning = result.warnings?.find((entry) => WINDOW_WARNING_RE.test(entry));
-    assert.ok(warning, `expected a candidate-window warning, got ${JSON.stringify(result.warnings)}`);
-    assert.match(warning, /incomplete/);
-    assert.match(warning, /queryMode="literal"/);
-    assert.match(warning, /packagePrefix/);
-
-    const literal = await service.searchClassSource({
-      artifactId: resolved.artifactId,
-      query: "windowhead windowtail",
-      intent: "text",
-      queryMode: "literal",
-      limit: 20
-    });
-    assert.deepEqual(literal.hits.map((hit) => hit.filePath), ["zzz/WindowTarget.java"]);
-    assert.equal(literal.warnings, undefined);
-  });
-
-  await t.test("path intent", async () => {
-    const result = await service.searchClassSource({
-      artifactId: resolved.artifactId,
-      query: "zzz",
-      intent: "path",
-      match: "prefix",
-      limit: 20
-    });
-    assert.deepEqual(result.hits, []);
-    const warning = result.warnings?.find((entry) => WINDOW_WARNING_RE.test(entry));
-    assert.ok(warning, `expected a candidate-window warning, got ${JSON.stringify(result.warnings)}`);
-    assert.match(warning, /match="regex"/);
-    assert.match(warning, /fileGlob/);
-  });
+  const artifactId = resolved.artifactId;
+  for (const input of [
+    { query: "windowhead windowtail", intent: "text", queryMode: "auto" },
+    { query: "windowhead windowtail", intent: "text", queryMode: "token" },
+    { query: "windowhead windowtail", intent: "text", queryMode: "literal" },
+    { query: "zzz", intent: "path", match: "prefix" }
+  ] as const) {
+    const result = await service.searchClassSource({ artifactId, ...input, limit: 20 });
+    assert.deepEqual(result.hits.map((hit) => hit.filePath), ["zzz/WindowTarget.java"]);
+    assert.equal(result.warnings, undefined);
+    assert.equal(result.nextCursor, undefined);
+  }
 });
 
-test("SourceService indexed search omits the window warning when the window was not full or the page is full", async (t) => {
+test("indexed search returns every path once over multiple pages of a broad search", async () => {
+  const { service, resolved } = await getWindowFixture();
+  for (const input of [
+    { intent: "text", query: "windowhead", match: "prefix" },
+    { intent: "path", query: "zzz", match: "contains" }
+  ] as const) {
+    const paths: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await service.searchClassSource({ artifactId: resolved.artifactId, ...input, limit: 137, cursor });
+      assert.equal(page.warnings, undefined);
+      paths.push(...page.hits.map((hit) => hit.filePath));
+      assert.ok(paths.length <= 601);
+      cursor = page.nextCursor;
+    } while (cursor);
+    assert.equal(new Set(paths).size, 601, input.intent);
+    assert.ok(paths.includes("zzz/WindowTarget.java"));
+  }
+});
+
+test("SourceService indexed search keeps narrow and paged results", async (t) => {
   const { service, resolved } = await getWindowFixture();
 
-  await t.test("scope narrows the window below its size", async () => {
+  await t.test("a narrow scope", async () => {
     for (const intent of ["text", "path"] as const) {
       const result = await service.searchClassSource({
         artifactId: resolved.artifactId,
@@ -406,7 +405,7 @@ test("SourceService indexed search omits the window warning when the window was 
     }
   });
 
-  await t.test("a full page from a full window", async () => {
+  await t.test("a full page with more matches", async () => {
     const result = await service.searchClassSource({
       artifactId: resolved.artifactId,
       query: "windowhead",
@@ -462,11 +461,16 @@ function counterDeltas(before: Record<string, number>, after: Record<string, num
 
 const NO_SEARCH_RAN = Object.fromEntries(SEARCH_COUNTER_NAMES.map((name) => [name, 0]));
 
-// Counts calls to the two symbol-table queries symbol search can run. A symbol
+// Counts calls to the symbol-table queries symbol search can run. A symbol
 // query the SQL narrows to zero rows moves none of the counters above.
 async function countSymbolQueries(service: SearchFixture["service"], run: () => Promise<unknown>): Promise<number> {
   const repo = service.symbolsRepo;
   const findScopedSymbols = repo.findScopedSymbols;
+  const iterateScopedSymbols = repo.iterateScopedSymbols;
+  repo.iterateScopedSymbols = (...args: Parameters<typeof iterateScopedSymbols>) => {
+    calls += 1;
+    return iterateScopedSymbols.apply(repo, args);
+  };
   const iterateSymbolsForArtifact = repo.iterateSymbolsForArtifact;
   let calls = 0;
   repo.findScopedSymbols = (...args: Parameters<typeof findScopedSymbols>) => {
@@ -480,6 +484,7 @@ async function countSymbolQueries(service: SearchFixture["service"], run: () => 
   try {
     await run();
   } finally {
+    repo.iterateScopedSymbols = iterateScopedSymbols;
     repo.findScopedSymbols = findScopedSymbols;
     repo.iterateSymbolsForArtifact = iterateSymbolsForArtifact;
   }
@@ -1090,6 +1095,50 @@ test("SourceService unmatched resource scope keeps its warning text and code", a
       });
     }
   });
+});
+
+test("indexed symbol search verifies the full glob even after many out-of-scope matches", async () => {
+  const { service, resolved } = await getScopeFixture();
+  for (const fileGlob of ["**/*Target.java", "zzz/**/*.java", "{zzz/scope,missing}/*.java", "*/*Target.java"]) {
+    const result = await service.searchClassSource({
+      artifactId: resolved.artifactId, intent: "symbol", query: "ScopedNeedle", scope: { fileGlob }, limit: 50
+    });
+    const paths = result.hits.map((hit) => hit.filePath);
+    if (fileGlob === "*/*Target.java") {
+      assert.deepEqual(paths, [], "* cannot span directories");
+    } else {
+      assert.ok(paths.includes(TARGET), fileGlob);
+      assert.ok(!result.warnings?.some((warning) => warning.includes("candidate window")), fileGlob);
+    }
+  }
+});
+
+test("a recursive symbol glob narrows the rows read and still matches zero directories", async () => {
+  const { service, resolved } = await createResolvedSearchFixture({
+    rootPrefix: "service-indexed-glob-",
+    jarBaseName: "glob",
+    mapping: "obfuscated",
+    sourceEntries: {
+      "Widget_Target.java": "public class Widget_Target {}",
+      "deep/pkg/Widget_Target.java": "package deep.pkg;\npublic class Widget_Target {}",
+      "deep/pkg/WidgetXTarget.java": "package deep.pkg;\npublic class WidgetXTarget {}",
+      "𐐀/Widget.java": "public class Widget {}",
+      "deep/WidgetOther.java": "package deep;\npublic class WidgetOther {}"
+    }
+  });
+  const before = readSearchCounters(service);
+  const result = await service.searchClassSource({
+    artifactId: resolved.artifactId, query: "Widget", intent: "symbol", match: "prefix",
+    scope: { fileGlob: "**/Widget_Target.java" }
+  });
+  assert.deepEqual(result.hits.map((hit) => hit.filePath).sort(), ["Widget_Target.java", "deep/pkg/Widget_Target.java"]);
+  assert.equal(counterDeltas(before, readSearchCounters(service)).search_rows_scanned, 2);
+  for (const fileGlob of ["??/Widget.java", "?*?/Widget.java", "?**/?/Widget.java"]) {
+    const matches = await service.searchClassSource({
+      artifactId: resolved.artifactId, query: "Widget", intent: "symbol", match: "exact", scope: { fileGlob }
+    });
+    assert.deepEqual(matches.hits.map((hit) => hit.filePath), ["𐐀/Widget.java"]);
+  }
 });
 
 test("a regex symbol query with a mapping keeps dots as wildcards across pages", async () => {

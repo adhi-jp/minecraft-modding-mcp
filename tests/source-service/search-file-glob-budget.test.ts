@@ -318,15 +318,14 @@ test("only a fileGlob with three or more variable-width wildcards, or read as al
   });
 });
 
-test("indexed symbol search narrows a complex literal glob before applying the candidate limit", async (t) => {
+test("indexed symbol search streams a complex glob by prefix and filters out earlier decoys", async (t) => {
   await withTempDir("search-glob-symbol-window-", async (root) => {
     const service = new SourceService(buildTestConfig(root, { maxSearchHits: 20 }));
     const artifactId = "glob-symbol-window";
     const directory = "net/pkg_like";
     const outsideGlob = `${directory}/a/b/Decoy.java`;
     const insideGlob = `${directory}/z/b/TargetWidget.java`;
-    // More symbols fail the glob than would fit in the smallest window (500)
-    // plus its lookahead. They all sort ahead of the one passing symbol.
+    // The old 500-row window and its lookahead contained only non-matches.
     const decoys = Array.from({ length: 501 }, (_, index) => `class Decoy${index} { int globneedle; }`);
     seedIndexedArtifact(service, {
       ...PLAIN_ARTIFACT,

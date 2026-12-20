@@ -153,28 +153,8 @@ function isShellJarWarning(warning: string): boolean {
   return warning.startsWith(FABRIC_UMBRELLA_WARNING_OPENING) || GENERIC_SHELL_SENTENCE.test(warning);
 }
 
-/**
- * The service sentences that report an incomplete search, with the limit
- * that cut it: the indexed search read only its window of index candidates,
- * or the full scan stopped at its byte budget (`MCP_SEARCH_SCAN_MAX_BYTES`).
- */
-const INCOMPLETE_SEARCH_SENTENCES: ReadonlyArray<{ readonly limitedBy: string; readonly pattern: RegExp }> = [
-  {
-    limitedBy: "candidateWindow",
-    pattern:
-      /^indexed (?:text|path) search examined only its candidate window \(the first \d+ index candidates\) and more matched the index, so results may be incomplete\. Use (?:queryMode="literal" for a full substring scan|match="regex" for a full path scan), or narrow the scope with packagePrefix or a fileGlob that starts with a literal directory\.$/
-  },
-  {
-    limitedBy: "candidateWindow",
-    pattern:
-      /^indexed symbol search examined only its candidate window \(the first \d+ matching symbols by name\) and more matched the index, so results may be incomplete\. Use a longer query, narrow the scope with packagePrefix, symbolKind or fileGlob, or use match="regex" for a full symbol scan\.$/
-  },
-  {
-    limitedBy: "scanBudget",
-    pattern:
-      /^search scan budget of \d+ bytes reached; results may be incomplete\. Narrow the query or scope \(packagePrefix \/ fileGlob\) to scan fewer files\.$/
-  }
-];
+const SCAN_BUDGET_WARNING =
+  /^search scan budget of \d+ bytes reached; results may be incomplete\. Narrow the query or scope \(packagePrefix \/ fileGlob\) to scan fewer files\.$/;
 
 /** Characters the index splits a text query at; such a query can miss indexed hits that a literal scan finds. */
 const SEPARATOR_CHARACTERS = /[._$]/;
@@ -185,11 +165,9 @@ function searchScope(input: SourceSearchInput): SearchScope | undefined {
 }
 
 function searchTruncation(warnings: readonly string[]): CatalogTruncation[] {
-  const truncation: CatalogTruncation[] = [];
-  for (const { limitedBy, pattern } of INCOMPLETE_SEARCH_SENTENCES) {
-    if (warnings.some((warning) => pattern.test(warning))) truncation.push({ field: "hits", limitedBy });
-  }
-  return truncation;
+  return warnings.some((warning) => SCAN_BUDGET_WARNING.test(warning))
+    ? [{ field: "hits", limitedBy: "scanBudget" }]
+    : [];
 }
 
 function isTokenIndexUnavailable(warning: string): boolean {

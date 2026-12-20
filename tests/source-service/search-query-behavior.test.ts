@@ -6,6 +6,7 @@ import test from "node:test";
 
 import type { Config } from "../../src/types.ts";
 import {
+  readSearchIoMetrics,
   readSearchModeMetrics,
   readSearchPathMetrics
 } from "../helpers/source-service-metrics.ts";
@@ -321,6 +322,17 @@ function assertTokenStartWarning(warnings: string[] | undefined): void {
   assert.match(warning!, /queryMode: "literal"/);
 }
 
+test("an unscoped indexed text page verifies matches and builds context from a single query", async () => {
+  const { service, artifactId } = await createMidTokenFixture("service-fts-bodies-");
+  const before = readSearchIoMetrics(service);
+  const result = await service.searchClassSource({ artifactId, query: "pagedtoken", intent: "text", limit: 1 });
+  const after = readSearchIoMetrics(service);
+  assert.equal(result.hits.length, 1);
+  assert.ok(result.nextCursor);
+  assert.match(result.hits[0]!.context!, /int pagedtoken/);
+  assert.equal(after.dbRoundtrips - before.dbRoundtrips, 1);
+});
+
 test("SourceService text search warns when the indexed token search finds no token starting with the query", async (t) => {
   const { service, artifactId } = await createMidTokenFixture("service-mid-token-");
 
@@ -372,8 +384,8 @@ test("SourceService text search warns when the indexed token search finds no tok
 
   await t.test("an index failure that falls back to a scan adds no warning", async () => {
     const repo = service.filesRepo;
-    const original = repo.searchFileCandidates;
-    repo.searchFileCandidates = () => {
+    const original = repo.iterateTextCandidateContents;
+    repo.iterateTextCandidateContents = () => {
       throw new Error("simulated index failure");
     };
     try {
@@ -381,7 +393,7 @@ test("SourceService text search warns when the indexed token search finds no tok
       assert.deepEqual(result.hits, []);
       assert.equal(result.warnings, undefined);
     } finally {
-      repo.searchFileCandidates = original;
+      repo.iterateTextCandidateContents = original;
     }
   });
 
@@ -458,7 +470,7 @@ test("SourceService path search warns when in-scope paths contain the query but 
   }
 });
 
-test("SourceService path search reports in-scope paths without a prefix match beside a full candidate window", async () => {
+test("SourceService path search reports only the prefix hint after checking every candidate", async () => {
   // More paths contain the query than the 500-candidate prefix window holds.
   const entries: Record<string, string> = {};
   for (let i = 0; i < 520; i += 1) {
@@ -474,7 +486,6 @@ test("SourceService path search reports in-scope paths without a prefix match be
 
   const result = await service.searchClassSource({ artifactId: resolved.artifactId, query: "BarrierTool", intent: "path" });
   assert.deepEqual(result.hits, []);
-  assert.equal(result.warnings?.length, 2, `expected two warnings, got ${JSON.stringify(result.warnings)}`);
+  assert.equal(result.warnings?.length, 1, JSON.stringify(result.warnings));
   assert.ok(result.warnings!.some((warning) => PATH_PREFIX_WARNING_RE.test(warning)), JSON.stringify(result.warnings));
-  assert.ok(result.warnings!.some((warning) => /candidate window/.test(warning)), JSON.stringify(result.warnings));
 });

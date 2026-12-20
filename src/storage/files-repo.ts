@@ -1,4 +1,4 @@
-import Database from "./sqlite.js";
+import Database, { type Statement } from "./sqlite.js";
 import { createHash } from "node:crypto";
 import type { FileRow, PagedResult } from "../types.js";
 import { createError, ERROR_CODES } from "../errors.js";
@@ -180,6 +180,12 @@ function escapeGlobLiteral(value: string): string {
   return value.replace(/\*|\?|\[/g, (character) => `[${character}]`);
 }
 
+function handleFtsSyntaxError(error: unknown, artifactId: string, query: string): void {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!/fts5:\s*syntax error/i.test(message)) throw error;
+  log("warn", "storage.files.fts_syntax_error", { artifactId, query, message });
+}
+
 export class FilesRepo {
   private readonly deleteStmt;
   private readonly insertFilesStmt;
@@ -191,6 +197,8 @@ export class FilesRepo {
   private readonly searchContentLikePathsStmt;
   private readonly searchScopedContentLikePathsStmt;
   private readonly searchFtsStmt;
+  private readonly matchingTextPathsStmt;
+  private readonly matchingTextContentsStmt;
   private readonly getByPathsStmtCache = new Map<number, ReturnType<SqliteDatabase["prepare"]>>();
   private readonly classLookupStmtCache = new Map<number, ReturnType<SqliteDatabase["prepare"]>>();
 
@@ -234,7 +242,7 @@ export class FilesRepo {
       ORDER BY file_path ASC LIMIT ?
     `);
 
-    this.searchPathStmt = this.db.prepare(`
+    this.searchPathStmt = this.db.prepare<{ file_path: string }>(`
       SELECT file_path
       FROM files
       WHERE artifact_id = ? AND file_path LIKE ? ESCAPE '\\'
@@ -274,8 +282,7 @@ export class FilesRepo {
     // the bounds. Rows of equal rank are ordered by rowid, the order the
     // rank-only statement produced, so which rows a LIMIT keeps does not depend
     // on the engine's sorter.
-    this.searchFtsStmt = this.db.prepare(`
-      SELECT f.file_path, files_fts.rank
+    const ftsCandidates = `
       FROM files_fts CROSS JOIN files AS f ON f.rowid = files_fts.rowid
       WHERE files_fts MATCH :match
         AND files_fts.rowid >= coalesce(CASE WHEN :scope IS NULL
@@ -288,8 +295,19 @@ export class FilesRepo {
           END, 0)
         AND f.artifact_id = :aid
         AND (:scope IS NULL OR f.file_path LIKE :scope ESCAPE '\\')
+    `;
+    this.searchFtsStmt = this.db.prepare(`
+      SELECT f.file_path, files_fts.rank ${ftsCandidates}
       ORDER BY files_fts.rank, files_fts.rowid
       LIMIT :limit
+    `);
+    // Source search scores verified hits itself. Asking FTS5 for their
+    // rank too would sort a potentially large set only to discard the order.
+    this.matchingTextPathsStmt = this.db.prepare<{ file_path: string }>(`
+      SELECT f.file_path ${ftsCandidates}
+    `);
+    this.matchingTextContentsStmt = this.db.prepare<Pick<FileRow, "filePath" | "content">>(`
+      SELECT f.file_path AS filePath, f.content ${ftsCandidates}
     `);
   }
 
@@ -447,6 +465,47 @@ export class FilesRepo {
     return uniquePaths.map((path) => byPath.get(path)).filter((row): row is FileRow => row != null);
   }
 
+  /** Stream one intent's candidates without cutting off later verified hits. */
+  *iterateFileCandidatePaths(
+    artifactId: string,
+    options: Pick<SearchFilesOptions, "query" | "match" | "pathPrefix"> & { mode: "path" | "text" }
+  ): IterableIterator<string> {
+    const query = options.query.trim();
+    if (!query) return;
+    const scope = options.pathPrefix ? `${escapeLikeNeedle(options.pathPrefix)}%` : null;
+    if (options.mode === "path") {
+      const like = `%${escapeLikeNeedle(query)}%`;
+      for (const row of this.searchPathStmt.iterate(artifactId, like, scope, scope, -1)) {
+        yield row.file_path;
+      }
+      return;
+    }
+
+    for (const row of this.matchingText(this.matchingTextPathsStmt, artifactId, query, options.match, scope)) {
+      yield row.file_path;
+    }
+  }
+
+  /** With no scope to verify, read each body while FTS already has its file row. */
+  iterateTextCandidateContents(artifactId: string, query: string, match: SearchFilesOptions["match"]) {
+    return this.matchingText(this.matchingTextContentsStmt, artifactId, query, match, null);
+  }
+
+  private *matchingText<T>(
+    statement: Statement<T>,
+    artifactId: string,
+    query: string,
+    mode: SearchFilesOptions["match"],
+    scope: string | null
+  ): IterableIterator<T> {
+    const match = buildIndexedMatchQuery(query, mode);
+    try {
+      yield* statement.iterate({ aid: artifactId, match, scope });
+    } catch (error) {
+      handleFtsSyntaxError(error, artifactId, match);
+    }
+  }
+
   searchFileCandidates(
     artifactId: string,
     options: SearchFilesOptions
@@ -474,9 +533,7 @@ export class FilesRepo {
     const includeContent = mode !== "path" && !cursorExhausted;
 
     const pathRows: { file_path: string }[] = includePath
-      ? (this.searchPathStmt.all(artifactId, likeQuery, scopePattern, scopePattern, fetchLimit) as {
-          file_path: string;
-        }[])
+      ? this.searchPathStmt.all(artifactId, likeQuery, scopePattern, scopePattern, fetchLimit)
       : [];
 
     const merged: SearchFileCandidateResult[] = pathRows.map((row) => ({
@@ -499,15 +556,7 @@ export class FilesRepo {
           rank: number;
         }[];
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (!/fts5:\s*syntax error/i.test(message)) {
-          throw error;
-        }
-        log("warn", "storage.files.fts_syntax_error", {
-          artifactId,
-          query: ftsQuery,
-          message
-        });
+        handleFtsSyntaxError(error, artifactId, ftsQuery);
       }
     }
 

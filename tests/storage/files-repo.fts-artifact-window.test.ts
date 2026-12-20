@@ -214,6 +214,15 @@ test("filesRepo indexed text search returns the reference statement's rows in it
         const label = `${artifactId} "${query}" ${match} scope=${pathPrefix ?? "(none)"}`;
         const reference = referenceRows(repos, artifactId, query, match, pathPrefix, 10_000);
         const referencePaths = reference.map((row) => row.file_path);
+        const streamed = [...repos.files.iterateFileCandidatePaths(artifactId, { query, match, mode: "text", pathPrefix })];
+        assert.deepEqual(streamed.sort(), [...referencePaths].sort(), `${label}, unranked stream`);
+        if (!pathPrefix) {
+          const rows = [...repos.files.iterateTextCandidateContents(artifactId, query, match)];
+          assert.deepEqual(rows.map((row) => row.filePath).sort(), streamed, `${label}, streamed contents`);
+          for (const { filePath, content } of rows) {
+            assert.equal(content, repos.files.getFileContent(artifactId, filePath)!.content);
+          }
+        }
         combinations += 1;
         if (reference.length > 0) {
           nonEmpty += 1;

@@ -24,7 +24,8 @@ export interface SearchCursorPayload {
 }
 
 export interface SearchHitAccumulator {
-  add(hit: SearchSourceHit): void;
+  /** Returns true when the page or its one lookahead slot retained this hit. */
+  add(hit: SearchSourceHit): boolean;
   finalize(): {
     page: SearchSourceHit[];
     nextCursorHit?: SearchSourceHit;
@@ -184,9 +185,9 @@ export function createSearchHitAccumulator(
   let totalAfterCursor = 0;
 
   return {
-    add(hit: SearchSourceHit): void {
+    add(hit: SearchSourceHit): boolean {
       if (cursor && !isAfterSearchCursor(hit, cursor)) {
-        return;
+        return false;
       }
 
       totalAfterCursor += 1;
@@ -194,17 +195,18 @@ export function createSearchHitAccumulator(
       if (heap.length < keepLimit) {
         heap.push(hit);
         heapSiftUp(heap, heap.length - 1);
-        return;
+        return true;
       }
 
       // heap[0] is the worst item in our top-K. If hit is worse or equal, discard.
       if (scoreHitOrder(hit, heap[0]) >= 0) {
-        return;
+        return false;
       }
 
       // Replace root with new hit and restore heap property
       heap[0] = hit;
       heapSiftDown(heap, 0, heap.length);
+      return true;
     },
     finalize() {
       const sorted = new Array<SearchSourceHit>(heap.length);

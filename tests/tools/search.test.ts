@@ -298,7 +298,7 @@ const BUDGET_ARTIFACT: ArtifactSeed = {
 };
 
 /**
- * 600 early-ranking files fill the indexed search's 500-candidate window
+ * 600 early-ranking files filled the old 500-candidate window
  * without matching: their bodies hold both words but not the phrase, and
  * their paths contain `zzz` without starting with it. The one real match
  * ranks last and falls outside the window.
@@ -323,7 +323,7 @@ function windowArtifact(): ArtifactSeed {
 
 /**
  * 1001 methods whose names share a prefix: one more than the symbol search's
- * 1000-candidate window (`MCP_MAX_SEARCH_HITS` 200 × 5), so the last one by
+ * old 1000-candidate window (`MCP_MAX_SEARCH_HITS` 200 × 5), so the last one by
  * name falls outside it. The window's 1000 hits fill five pages of 200
  * exactly, so the last page of the window is a full one.
  */
@@ -980,46 +980,38 @@ for (const { name, id, outcome, message } of [
   });
 }
 
-test("an incomplete search is partial and names its limit in meta.truncation", async () => {
-  const cases = [
-    {
-      request: { target: artifactTarget("search-window"), query: "windowhead windowtail", intent: "text" },
-      limitedBy: "candidateWindow",
-      sentence: /candidate window/
-    },
-    {
-      request: { target: artifactTarget("search-window"), query: "zzz", intent: "path" },
-      limitedBy: "candidateWindow",
-      sentence: /candidate window/
-    },
-    {
-      request: { target: artifactTarget(BUDGET_ARTIFACT.artifactId), query: "budgettoken", intent: "text", queryMode: "literal" },
-      limitedBy: "scanBudget",
-      sentence: /scan budget of 1024 bytes/
-    }
-  ];
-  for (const { request, limitedBy, sentence } of cases) {
+test("broad indexed searches return the late verified hit without a truncation notice", async () => {
+  for (const request of [
+    { target: artifactTarget("search-window"), query: "windowhead windowtail", intent: "text" },
+    { target: artifactTarget("search-window"), query: "zzz", intent: "path" }
+  ]) {
     const legacy = (await eightX("search-class-source", legacyRequest(request))).envelope;
-    const serviceSentence = (legacy.meta.warnings as string[]).find((warning) => sentence.test(warning));
-    assert.ok(serviceSentence, `positive control: the search service reports the cut: ${JSON.stringify(legacy.meta.warnings)}`);
-
     const { envelope } = await search(request);
-    const label = `${request.intent} ${limitedBy}`;
-    assert.equal(envelope.result!.status, "partial", label);
-    assert.deepEqual(envelope.result!.hits, withoutRanking(legacy.result!.hits.map(asSingleLineContentHit)), label);
-    assert.deepEqual(envelope.meta.truncation, [{ field: "hits", limitedBy }], label);
-    assert.ok(messages(envelope).includes(serviceSentence), `${label}: the service sentence stays a warning`);
+    assert.equal(envelope.result!.status, "ok");
+    assert.deepEqual(envelope.result!.hits, withoutRanking(legacy.result!.hits.map(asSingleLineContentHit)));
+    assert.deepEqual(envelope.result!.hits!.map((hit) => hit.filePath), ["zzz/WindowTarget.java"]);
+    assert.equal(envelope.meta.truncation, undefined);
   }
+});
 
-  const budgetHits = await search(cases[2]!.request);
-  assert.ok(budgetHits.envelope.result!.hits!.length > 0, "a cut scan keeps the hits it found");
+test("a scan cut at the byte budget is partial and names its limit in meta.truncation", async () => {
+  const request = { target: artifactTarget(BUDGET_ARTIFACT.artifactId), query: "budgettoken", intent: "text", queryMode: "literal" };
+  const legacy = (await eightX("search-class-source", legacyRequest(request))).envelope;
+  const warning = (legacy.meta.warnings as string[]).find((entry) => /scan budget of 1024 bytes/.test(entry));
+  assert.ok(warning);
+  const { envelope } = await search(request);
+  assert.equal(envelope.result!.status, "partial");
+  assert.ok(envelope.result!.hits!.length > 0);
+  assert.deepEqual(envelope.result!.hits, withoutRanking(legacy.result!.hits.map(asSingleLineContentHit)));
+  assert.deepEqual(envelope.meta.truncation, [{ field: "hits", limitedBy: "scanBudget" }]);
+  assert.ok(messages(envelope).includes(warning));
 
   const complete = await search({ target: artifactTarget("search-window"), query: "windowhead", intent: "text", packagePrefix: "zzz" });
   assert.equal(complete.envelope.result!.status, "ok", "a scope inside the window is complete");
   assert.equal(complete.envelope.meta.truncation, undefined);
 });
 
-test("a symbol search cut at its candidate window is partial on the window's last page, even a full one", async () => {
+test("symbol search pages through every match past the former candidate window", async () => {
   let request: Record<string, unknown> = { target: artifactTarget(SYMBOL_WINDOW_ARTIFACT.artifactId), query: "winSym", limit: 200 };
   const names: string[] = [];
   for (let page = 1; ; page += 1) {
@@ -1027,20 +1019,17 @@ test("a symbol search cut at its candidate window is partial on the window's las
     names.push(...envelope.result!.hits!.map((hit) => hit.symbol.symbolName as string));
     const next = envelope.meta.nextActions?.find((action) => action.params.cursor !== undefined);
     if (next === undefined) {
-      assert.equal(page, 5, "five pages of 200 hold the window");
-      assert.equal(envelope.result!.hits!.length, 200, "the last page of the window is full");
-      assert.equal(envelope.result!.status, "partial");
-      assert.deepEqual(envelope.meta.truncation, [{ field: "hits", limitedBy: "candidateWindow" }]);
-      assert.ok(messages(envelope).some((message) => /^indexed symbol search examined only its candidate window \(the first 1000 matching symbols by name\)/.test(message)));
+      assert.equal(page, 6);
+      assert.equal(envelope.result!.hits!.length, 1);
+      assert.equal(envelope.result!.status, "ok");
+      assert.equal(envelope.meta.truncation, undefined);
       break;
     }
     assert.equal(envelope.result!.status, "ok", `page ${page} has a next page`);
     assert.equal(envelope.meta.truncation, undefined);
     request = next.params;
   }
-  assert.equal(names.length, 1000);
-  assert.equal(names.includes("winSym1000"), false, "positive control: the symbol past the window is not returned");
-
+  assert.deepEqual(names, SYMBOL_WINDOW_ARTIFACT.symbols.map((entry) => entry.symbolName));
   const complete = await search({ target: artifactTarget(SYMBOL_WINDOW_ARTIFACT.artifactId), query: "winSym099", limit: 200 });
   assert.equal(complete.envelope.result!.status, "ok", "a query whose matches fit the window is complete");
   assert.equal(complete.envelope.result!.hits!.length, 10);

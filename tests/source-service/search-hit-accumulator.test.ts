@@ -53,9 +53,9 @@ test("SearchHitAccumulator keeps top hits even when better matches arrive after 
 
   acc.add(makeHit("0.java", 2));
   acc.add(makeHit("1.java", 4));
-  acc.add(makeHit("2.java", 0));
-  acc.add(makeHit("3.java", 0));
-  acc.add(makeHit("4.java", 5));
+  assert.equal(acc.add(makeHit("2.java", 0)), true);
+  assert.equal(acc.add(makeHit("3.java", 0)), false);
+  assert.equal(acc.add(makeHit("4.java", 5)), true);
   acc.add(makeHit("5.java", 3));
 
   const finalized = acc.finalize();
@@ -77,9 +77,9 @@ test("SearchHitAccumulator applies cursor filtering before pagination", () => {
   };
   const acc = createSearchHitAccumulator(2, cursor);
 
-  acc.add(makeHit("a/A.java", 100));
-  acc.add(makeHit("b/B.java", 90));
-  acc.add(makeHit("c/C.java", 90));
+  assert.equal(acc.add(makeHit("a/A.java", 100)), false);
+  assert.equal(acc.add(makeHit("b/B.java", 90)), false);
+  assert.equal(acc.add(makeHit("c/C.java", 90)), true);
   acc.add(makeHit("d/D.java", 80));
 
   const finalized = acc.finalize();

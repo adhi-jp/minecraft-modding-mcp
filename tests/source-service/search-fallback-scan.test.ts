@@ -59,33 +59,41 @@ test("indexed text search scores all candidates without loading all bodies in on
     ]))
   });
   const reads = t.mock.method(service.filesRepo, "getFileContentsByPaths");
-  const result = await service.searchClassSource({
+  const input = {
     artifactId: resolved.artifactId, query: "needle", intent: "text", match: "prefix", limit: 10
-  });
+  } as const;
+  const scope = { packagePrefix: "p" };
+  const result = await service.searchClassSource(input);
   assert.equal(result.hits[0]?.filePath, "p/Test159.java");
+  assert.equal(reads.mock.callCount(), 0, "the unscoped query streams the contents with the paths");
+  const scoped = await service.searchClassSource({ ...input, scope });
+  assert.deepEqual(scoped.hits, result.hits);
   assert.ok(reads.mock.callCount() > 1);
   assert.equal(reads.mock.calls.flatMap((call) => call.arguments[1]).length, 160);
 
   reads.mock.resetCalls();
-  const smaller = await service.searchClassSource({
-    artifactId: resolved.artifactId, query: "other", intent: "text", match: "prefix", limit: 10
-  });
+  const smaller = await service.searchClassSource({ ...input, scope, query: "other" });
   assert.equal(smaller.hits.length, 10);
   assert.equal(reads.mock.callCount(), 1);
 
+  const stream = t.mock.method(service.filesRepo, "iterateTextCandidateContents", function* () {
+    yield { filePath: "p/Phantom.java", content: "needle" };
+    throw new Error("interrupted after one row");
+  });
   for (const queryMode of ["token", "auto"] as const) {
     reads.mock.resetCalls();
     reads.mock.mockImplementationOnce(() => { throw new Error("index read interrupted"); }, 1);
-    const retried = await service.searchClassSource({
-      artifactId: resolved.artifactId, query: "needle", intent: "text", queryMode, match: "prefix", limit: 10
-    });
-    if (queryMode === "token") {
-      assert.equal(retried.hits.length, 0);
-      assert.match(retried.warnings?.join(" ") ?? "", /index query failed/);
-    } else {
-      assert.deepEqual(retried.hits.map((hit) => hit.filePath), result.hits.map((hit) => hit.filePath));
+    for (const filter of [scope, undefined]) {
+      const retried = await service.searchClassSource({ ...input, scope: filter, queryMode });
+      if (queryMode === "token") {
+        assert.equal(retried.hits.length, 0);
+        assert.match(retried.warnings?.join(" ") ?? "", /index query failed/);
+      } else {
+        assert.deepEqual(retried.hits.map((hit) => hit.filePath), result.hits.map((hit) => hit.filePath));
+      }
     }
   }
+  assert.equal(stream.mock.callCount(), 2);
 });
 
 test("fallback ASCII contains uses the LIKE prefilter and stays case-insensitive", async () => {

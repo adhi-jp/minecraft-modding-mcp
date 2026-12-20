@@ -257,6 +257,8 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 
 バイナリ JAR 内の `fabric.mod.json` などを直接読むには、`file-read` に `jar` ターゲットを指定します。後で Java ソースを読むときも同じアーティファクト ID を使えます。
 
+`source-search` は指定範囲内の索引候補をすべて調べてから、各ページに載せる結果を選びます。よく出る語を検索するときは、`packagePrefix` や `fileGlob` で対象ファイルを絞ると、ページごとの処理を減らせます。走査がバイト数の上限に達すると `status: "partial"` を返します。
+
 同じローカルのバイナリ JAR を調べるとき、内容が変わらずリマップも不要なら、`source-search` と `mod-search` はデコンパイル結果を共有できます。`mod-search` で Java のレコード宣言を探すには `content` を指定します。フィールドやメソッドの検索では、型にアノテーションが付いていても宣言された名前を取得できます。
 
 バージョンを省略した `dependency` ターゲットでは、プロジェクトの `gradle.properties` など、バージョンの判定に使ったファイルの変更を確認します。バージョンを変更したらターゲットをもう一度解決し、新しいアーティファクト ID を取得してください。
