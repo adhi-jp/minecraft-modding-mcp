@@ -468,6 +468,16 @@ test("sourceJarReader: readJarEntryAsBuffer refuses an entry whose DECLARED size
   assert.deepEqual(rejection.size, { bytes: 100 * 1024 * 1024, source: "declared" });
   assert.match(rejection.message, /exceeds size limit of 1048576 bytes/);
 
+  const reader = await createJarEntryReader(jarPath);
+  try {
+    await assert.rejects(
+      reader.getEntryBuffer("META-INF/jars/over-declared.jar", 1024 * 1024),
+      (error) => error instanceof EntryTooLargeError && error.size?.source === "declared"
+    );
+  } finally {
+    await reader.close();
+  }
+
   // The bytes really were never streamed: reading the same entry with no budget
   // does run the stream, and fails yauzl's end-of-stream size assertion instead.
   await assert.rejects(

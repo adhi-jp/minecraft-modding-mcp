@@ -541,15 +541,19 @@ export async function readJarEntryAsBuffer(
       if (entry.fileName !== normalizedTargetPath) {
         continue;
       }
-      if (maxBytes !== undefined && entry.uncompressedSize > maxBytes) {
-        throw new EntryTooLargeError(entry.fileName, jarPath, maxBytes, {
-          bytes: entry.uncompressedSize,
-          source: "declared"
-        });
-      }
-      return readEntryStream(zipFile, entry, jarPath, maxBytes);
+      return readCheckedEntry(zipFile, entry, jarPath, maxBytes);
     }
   }, deps);
+}
+
+function readCheckedEntry(zipFile: ZipFile, entry: ZipEntry, jarPath: string, maxBytes?: number): Promise<Buffer> {
+  if (maxBytes !== undefined && entry.uncompressedSize > maxBytes) {
+    throw new EntryTooLargeError(entry.fileName, jarPath, maxBytes, {
+      bytes: entry.uncompressedSize,
+      source: "declared"
+    });
+  }
+  return readEntryStream(zipFile, entry, jarPath, maxBytes);
 }
 
 export interface CappedJarEntry {
@@ -646,7 +650,7 @@ function readEntryStreamPrefix(
 }
 
 export interface JarEntryReader {
-  getEntryBuffer(entryPath: string): Promise<Buffer>;
+  getEntryBuffer(entryPath: string, maxBytes?: number): Promise<Buffer>;
   /**
    * Releases the jar. The descriptor itself closes only once every entry
    * stream has ended, and asynchronously; the promise settles when it has.
@@ -745,13 +749,13 @@ export async function createJarEntryReader(jarPath: string): Promise<JarEntryRea
   let closing: Promise<void> | undefined;
 
   return {
-    async getEntryBuffer(entryPath: string): Promise<Buffer> {
+    async getEntryBuffer(entryPath: string, maxBytes?: number): Promise<Buffer> {
       const normalizedTargetPath = normalizeEntryPathOrThrow(jarPath, entryPath);
       const entry = index.get(normalizedTargetPath);
       if (!entry) {
         throw entryNotFoundError(jarPath, normalizedTargetPath);
       }
-      return readEntryStream(zipFile, entry, jarPath);
+      return readCheckedEntry(zipFile, entry, jarPath, maxBytes);
     },
     close(): Promise<void> {
       return closing ??= closeIndexedZipFile(zipFile);

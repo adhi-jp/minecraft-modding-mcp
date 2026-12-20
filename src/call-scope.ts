@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { createJarEntryReader, type JarEntryReader } from "./source-jar-reader.js";
+import { createJarEntryReader, readJarEntryAsBuffer, type JarEntryReader } from "./source-jar-reader.js";
 
 /** A service warning string or an already structured warning. */
 export type CallScopeWarning = string | { code: string; severity: "info" | "warning"; message: string };
@@ -167,6 +167,16 @@ export function withJarEntryReader<T>(
 ): Promise<T> {
   const scope = storage.getStore();
   return scope !== undefined ? scope.jarReaders.use(jarPath, identity, task) : useOwnReader(jarPath, task);
+}
+
+/** Share an index for repeated reads, but keep the single-entry walk outside a call. */
+export function readJarEntryWithinCall(
+  jarPath: string, identity: string, entryPath: string, maxBytes: number
+): Promise<Buffer> {
+  const scope = storage.getStore();
+  return scope
+    ? scope.jarReaders.use(jarPath, identity, (reader) => reader.getEntryBuffer(entryPath, maxBytes))
+    : readJarEntryAsBuffer(jarPath, entryPath, maxBytes);
 }
 
 /**

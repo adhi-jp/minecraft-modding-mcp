@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { CallScope, runInCallScope } from "../../src/call-scope.ts";
+import { __getZipOpenCount, __resetZipOpenCount } from "../../src/source-jar-reader.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { mapErrorToProblem } from "../../src/tool-guidance.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
@@ -634,4 +636,25 @@ test("a failed lookup after a nested-jar redirect describes one artifact, not tw
       return true;
     }
   );
+});
+
+test("parallel and repeated class lookups share the inventories of a Fabric API sized shell", async () => {
+  const root = await mkdtemp(join(tmpdir(), "nested-many-modules-"));
+  const shellPath = join(root, "shell.jar");
+  const inner = await buildMixedInnerJar();
+  const modules = Array.from({ length: 45 }, (_, i) => [`META-INF/jars/module-${i}.jar`, inner]);
+  await createShellJar(shellPath, Object.fromEntries(modules));
+  const service = new SourceService(buildTestConfig(root));
+  const { artifactId } = await service.resolveArtifact({ target: { kind: "jar", value: shellPath } });
+  __resetZipOpenCount();
+  const results = await runInCallScope(new CallScope(), () => Promise.all(
+    ["Missing", "Api", "Another", "com.example.inner.Api"].map((className) =>
+      service.findClassIncludingNested({ artifactId, className }))
+  ));
+  assert.deepEqual(results.map((result) => result.total), [0, 1, 0, 1]);
+  assert.equal(__getZipOpenCount(), 1 + modules.length, "one shell reader and one listing per module");
+  __resetZipOpenCount();
+  const found = await service.findClassIncludingNested({ artifactId, className: "Api" });
+  assert.deepEqual(found.matches.map((match) => match.qualifiedName), ["com.example.inner.Api"]);
+  assert.equal(__getZipOpenCount(), 0);
 });

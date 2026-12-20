@@ -3,15 +3,13 @@ import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
+import { readJarEntryWithinCall } from "../call-scope.js";
 import { ERROR_CODES, createError } from "../errors.js";
+import { LruList } from "../lru-list.js";
 import { log } from "../logger.js";
 import { collectNestedJars, readModMetadataEntry } from "../mod-analyzer.js";
 import { isSecureJarEntryPath } from "../path-resolver.js";
-import {
-  EntryTooLargeError,
-  listJarEntries,
-  readJarEntryAsBuffer
-} from "../source-jar-reader.js";
+import { EntryTooLargeError, listJarEntries } from "../source-jar-reader.js";
 
 /**
  * A jar with at most this many own `.class` entries can qualify as a
@@ -78,27 +76,50 @@ interface NestedClassMatch {
 // class lookups against the same shell never re-open its nested jars. The
 // shell's own inventory is persisted with the artifact record; this cache is
 // only the per-nested-jar class membership.
-const classSetCache = new Map<string, Set<string>>();
-const CLASS_SET_CACHE_MAX = 32;
+// A Fabric API umbrella has over 40 modules. If a single scan exceeds
+// the cache, the next scan evicts each module before it can reuse it.
+// Bound the total class count too, so large libraries cannot fill every slot.
+const classSetCache = new LruList<Set<string>>();
+const CLASS_SET_CACHE_MAX = 128;
+const MAX_CACHED_CLASSES = 65_536;
+let cachedClasses = 0;
 
 function rememberClassSet(key: string, value: Set<string>): void {
-  classSetCache.delete(key);
-  classSetCache.set(key, value);
-  while (classSetCache.size > CLASS_SET_CACHE_MAX) {
-    const oldest = classSetCache.keys().next().value;
-    if (oldest === undefined) {
-      break;
-    }
-    classSetCache.delete(oldest);
+  if (value.size > MAX_CACHED_CLASSES) return;
+  const previous = classSetCache.upsert(key, value);
+  cachedClasses += value.size - (previous?.size ?? 0);
+  while (classSetCache.size > CLASS_SET_CACHE_MAX || cachedClasses > MAX_CACHED_CLASSES) {
+    const oldest = classSetCache.peekOldest()!;
+    classSetCache.remove(oldest.key);
+    cachedClasses -= oldest.value.size;
   }
 }
 
-async function loadNestedJarClassSet(args: {
+type NestedJarLookup = {
   cacheDir: string;
   outerJarPath: string;
   outerSignature: string;
   entryName: string;
-}): Promise<{ extractedPath: string; classSet: Set<string> } | undefined> {
+};
+type NestedJarClasses = { extractedPath: string; classSet: Set<string> };
+const pendingClassSets = new Map<string, Promise<NestedJarClasses | undefined>>();
+
+// A batch can ask for several classes before even the first module is
+// extracted. Share that work only while pending, leaving retention to the LRU.
+async function loadNestedJarClassSet(args: NestedJarLookup): Promise<NestedJarClasses | undefined> {
+  const key = JSON.stringify([args.cacheDir, args.outerJarPath, args.outerSignature, args.entryName]);
+  const pending = pendingClassSets.get(key);
+  if (pending) return pending;
+  const load = readNestedJarClassSet(args);
+  pendingClassSets.set(key, load);
+  try {
+    return await load;
+  } finally {
+    pendingClassSets.delete(key);
+  }
+}
+
+async function readNestedJarClassSet(args: NestedJarLookup): Promise<NestedJarClasses | undefined> {
   let extractedPath: string;
   try {
     extractedPath = await extractNestedJar(
@@ -114,12 +135,13 @@ async function loadNestedJarClassSet(args: {
     return undefined;
   }
 
-  let classSet = classSetCache.get(extractedPath);
+  let classSet = classSetCache.touch(extractedPath);
   if (!classSet) {
     try {
       const entries = await listJarEntries(extractedPath);
       classSet = new Set(
         entries.filter((entry) => entry.endsWith(".class") && isSecureJarEntryPath(entry))
+          .sort((left, right) => left.localeCompare(right))
       );
     } catch {
       return undefined;
@@ -173,6 +195,7 @@ export async function findNestedJarClasses(args: {
 }): Promise<NestedClassMatch[]> {
   const normalizedQuery = args.className.trim().replaceAll("/", ".").replaceAll("$", ".");
   const isQualified = normalizedQuery.includes(".");
+  const suffix = normalizedQuery.slice(normalizedQuery.lastIndexOf(".") + 1) + ".class";
   const matches = new Map<string, NestedClassMatch>();
 
   inventory: for (const entryName of args.inventory) {
@@ -185,7 +208,8 @@ export async function findNestedJarClasses(args: {
     if (!loaded) {
       continue;
     }
-    for (const classEntry of [...loaded.classSet].sort((left, right) => left.localeCompare(right))) {
+    for (const classEntry of loaded.classSet) {
+      if (!classEntry.endsWith(suffix)) continue;
       const match = nestedClassMatch(classEntry);
       if (!match) {
         continue;
@@ -282,7 +306,7 @@ interface ExtractNestedJarDeps {
 
 /**
  * Extracts one nested jar to the content-addressed cache (no-op when already
- * present). Entry-name safety is enforced by readJarEntryAsBuffer, and the
+ * present). Entry-name safety is enforced by the jar reader, and the
  * on-disk name is the digest — never derived from the entry name — so a
  * hostile entry name cannot escape the cache directory.
  *
@@ -311,7 +335,7 @@ export async function extractNestedJar(
   const limit = maxEntryBytes ?? loadMaxNestedJarEntryBytes();
   let bytes: Buffer;
   try {
-    bytes = await readJarEntryAsBuffer(outerJarPath, entryName, limit);
+    bytes = await readJarEntryWithinCall(outerJarPath, outerSignature, entryName, limit);
   } catch (error) {
     if (error instanceof EntryTooLargeError) {
       throw createError({
@@ -367,6 +391,7 @@ async function findNestedJarsContainingClass(args: {
 }): Promise<NestedJarMatch[]> {
   const classEntry = `${args.internalName}.class`;
   const qualifiedName = args.internalName.replaceAll("/", ".").replaceAll("$", ".");
+  const suffix = qualifiedName.slice(qualifiedName.lastIndexOf(".") + 1) + ".class";
   const matches: NestedJarMatch[] = [];
   for (const entryName of args.inventory) {
     const loaded = await loadNestedJarClassSet({
@@ -375,13 +400,20 @@ async function findNestedJarsContainingClass(args: {
       outerSignature: args.outerSignature,
       entryName
     });
-    const containsClass = loaded?.classSet.has(classEntry) || [...(loaded?.classSet ?? [])].some((entry) =>
-      entry.endsWith(".class") &&
-      entry.slice(0, -".class".length).replaceAll("/", ".").replaceAll("$", ".") === qualifiedName
-    );
-    if (loaded && containsClass) {
-      matches.push({ entryName, extractedPath: loaded.extractedPath });
+    if (!loaded) continue;
+    if (!loaded.classSet.has(classEntry)) {
+      // Dotted callers can spell an inner-class separator as a slash here.
+      let found = false;
+      for (const entry of loaded.classSet) {
+        if (entry.endsWith(suffix) &&
+            entry.slice(0, -".class".length).replaceAll("/", ".").replaceAll("$", ".") === qualifiedName) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) continue;
     }
+    matches.push({ entryName, extractedPath: loaded.extractedPath });
   }
   return matches;
 }
