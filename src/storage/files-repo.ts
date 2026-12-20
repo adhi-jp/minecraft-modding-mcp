@@ -554,15 +554,16 @@ export class FilesRepo {
     }
 
     const exactPlaceholders = Array.from({ length: exactPathCount }, () => "?").join(", ");
+    // COALESCE evaluates the ranked fallbacks only on an exact miss. Ranking
+    // all three sources together scanned the artifact even for a known path.
     const statement = this.db.prepare(`
-      WITH ranked_candidates AS (
-        SELECT file_path, 0 AS rank
+      WITH exact_file AS (
+        SELECT file_path
         FROM files
         WHERE artifact_id = ?
           AND file_path IN (${exactPlaceholders})
-
-        UNION ALL
-
+        ORDER BY file_path ASC LIMIT 1
+      ), ranked_candidates AS (
         SELECT file_path,
           CASE
             WHEN qualified_name = ? THEN 1
@@ -587,10 +588,10 @@ export class FilesRepo {
           AND (file_path = ? OR file_path LIKE ? ESCAPE '\\')
           AND (? = '' OR instr(file_path, ?) = 1)
       )
-      SELECT file_path
-      FROM ranked_candidates
-      ORDER BY rank ASC, file_path ASC
-      LIMIT 1
+      SELECT coalesce(
+        (SELECT file_path FROM exact_file),
+        (SELECT file_path FROM ranked_candidates ORDER BY rank ASC, file_path ASC LIMIT 1)
+      ) AS file_path
     `);
 
     this.classLookupStmtCache.set(exactPathCount, statement);
@@ -629,9 +630,9 @@ export class FilesRepo {
       `%/${fileName}`,
       expectedPrefix,
       expectedPrefix
-    ) as { file_path?: string } | undefined;
+    ) as { file_path: string | null };
 
-    return row?.file_path;
+    return row.file_path ?? undefined;
   }
 
   private getFileContentsByPathsStmt(pathCount: number) {
