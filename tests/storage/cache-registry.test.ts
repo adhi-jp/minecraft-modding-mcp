@@ -81,6 +81,15 @@ test("cache registry listEntries paginates and normalizes WSL jarPath selectors"
   assert.equal(normalizedSelector.entries.length, 1);
   assert.equal(normalizedSelector.entries[0]?.entryId, "alpha.jar");
 
+  for (const selector of [{ jarPath: "/" }, { projectPath: "//wsl.localhost/UnitTestDistro/" }]) {
+    await assert.rejects(
+      registry.deleteEntries({ cacheKinds: ["downloads"], selector, executionMode: "apply" }),
+      expectAppErrorCode("ERR_INVALID_INPUT")
+    );
+    assert.equal(await readFile(alpha, "utf8"), "alpha");
+    assert.equal(await readFile(beta, "utf8"), "beta");
+  }
+
   const page1 = await registry.listEntries({
     cacheKinds: ["downloads"],
     limit: 1

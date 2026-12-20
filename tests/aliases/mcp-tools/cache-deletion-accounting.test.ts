@@ -33,3 +33,12 @@ test("manage-cache deletion updates the running server's artifact count and byte
   assert.equal(after.cache_total_content_bytes, before.cache_total_content_bytes - summary.counts.deletedBytes);
   assert.ok(after.cache_artifact_bytes_lru.every((entry) => entry.artifact_id !== artifactId));
 });
+
+test("manage-cache rejects a root selector before previewing a whole-cache deletion", async () => {
+  for (const action of ["delete", "prune"]) {
+    const response = await callTool("manage-cache", { action, selector: { jarPath: "/" } }) as {
+      structuredContent: { error?: { code: string } }
+    };
+    assert.equal(response.structuredContent?.error?.code, "ERR_INVALID_INPUT");
+  }
+});

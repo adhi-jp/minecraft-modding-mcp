@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- The deprecated `manage-cache` now rejects a `jarPath` or `projectPath` that becomes empty after normalization, such as `/`. A cleanup with such a selector could otherwise delete unrelated entries.
+
 ## [9.0.0] - 2026-12-19
 
 ### Changed

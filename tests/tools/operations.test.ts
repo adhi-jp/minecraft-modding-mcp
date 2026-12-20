@@ -539,8 +539,8 @@ test("cache-manage refuses a selector path that names the file system root, in e
   }
   assert.deepEqual(cacheFiles(), before, "no refused call wrote anything");
 
-  const legacy = (await eightX("manage-cache", { action: "delete", selector: { jarPath: "/" } })).envelope.result!;
-  assert.ok(legacy.summary.counts.deletedEntries > 10, "positive control: the registry reads the root as every entry");
+  const legacy = (await eightX("manage-cache", { action: "delete" })).envelope.result!;
+  assert.ok(legacy.summary.counts.deletedEntries > 10, "positive control: an unfiltered preview sees the cache");
 
   for (const [key, path] of [["jarPath", "/x.jar"], ["projectPath", join(cacheDir, "downloads")]] as const) {
     const preview = await catalog("cache-manage", { action: "delete", selector: { [key]: path } });

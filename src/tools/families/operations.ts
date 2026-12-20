@@ -22,9 +22,8 @@ const DEFAULT_LIST_LIMIT = 50;
 
 /**
  * Whether a selector path is the file system root in any spelling (`/`,
- * `\`, `///`, `\\wsl$\<distro>`). The registry normalizes such a path
- * to an empty key, the same way as here, and then filters on nothing, so it
- * would select every entry of every kind. A path the host conversion rejects
+ * `\`, `///`, `\\wsl$\<distro>`). Report all empty path keys together
+ * before the registry rejects one. A path the host conversion rejects
  * is left to the registry, which rejects it the same way.
  */
 function namesOnlyTheRoot(path: string): boolean {

@@ -302,11 +302,25 @@ function prepareSelector(selector: CacheSelector | undefined, runtimeInfo?: Path
   if (!selector) {
     return undefined;
   }
+  // Every caller must retain every supplied filter. A root collapses to
+  // an empty key, which matchesSelector would treat as an absent filter.
+  const pathKey = (field: "jarPath" | "projectPath") => {
+    if (selector[field] === undefined) return undefined;
+    const key = normalizePathKey(selector[field], runtimeInfo);
+    if (!key) {
+      throw createError({
+        code: ERROR_CODES.INVALID_INPUT,
+        message: `"${field}" must name a path below the file system root.`,
+        details: { field: `selector.${field}` }
+      });
+    }
+    return key;
+  };
   return {
     ...selector,
     olderThanMs: parseOlderThan(selector.olderThan),
-    normalizedJarPath: normalizePathKey(selector.jarPath, runtimeInfo),
-    normalizedProjectPath: normalizePathKey(selector.projectPath, runtimeInfo)
+    normalizedJarPath: pathKey("jarPath"),
+    normalizedProjectPath: pathKey("projectPath")
   };
 }
 
