@@ -23,6 +23,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 - `source-read` and `source-export` skip the search for alternative files when a class name resolves to an exact indexed path. This reduces the time to read a batch of classes.
 - Broad symbol searches use less memory. With no path filter, indexed text searches read matches and their source together.
+- Mapping lookups use less memory when several names or descriptors lead to a single result. This reduces the cost of keeping multiple Minecraft versions in memory.
 - Indexing and searching a sources JAR can read several Java files at a time. Repeated class lookups in multi-module JARs such as Fabric API reuse the class lists of bundled modules.
 - `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it. Using both tools could run Java twice and keep two copies of the generated source.
 - `mod-search` reduces the cost of scanning decompiled files. `nbt-patch` avoids rechecking every sibling after each edit to a large list, array or compound.

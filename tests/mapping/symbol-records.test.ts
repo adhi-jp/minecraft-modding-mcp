@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  addToSetMap,
+  addLookupEntries,
+  createClassSymbolRecord,
+  createDirectionIndex,
+  createFieldSymbolRecord,
   createMethodSymbolRecord,
+  mergeDirectionIndexes,
   normalizedVariants,
   parseFieldName,
   simpleName,
@@ -72,19 +76,61 @@ test("returns only the original symbol when it contains no separators", () => {
 });
 
 test("ignores blank and whitespace-only keys instead of creating map entries", () => {
-  const map = new Map<string, Set<string>>();
-  addToSetMap(map, "", "v");
-  addToSetMap(map, "   ", "v");
-  assert.equal(map.size, 0);
+  const index = createDirectionIndex();
+  const target = createClassSymbolRecord("v");
+  for (const key of ["", "   "]) {
+    addLookupEntries(index, { kind: "class", name: key, symbol: key }, target);
+  }
+  assert.equal(index.exact.size, 0);
+  assert.equal(index.simple.size, 0);
 });
 
 test("accumulates distinct values under the trimmed key", () => {
-  const map = new Map<string, Set<string>>();
-  addToSetMap(map, " key ", "a");
-  addToSetMap(map, "key", "b");
-  addToSetMap(map, "key", "b");
-  assert.equal(map.size, 1);
-  assert.deepEqual(map.get("key"), new Set(["a", "b"]));
+  const index = createDirectionIndex();
+  for (const [key, name] of [[" key ", "a"], ["key", "b"], ["key", "b"]] as const) {
+    addLookupEntries(index, { kind: "class", name: key, symbol: key }, createClassSymbolRecord(name));
+  }
+  assert.equal(index.exact.size, 1);
+  assert.deepEqual([...index.exact.get("key")!], ["class||a|", "class||b|"]);
+});
+
+test("lookup aliases share a single target until only one of them becomes ambiguous", () => {
+  const index = createDirectionIndex();
+  const field = createFieldSymbolRecord("p.A", "count");
+  const target = createFieldSymbolRecord("a", "x");
+  addLookupEntries(index, field, target);
+  addLookupEntries(index, field, target);
+  const only = index.exact.get("p.A.count");
+  assert.deepEqual(only, ["field|a|x|"]);
+  assert.equal(index.normalized.get("p/A/count"), only);
+  assert.equal(index.simple.get("count"), only);
+
+  addLookupEntries(index, createFieldSymbolRecord("p.B", "count"), createFieldSymbolRecord("b", "y"));
+  assert.deepEqual([...index.simple.get("count")!], ["field|a|x|", "field|b|y|"]);
+  assert.deepEqual(index.exact.get("p.A.count"), ["field|a|x|"]);
+  assert.equal(index.normalized.get("p/A/count"), only);
+});
+
+test("merging lookup targets preserves order and does not share mutable candidates with the source", () => {
+  const source = createDirectionIndex();
+  const target = createDirectionIndex();
+  const from = createMethodSymbolRecord("p.A", "run", "()V");
+  const add = (index: typeof source, name: string) =>
+    addLookupEntries(index, from, createMethodSymbolRecord("a", name, "()V"));
+  add(source, "b");
+  add(source, "c");
+  add(target, "a");
+  mergeDirectionIndexes(target, source);
+  mergeDirectionIndexes(target, source);
+  const copy = createDirectionIndex();
+  mergeDirectionIndexes(copy, source);
+  add(copy, "d");
+  add(source, "e");
+  const names = (index: typeof source) =>
+    [...index.exact.get("p.A.run")!].map((key) => index.records.get(key)?.name);
+  assert.deepEqual(names(target), ["a", "b", "c"]);
+  assert.deepEqual(names(copy), ["b", "c", "d"]);
+  assert.deepEqual(names(source), ["b", "c", "e"]);
 });
 
 test("strips a single line-info prefix from a method signature", () => {

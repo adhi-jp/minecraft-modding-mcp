@@ -1,5 +1,5 @@
 import { ERROR_CODES, createError } from "../../errors.js";
-import type { DirectionIndex, PairKey } from "../internal-types.js";
+import type { DirectionIndex, MappingSymbolRecord, PairKey } from "../internal-types.js";
 import {
   addLookupEntries,
   createClassSymbolRecord,
@@ -68,6 +68,11 @@ export function parseClientMappings(text: string): Map<PairKey, DirectionIndex> 
   const obfuscatedToMojang = createDirectionIndex();
   const mojangToObfuscated = createDirectionIndex();
 
+  const link = (mojang: MappingSymbolRecord, obfuscated: MappingSymbolRecord): void => {
+    addLookupEntries(obfuscatedToMojang, obfuscated, mojang);
+    addLookupEntries(mojangToObfuscated, mojang, obfuscated);
+  };
+
   // Two-pass parsing: first collect class name mappings, then parse members with descriptors.
   const lines = text.split(/\r?\n/);
 
@@ -79,7 +84,7 @@ export function parseClientMappings(text: string): Map<PairKey, DirectionIndex> 
     if (!line || line.startsWith("#")) {
       continue;
     }
-    const classMatch = /^(.+?)\s+->\s+(.+):$/.exec(line);
+    const classMatch = line.endsWith(":") && /^(.+?)\s+->\s+(.+):$/.exec(line);
     if (classMatch) {
       const mojangClass = classMatch[1]?.trim() ?? "";
       const obfuscatedClass = classMatch[2]?.trim() ?? "";
@@ -105,7 +110,7 @@ export function parseClientMappings(text: string): Map<PairKey, DirectionIndex> 
       continue;
     }
 
-    const classMatch = /^(.+?)\s+->\s+(.+):$/.exec(line);
+    const classMatch = line.endsWith(":") && /^(.+?)\s+->\s+(.+):$/.exec(line);
     if (classMatch) {
       const mojangClass = classMatch[1]?.trim() ?? "";
       const obfuscatedClass = classMatch[2]?.trim() ?? "";
@@ -119,16 +124,7 @@ export function parseClientMappings(text: string): Map<PairKey, DirectionIndex> 
         mojang: mojangClass
       };
 
-      addLookupEntries(
-        obfuscatedToMojang,
-        createClassSymbolRecord(obfuscatedClass),
-        createClassSymbolRecord(mojangClass)
-      );
-      addLookupEntries(
-        mojangToObfuscated,
-        createClassSymbolRecord(mojangClass),
-        createClassSymbolRecord(obfuscatedClass)
-      );
+      link(createClassSymbolRecord(mojangClass), createClassSymbolRecord(obfuscatedClass));
       continue;
     }
 
@@ -155,13 +151,7 @@ export function parseClientMappings(text: string): Map<PairKey, DirectionIndex> 
       const obfuscatedDescriptor = obfuscatedMethod.descriptor;
       const mojangDescriptor = mojangMethod?.descriptor;
 
-      addLookupEntries(
-        obfuscatedToMojang,
-        createMethodSymbolRecord(currentClass.obfuscated, rightRaw, obfuscatedDescriptor),
-        createMethodSymbolRecord(currentClass.mojang, obfuscatedMethod.name, mojangDescriptor)
-      );
-      addLookupEntries(
-        mojangToObfuscated,
+      link(
         createMethodSymbolRecord(currentClass.mojang, obfuscatedMethod.name, mojangDescriptor),
         createMethodSymbolRecord(currentClass.obfuscated, rightRaw, obfuscatedDescriptor)
       );
@@ -172,13 +162,7 @@ export function parseClientMappings(text: string): Map<PairKey, DirectionIndex> 
     if (!fieldName) {
       continue;
     }
-    addLookupEntries(
-      obfuscatedToMojang,
-      createFieldSymbolRecord(currentClass.obfuscated, rightRaw),
-      createFieldSymbolRecord(currentClass.mojang, fieldName)
-    );
-    addLookupEntries(
-      mojangToObfuscated,
+    link(
       createFieldSymbolRecord(currentClass.mojang, fieldName),
       createFieldSymbolRecord(currentClass.obfuscated, rightRaw)
     );

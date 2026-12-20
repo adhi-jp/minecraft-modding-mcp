@@ -1,26 +1,38 @@
 import type {
   DirectionIndex,
+  LookupTargets,
   MappingSymbolRecord
 } from "../internal-types.js";
 
 export function createDirectionIndex(): DirectionIndex {
   return {
-    exact: new Map<string, Set<string>>(),
-    normalized: new Map<string, Set<string>>(),
-    simple: new Map<string, Set<string>>(),
+    exact: new Map<string, LookupTargets>(),
+    normalized: new Map<string, LookupTargets>(),
+    simple: new Map<string, LookupTargets>(),
     records: new Map<string, MappingSymbolRecord>()
   };
 }
 
-export function addToSetMap(map: Map<string, Set<string>>, key: string, value: string): void {
+function mergeLookupTargets(map: Map<string, LookupTargets>, key: string, targets: LookupTargets): void {
   const normalizedKey = key.trim();
   if (!normalizedKey) {
     return;
   }
 
-  const existing = map.get(normalizedKey) ?? new Set<string>();
-  existing.add(value);
-  map.set(normalizedKey, existing);
+  const existing = map.get(normalizedKey);
+  if (targets instanceof Set) {
+    // Merging a second file must not give the destination a mutable set
+    // owned by the source. The single-target tuples can be shared.
+    const merged = existing instanceof Set ? existing : new Set(existing);
+    for (const value of targets) merged.add(value);
+    map.set(normalizedKey, merged);
+  } else if (!existing) {
+    map.set(normalizedKey, targets);
+  } else if (existing instanceof Set) {
+    existing.add(targets[0]);
+  } else if (existing[0] !== targets[0]) {
+    map.set(normalizedKey, new Set([existing[0], targets[0]]));
+  }
 }
 
 export function normalizedVariants(symbol: string): string[] {
@@ -164,29 +176,27 @@ export function addLookupEntries(index: DirectionIndex, fromRecord: MappingSymbo
     return;
   }
 
-  const targetKey = registerRecord(index, toRecord);
+  // All spellings can use the same tuple. A collision replaces only
+  // the affected key, leaving the other spellings unambiguous.
+  const targets = [registerRecord(index, toRecord)] as const;
   for (const key of exactLookupKeys(fromRecord)) {
-    addToSetMap(index.exact, key, targetKey);
+    mergeLookupTargets(index.exact, key, targets);
     for (const variant of normalizedVariants(key)) {
       if (variant !== key) {
-        addToSetMap(index.normalized, variant, targetKey);
+        mergeLookupTargets(index.normalized, variant, targets);
       }
     }
   }
 
   for (const key of simpleLookupKeys(fromRecord)) {
-    addToSetMap(index.simple, key, targetKey);
+    mergeLookupTargets(index.simple, key, targets);
   }
 }
 
 export function mergeDirectionIndexes(target: DirectionIndex, source: DirectionIndex): void {
-  const mergeMap = (targetMap: Map<string, Set<string>>, sourceMap: Map<string, Set<string>>): void => {
+  const mergeMap = (targetMap: Map<string, LookupTargets>, sourceMap: Map<string, LookupTargets>): void => {
     for (const [key, values] of sourceMap.entries()) {
-      const existing = targetMap.get(key) ?? new Set<string>();
-      for (const value of values) {
-        existing.add(value);
-      }
-      targetMap.set(key, existing);
+      mergeLookupTargets(targetMap, key, values);
     }
   };
 

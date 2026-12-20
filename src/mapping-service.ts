@@ -136,10 +136,10 @@ const MAX_REPORTED_DECLARING_OWNERS = 5;
 
 /**
  * Retained heap per mapping record of a built graph, counted over the records
- * of every namespace pair. Measured on Node 24 for Mojang-only graphs of
- * 1.14.4 through 1.21.11: 1366-1429 bytes per record (167-391 MB per graph).
- * A parsed Yarn tiny file retains about 2085 bytes per record, so the estimate
- * runs low for the tiny half of a full-mode graph.
+ * of every namespace pair. Keep the pre-compaction allowance for graphs
+ * with many aliases, ambiguous keys or extra indexes built during lookups.
+ * With shared single-target tuples the 1.21.11 Mojang-only graph retains
+ * about 920 bytes per record on Node 24, and parsed Yarn build 6 about 1410.
  */
 const GRAPH_BYTES_PER_MAPPING_RECORD = 1400;
 

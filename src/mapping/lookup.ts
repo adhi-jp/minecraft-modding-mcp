@@ -6,6 +6,7 @@ import type {
   DirectionIndex,
   ExactRecordIndex,
   LoadedGraph,
+  LookupTargets,
   MappingLookupSource,
   MappingSymbolRecord,
   MatchRankKey,
@@ -42,11 +43,11 @@ export { MAX_CANDIDATES };
 function addCandidates(
   target: Map<string, CandidateAccumulator>,
   index: DirectionIndex,
-  symbols: Set<string> | undefined,
+  symbols: LookupTargets | undefined,
   kind: MatchRankKey,
   confidence: number
 ): void {
-  if (!symbols || symbols.size === 0) {
+  if (!symbols) {
     return;
   }
 

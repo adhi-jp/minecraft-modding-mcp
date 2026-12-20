@@ -13,9 +13,9 @@ import { parseTinyHeader } from "../parsers/tiny.js";
 const HEADER_PROBE_BYTES = 64 * 1024;
 
 /**
- * Bytes of JS heap one index slot costs, measured on Minecraft 1.21.10 loom
- * mappings (2,080 MB peak / 6,755,994 slots ~= 323 B; the Mojang proguard index
- * lands at 330 B). Rounded up so the derived budget errs toward stopping early.
+ * Conservative bytes per slot based on Minecraft 1.21.10 Loom mappings
+ * before single-target sharing (2,080 MB peak / 6,755,994 slots ~= 323 B).
+ * Keep that allowance for files with many ambiguous keys.
  */
 const HEAP_BYTES_PER_INDEX_ENTRY = 340;
 

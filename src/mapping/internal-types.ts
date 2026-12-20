@@ -19,10 +19,14 @@ export type MappingSymbolRecord = {
   descriptor?: string;
 };
 
+// A lookup usually has one target. A one-element tuple preserves iteration
+// order without allocating a Set until a second distinct target appears.
+export type LookupTargets = readonly [string] | Set<string>;
+
 export type DirectionIndex = {
-  exact: Map<string, Set<string>>;
-  normalized: Map<string, Set<string>>;
-  simple: Map<string, Set<string>>;
+  exact: Map<string, LookupTargets>;
+  normalized: Map<string, LookupTargets>;
+  simple: Map<string, LookupTargets>;
   records: Map<string, MappingSymbolRecord>;
 };
 
