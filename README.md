@@ -267,6 +267,8 @@ The catalog is a flat set of focused tools, listed ahead of the 8.x tools when t
 
 To read a resource such as `fabric.mod.json` directly from a binary JAR, use `file-read` with a `jar` target. You can reuse the artifact ID for Java source later. With partial sources, `source-read` and `source-export` can use a cached decompilation even with `allowDecompile: false`.
 
+A `dependency` target without an explicit version rechecks the files used to infer the version, including the project's `gradle.properties`. Resolve the target again after changing versions to obtain the new artifact ID.
+
 <!-- BEGIN GENERATED TOOL TABLE: catalog -->
 | Tool | Purpose | Replaces (8.x) |
 | --- | --- | --- |

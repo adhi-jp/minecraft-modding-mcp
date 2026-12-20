@@ -9,6 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- A `dependency` lookup now picks up changes to the project's `gradle.properties`, the available Gradle module versions and the umbrella POM used to select a version. Previously it could keep using an outdated version for up to five minutes.
 - The deprecated `manage-cache` now rejects a `jarPath` or `projectPath` that becomes empty after normalization, such as `/`. A cleanup with such a selector could otherwise delete unrelated entries.
 
 ## [9.0.0] - 2026-12-19

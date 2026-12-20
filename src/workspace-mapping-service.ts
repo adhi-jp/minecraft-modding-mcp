@@ -68,6 +68,8 @@ type DependencyVersionResolution =
 
 type DependencyVersionOptions = {
   includeSnapshots?: boolean;
+  /** Record the inputs actually consulted before each asynchronous read. */
+  onProbe?: (path: string) => void;
 };
 
 type MappingDetection = {
@@ -347,6 +349,7 @@ async function adoptSubmoduleVersionFromUmbrellaPom(args: {
   candidates: string[];
   candidatesSeen: string[];
   attempts: string[];
+  onProbe?: (path: string) => void;
 }): Promise<DependencyVersionResolution | undefined> {
   const { group, name, propsContent, candidates, candidatesSeen, attempts } = args;
   const groupSegment = lastGroupSegment(group);
@@ -383,6 +386,7 @@ async function adoptSubmoduleVersionFromUmbrellaPom(args: {
 
   let hashDirs: string[] = [];
   try {
+    args.onProbe?.(umbrellaDir);
     hashDirs = await readdir(umbrellaDir);
   } catch {
     return undefined;
@@ -393,6 +397,7 @@ async function adoptSubmoduleVersionFromUmbrellaPom(args: {
     const pomPath = resolve(umbrellaDir, hashDir, pomFileName);
     let pomContent: string;
     try {
+      args.onProbe?.(pomPath);
       pomContent = await readFile(pomPath, "utf8");
     } catch {
       continue;
@@ -676,6 +681,7 @@ export class WorkspaceMappingService {
     const root = resolve(projectPath);
     const propsPath = resolve(root, "gradle.properties");
     let propsContent: string | undefined;
+    opts?.onProbe?.(propsPath);
     try {
       propsContent = await readFile(propsPath, "utf8");
     } catch {
@@ -716,6 +722,7 @@ export class WorkspaceMappingService {
       name
     );
     attempts.push(`modules-2:${modulesDir}`);
+    opts?.onProbe?.(modulesDir);
 
     let entries: string[] = [];
     try {
@@ -749,7 +756,8 @@ export class WorkspaceMappingService {
         propsContent,
         candidates: sorted,
         candidatesSeen,
-        attempts
+        attempts,
+        onProbe: opts?.onProbe
       });
       if (pomAdoption) {
         return pomAdoption;

@@ -38,6 +38,15 @@ function fixedDetectionFilenames(): readonly string[] {
   return ["gradle.properties", "build.gradle", "build.gradle.kts"];
 }
 
+type Fingerprint = NonNullable<WorkspaceContext["fingerprint"]>;
+
+/** Carry over the inputs behind cached dependency versions when upgrading a partial context. */
+function mergedFingerprint(previous: WorkspaceContext | undefined, observed: Fingerprint): Fingerprint {
+  const files = new Map(previous?.fingerprint?.map((entry) => [entry.path, entry]));
+  for (const entry of observed) files.set(entry.path, entry);
+  return [...files.values()];
+}
+
 export async function loadOrDetectWorkspaceContext(svc: SourceService, projectPath: string): Promise<WorkspaceContext> {
   const cached = svc.workspaceContextCache.read(projectPath);
   if (cached && !cached.partial) {
@@ -125,9 +134,11 @@ export async function loadOrDetectWorkspaceContext(svc: SourceService, projectPa
     loader: loaderResult?.resolved ? loaderResult.loader : undefined,
     detectedAt: Date.now(),
     evidence,
-    dependencyVersions: latest?.dependencyVersions ?? cached?.dependencyVersions ?? new Map<string, string>(),
+    // If read() invalidated the earlier context during detection, its
+    // dependency versions no longer belong to the observed project.
+    dependencyVersions: latest?.dependencyVersions ?? new Map<string, string>(),
     partial: false,
-    fingerprint
+    fingerprint: mergedFingerprint(latest, fingerprint)
   };
   svc.workspaceContextCache.write(ctx);
   return ctx;
@@ -381,7 +392,10 @@ export async function synthesizeDependencyTarget(
     };
   }
 
-  const result = await svc.workspaceMappingService.detectDependencyVersion(projectPath, group, name);
+  const inputs: Fingerprint = [];
+  const result = await svc.workspaceMappingService.detectDependencyVersion(projectPath, group, name, {
+    onProbe: (path) => inputs.push(...computeWorkspaceContextFingerprint([path]))
+  });
   if (!result.resolved) {
     const ambiguous = result.candidatesSeen.length > 1;
     const message = ambiguous
@@ -422,22 +436,14 @@ export async function synthesizeDependencyTarget(
     });
   }
 
-  const ctxAfter = svc.workspaceContextCache.read(projectPath);
-  if (ctxAfter) {
-    const updatedDeps = new Map(ctxAfter.dependencyVersions);
-    updatedDeps.set(cacheKey, result.version);
-    svc.workspaceContextCache.write({ ...ctxAfter, dependencyVersions: updatedDeps });
-  } else {
-    const updatedDeps = new Map<string, string>();
-    updatedDeps.set(cacheKey, result.version);
-    svc.workspaceContextCache.write({
-      projectPath,
-      detectedAt: Date.now(),
-      evidence: [],
-      dependencyVersions: updatedDeps,
-      partial: true
-    });
-  }
+  const latest = svc.workspaceContextCache.read(projectPath);
+  const dependencyVersions = new Map(latest?.dependencyVersions);
+  dependencyVersions.set(cacheKey, result.version);
+  svc.workspaceContextCache.write({
+    ...(latest ?? { projectPath, detectedAt: Date.now(), evidence: [], partial: true }),
+    dependencyVersions,
+    fingerprint: mergedFingerprint(latest, inputs)
+  });
 
   const coordinate = `${group}:${name}:${result.version}`;
   return {

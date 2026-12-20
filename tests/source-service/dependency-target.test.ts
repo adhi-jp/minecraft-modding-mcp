@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -67,6 +67,47 @@ test("synthesizeDependencyTarget reads architectury_version from gradle.properti
 
   assert.equal(synthesized.target.value, "dev.architectury:architectury:13.0.0");
   assert.match(synthesized.provenance.source, /architectury_version/);
+});
+
+test("a dependency-only lookup notices a replaced gradle.properties even at identical size and mtime", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const service = new SourceService(buildTestConfig(projectPath)) as unknown as AnySourceService;
+  const target = { kind: "dependency", group: "g.example", name: "lib" };
+  const lookup = () => service.synthesizeDependencyTarget({ target, projectPath }, target);
+  const writeVersion = async (version: string) => {
+    const temp = join(projectPath, "replacement");
+    await writeFile(temp, `lib_version=${version}\n`);
+    await utimes(temp, 1700000000, 1700000000);
+    await rename(temp, join(projectPath, "gradle.properties"));
+  };
+  await writeVersion("1.0.0");
+  assert.equal((await lookup()).target.value, "g.example:lib:1.0.0");
+  assert.equal((await lookup()).provenance.cacheHit, true);
+  await writeVersion("2.0.0");
+  assert.equal((await lookup()).target.value, "g.example:lib:2.0.0");
+});
+
+test("a dependency inferred from modules-2 notices a new project property or a second cached version", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const gradleHome = join(projectPath, "gradle");
+  const service = new SourceService(buildTestConfig(projectPath)) as unknown as AnySourceService;
+  const target = { kind: "dependency", group: "g.example", name: "lib" };
+  const lookup = () => service.synthesizeDependencyTarget({ target, projectPath }, target);
+  const modules = join(gradleHome, "caches/modules-2/files-2.1/g.example/lib");
+  await withGradleUserHome(gradleHome, async () => {
+    await mkdir(join(modules, "1.0.0"), { recursive: true });
+    assert.equal((await lookup()).target.value, "g.example:lib:1.0.0");
+    const props = join(projectPath, "gradle.properties");
+    await writeFile(props, "lib_version=1.1.0\n");
+    assert.equal((await lookup()).target.value, "g.example:lib:1.1.0");
+    await rm(props);
+    assert.equal((await lookup()).target.value, "g.example:lib:1.0.0");
+    await mkdir(join(modules, "2.0.0"));
+    await utimes(modules, 1700000000, 1700000000);
+    await assert.rejects(lookup, expectAppErrorCode(ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED));
+  });
 });
 
 test("synthesizeDependencyTarget refuses to pick when modules-2 has multiple cached versions", async () => {
@@ -374,6 +415,17 @@ test("synthesizeDependencyTarget carries umbrella POM adoption provenance to the
     );
     assert.equal(synthesized.provenance.submoduleVersionSource, "umbrella-pom");
     assert.match(synthesized.provenance.source, /^umbrella-pom:/);
+
+    // Upgrading a dependency-only cache entry to a full workspace context
+    // must retain the POM as an input to the cached submodule version.
+    await service.loadOrDetectWorkspaceContext(project);
+    const target = { kind: "dependency", group: "net.fabricmc.fabric-api", name: "fabric-screen-handler-api-v1" };
+    const lookup = () => service.synthesizeDependencyTarget({ target, projectPath: project }, target);
+    assert.equal((await lookup()).provenance.cacheHit, true);
+    const pom = join(pomDir, "fabric-api-0.131.0.pom");
+    await writeFile(pom, (await readFile(pom, "utf8")).replace("06488ac19e", "06488ac19c"));
+    await utimes(pom, 1700000000, 1700000000);
+    assert.equal((await lookup()).target.value, "net.fabricmc.fabric-api:fabric-screen-handler-api-v1:2.0.5+06488ac19c");
   });
 });
 

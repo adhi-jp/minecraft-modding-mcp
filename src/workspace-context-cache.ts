@@ -14,13 +14,13 @@ type WorkspaceContextEvidence = {
 /**
  * A stat-based snapshot of one file the detection that produced a
  * `WorkspaceContext` actually read, taken at write time. `read()` re-stats
- * every entry and treats any difference - a changed mtime/size, a file that
+ * every entry and treats any difference - a write, a replacement, a file that
  * appeared, or one that disappeared - as a cache miss, so an edit to a
  * project's build files invalidates the cached context immediately instead
  * of waiting out the TTL.
  */
 type WorkspaceContextFingerprintEntry =
-  | { path: string; mtimeMs: number; size: number }
+  | { path: string; mtimeMs: number; size: number; ino?: number; ctimeMs?: number }
   | { path: string; absent: true };
 
 export type WorkspaceContext = {
@@ -58,8 +58,8 @@ function normalizeKey(projectPath: string): string {
 
 function currentFingerprintEntry(path: string): WorkspaceContextFingerprintEntry {
   try {
-    const stats = statSync(path);
-    return { path, mtimeMs: stats.mtimeMs, size: stats.size };
+    const { mtimeMs, size, ino, ctimeMs } = statSync(path);
+    return { path, mtimeMs, size, ino, ctimeMs };
   } catch {
     // Missing, unreadable, or a broken symlink - all the same "not there"
     // state as far as invalidation cares about.
@@ -83,9 +83,8 @@ export function computeWorkspaceContextFingerprint(
 
 /**
  * Whether any file recorded in `ctx.fingerprint` no longer matches its
- * recorded size/mtime (or its recorded/current absence disagrees). A context
- * with no fingerprint (nothing was recorded, e.g. a dependency-only partial
- * entry) never invalidates on this check - only the TTL applies to it.
+ * recorded stat or its recorded absence. A context without a fingerprint
+ * expires by TTL alone.
  */
 function fingerprintStale(ctx: WorkspaceContext): boolean {
   if (!ctx.fingerprint || ctx.fingerprint.length === 0) {
@@ -93,18 +92,13 @@ function fingerprintStale(ctx: WorkspaceContext): boolean {
   }
   for (const recorded of ctx.fingerprint) {
     const current = currentFingerprintEntry(recorded.path);
-    const recordedAbsent = "absent" in recorded && recorded.absent === true;
-    const currentAbsent = "absent" in current && current.absent === true;
-    if (recordedAbsent !== currentAbsent) {
-      return true;
+    if ("absent" in recorded || "absent" in current) {
+      if (("absent" in recorded) !== ("absent" in current)) return true;
+      continue;
     }
-    if (!recordedAbsent && !currentAbsent) {
-      const recordedStat = recorded as { mtimeMs: number; size: number };
-      const currentStat = current as { mtimeMs: number; size: number };
-      if (recordedStat.mtimeMs !== currentStat.mtimeMs || recordedStat.size !== currentStat.size) {
-        return true;
-      }
-    }
+    if (recorded.mtimeMs !== current.mtimeMs || recorded.size !== current.size ||
+        (recorded.ino !== undefined && recorded.ino !== current.ino) ||
+        (recorded.ctimeMs !== undefined && recorded.ctimeMs !== current.ctimeMs)) return true;
   }
   return false;
 }

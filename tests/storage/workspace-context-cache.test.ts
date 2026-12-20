@@ -202,8 +202,7 @@ test("createWorkspaceContextCache read() misses once a fingerprinted-absent file
 });
 
 test("createWorkspaceContextCache read() ignores fingerprint staleness for an entry with no recorded fingerprint", async () => {
-  // A dependency-only partial entry (workspace-target.ts writes these before
-  // full detection ever ran) carries no fingerprint; only the TTL applies.
+  // Callers can still seed an entry with no fingerprint. Only the TTL applies.
   let now = 0;
   const cache = createWorkspaceContextCache({ clock: () => now });
   cache.write(makeContext({ projectPath: "/tmp/no-fingerprint", detectedAt: now, fingerprint: undefined }));
