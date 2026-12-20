@@ -3,7 +3,6 @@ import test from "node:test";
 
 import {
   scanBraceRange,
-  computeLineBraceDepths,
   extractClassMetadata
 } from "../../src/source/class-source-helpers.ts";
 
@@ -31,16 +30,18 @@ test("scanBraceRange ignores braces inside multi-line block comments", () => {
   assert.equal(range.endLine, 5, "braces inside the block comment must be ignored");
 });
 
-test("computeLineBraceDepths ignores braces in char literals and block comments", () => {
+test("scanBraceRange ignores braces across text blocks, char literals and block comments", () => {
   const lines = [
     "class Foo {",       // depth before: 0
     "  char c = '}';",   // depth before: 1 (the '}' must not decrement)
     "  /* { { */",       // depth before: 1
+    '  String text = """',
+    "    }",
+    '    """;',
     "  int x = 1;",      // depth before: 1
     "}"                  // depth before: 1
   ];
-  const depths = computeLineBraceDepths(lines);
-  assert.deepEqual(depths, [0, 1, 1, 1, 1]);
+  assert.deepEqual(scanBraceRange(lines, 1), { declarationLine: 1, endLine: lines.length });
 });
 
 test("extractClassMetadata folds the import block into one line with the count and 1-based range", () => {

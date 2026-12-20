@@ -245,6 +245,56 @@ test("SourceService getClassMembers scopes decompiledFallback to the requested c
   );
 });
 
+test("decompiled members follow the full declaring type, including literal dollars and record headers", async () => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "service-members-declaring-type-"));
+  const service = new SourceService(buildTestConfig(root));
+  const artifactId = "artifact-declaring-type";
+  seedIndexedArtifact(service, {
+    artifactId, origin: "local-jar", requestedMapping: "mojang", mappingApplied: "mojang",
+    qualityFlags: [], binaryJarPath: join(root, "minecraft-merged.jar"), version: "1.21.10",
+    files: [{
+      filePath: "p/Outer.java",
+      content: [
+        "package p;",
+        "public class Outer {",
+        "  static class A {",
+        "    static class Inner {",
+        "      int wrong;",
+        "    }",
+        "  }",
+        "  static class B {",
+        "    record Inner(int x, int y) {",
+        "      int sum() { return x + y; }",
+        "    }",
+        "  }",
+        "  static class $Special {",
+        "    $Special() {}",
+        "    int value;",
+        "  }",
+        "}"
+      ].join("\n")
+    }, {
+      filePath: "p/Upper/mod/Widget.java",
+      content: "package p.Upper.mod;\npublic class Widget {\n  int width;\n}"
+    }],
+    symbols: []
+  });
+  stubExplorer(service, {});
+  for (const className of ["p.Outer$B$Inner", "p.Outer.B.Inner"]) {
+    const result = await service.getClassMembers({ artifactId, className, mapping: "mojang" });
+    assert.deepEqual(result.decompiledFallback?.fields.map((m) => m.name), ["x", "y"], className);
+    assert.deepEqual(result.decompiledFallback?.methods.map((m) => m.name), ["sum"], className);
+  }
+  const special = await service.getClassMembers({ artifactId, className: "p.Outer$$Special", mapping: "mojang" });
+  assert.deepEqual(special.decompiledFallback?.constructors.map((m) => m.name), ["<init>"]);
+  assert.deepEqual(special.decompiledFallback?.fields.map((m) => m.name), ["value"]);
+  for (const className of ["p.Upper.mod.Widget", "Widget"]) {
+    const result = await service.getClassMembers({ artifactId, className, mapping: "mojang" });
+    assert.deepEqual(result.decompiledFallback?.fields.map((m) => m.name), ["width"], className);
+  }
+});
+
 test("SourceService getClassMembers uses the artifact-namespace lookup name when building decompiledFallback", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await mkdtemp(join(tmpdir(), "service-members-decompiled-fallback-ns-"));

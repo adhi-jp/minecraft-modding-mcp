@@ -262,6 +262,10 @@ function classNameToClassPath(className: string): string {
   return packagePath ? `${packagePath}/${typePath}` : typePath;
 }
 
+function classFilePackagePrefix(filePath: string): string {
+  return filePath.slice(0, filePath.lastIndexOf("/") + 1).replaceAll("/", ".");
+}
+
 function resolveClassFilePath(
   svc: SourceService, artifactId: string, className: string, classPath: string
 ): string | undefined {
@@ -704,7 +708,25 @@ function buildDecompiledFallback(svc: SourceService, artifactId: string, lookupC
   if (!row) {
     return undefined;
   }
-  const extracted = classSourceHelpers.extractDecompiledMembers(lookupClassName, row.filePath, row.content);
+  // Use the resolved package, since it can include uppercase segments.
+  // Sibling types can each have an Inner, and dollars can be literal.
+  const qualified = normalizePathStyle(lookupClassName.trim()).replaceAll("/", ".");
+  const prefix = classFilePackagePrefix(row.filePath);
+  const typeName = qualified.startsWith(prefix) ? qualified.slice(prefix.length) : qualified;
+  const binaryName = typeName.replaceAll(".", "$");
+  const declarations = declarationClassNames(row.filePath, row.content, "");
+  const type = declarations.find((entry) => entry.className === binaryName && TYPE_SYMBOL_KINDS.includes(entry.symbolKind));
+  if (!type) return undefined;
+  const extracted: DecompiledFallback = { constructors: [], fields: [], methods: [], origin: "source-extracted" };
+  for (const entry of declarations) {
+    if (entry.className !== binaryName) continue;
+    const { symbolName: name, line, symbolKind: kind } = entry;
+    if (kind === "field") extracted.fields.push({ name, line, kind });
+    if (kind === "method") {
+      if (name === type.symbolName) extracted.constructors.push({ name: "<init>", line, kind: "constructor" });
+      else extracted.methods.push({ name, line, kind });
+    }
+  }
   const filterByPattern = (list: DecompiledMember[]): DecompiledMember[] => {
     if (!memberPattern) {
       return list;
@@ -1006,15 +1028,16 @@ function resolveNestedTypeChain(
   const fileRow = svc.filesRepo.getFileContent(artifactId, filePath);
   if (!fileRow) return undefined;
   const lines = fileRow.content.split(/\r?\n/);
-  const fileSymbols = extractSymbolsFromSource(filePath, fileRow.content);
-  let currentBody = classSourceHelpers.computeBraceRange(lines, fileSymbols, topSimpleName);
+  const code = stripJavaNoise(lines);
+  const fileSymbols = extractSymbolsFromCode(filePath, code);
+  let currentBody = classSourceHelpers.computeBraceRange(lines, fileSymbols, topSimpleName, code);
   if (!currentBody) return undefined;
 
   const chain: string[] = [];
   // Bounded by the number of type symbols in the file; guards against ever
   // looping on a malformed structure.
   for (let step = 0; step <= fileSymbols.length; step += 1) {
-    const childRanges = classSourceHelpers.computeNestedTypeRanges(lines, fileSymbols, currentBody);
+    const childRanges = classSourceHelpers.computeNestedTypeRanges(lines, fileSymbols, currentBody, code);
     if (childRanges.some((range) => range.declarationLine === targetLine)) {
       return chain;
     }
@@ -1056,7 +1079,7 @@ function matchQualifiedClassDeclaration(row: FileRow, className: string, binaryN
 
   // File lookup can fall back to another same-named type. Verify its package
   // and declaration chain before assigning the caller's qualified name to it.
-  const packagePrefix = filePath.slice(0, filePath.lastIndexOf("/") + 1).replaceAll("/", ".");
+  const packagePrefix = classFilePackagePrefix(filePath);
   const normalizedClassName = binaryNames ? className : className.replaceAll("$", ".");
   if (!normalizedClassName.startsWith(packagePrefix)) return undefined;
   const typeName = normalizedClassName.slice(packagePrefix.length);
@@ -1089,7 +1112,7 @@ function matchQualifiedClassDeclaration(row: FileRow, className: string, binaryN
   let strippedLines: string[] | undefined;
   if (!rootSymbol) {
     lines = row.content.split(/\r?\n/);
-    strippedLines = classSourceHelpers.stripBraceNoise(lines);
+    strippedLines = stripJavaNoise(lines);
     const rootRanges = classSourceHelpers.computeNestedTypeRanges(
       lines, typeSymbols, { declarationLine: 0, endLine: lines.length }, strippedLines
     );
@@ -1102,7 +1125,7 @@ function matchQualifiedClassDeclaration(row: FileRow, className: string, binaryN
   let selectedSymbol = rootSymbol;
   if (typeNames.length > 1) {
     lines ??= row.content.split(/\r?\n/);
-    strippedLines ??= classSourceHelpers.stripBraceNoise(lines);
+    strippedLines ??= stripJavaNoise(lines);
     let body = classSourceHelpers.scanBraceRange(lines, rootSymbol.line, strippedLines);
     for (const typeName of typeNames.slice(1)) {
       const children = classSourceHelpers.computeNestedTypeRanges(lines, typeSymbols, body, strippedLines);
