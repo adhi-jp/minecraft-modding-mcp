@@ -462,6 +462,26 @@ async function searchDeclarationLine(
 
 const FIELD_DECLARATIONS: Array<{ label: string; line: string; name: string }> = [
   {
+    label: "a type-use annotation in decompiled code",
+    line: "  private static final @Nullable MethodHandle UNTRACK = Util.make();",
+    name: "UNTRACK"
+  },
+  {
+    label: "a qualified annotation with arguments",
+    line: '  protected @example.Tag("()") int count;',
+    name: "count"
+  },
+  {
+    label: "an annotation on the array dimension",
+    line: "  private final String @Nullable [] args;",
+    name: "args"
+  },
+  {
+    label: "an inner type of a generic outer type",
+    line: "  private final CachedParseState<S>.Silent silent = new CachedParseState.Silent();",
+    name: "silent"
+  },
+  {
     label: "a multi-argument generic type with an initializer",
     line: "  private final Map<String, Integer> cache = new HashMap<>();",
     name: "cache"
@@ -512,6 +532,11 @@ for (const { label, line, name } of FIELD_DECLARATIONS) {
 
 const METHOD_DECLARATIONS: Array<{ label: string; line: string; name: string }> = [
   {
+    label: "an annotation with arguments before the return type",
+    line: '  public @Tag("test") String title() {',
+    name: "title"
+  },
+  {
     label: "a generic return type",
     line: "  public Map<A, B> get() {",
     name: "get"
@@ -542,6 +567,19 @@ test("searchModSource leaves a declaration that does not start with an access mo
   const asContent = await searchDeclarationLine(line, "names", "content");
   assert.equal(asContent.hits.length, 1);
   assert.equal(asContent.hits[0]?.type, "content");
+});
+
+test("record headers and type declarations with calls on the same line stay searchable as content", async () => {
+  for (const line of [
+    "  public static record Entry(@Nullable String title, int count) {}",
+    "  public class Entry { public void initialize() {} }"
+  ]) {
+    const method = await searchDeclarationLine(line, "Entry", "method");
+    assert.equal(method.hits.length, 0);
+    const content = await searchDeclarationLine(line, "Entry", "content");
+    assert.equal(content.hits[0]?.type, "content");
+    assert.ok(content.hits[0]?.context?.includes(line));
+  }
 });
 
 test("searchModSource preserves dollar signs in mixin field and method names", async () => {

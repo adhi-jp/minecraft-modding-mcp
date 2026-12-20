@@ -9,6 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `mod-search` recognizes fields with type annotations and uses the declared method name even when an annotation has arguments. Java record headers now count as content instead of methods.
 - Replacing a JAR while preserving its size and modification time could leave class listings, decompiled source or remapped output stale. Mod decompilation and remapping may rebuild existing cached results once after the update.
 - A `dependency` lookup now picks up changes to the project's `gradle.properties`, the available Gradle module versions and the umbrella POM used to select a version. Previously it could keep using an outdated version for up to five minutes.
 - The deprecated `manage-cache` now rejects a `jarPath` or `projectPath` that becomes empty after normalization, such as `/`. A cleanup with such a selector could otherwise delete unrelated entries.

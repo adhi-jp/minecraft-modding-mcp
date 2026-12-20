@@ -10,6 +10,7 @@ import { analyzeModJar } from "./mod-analyzer.js";
 import { RegexBudget } from "./regex-budget.js";
 import { extractLineContext, sourcePathToFqcn } from "./source/shared-utils.js";
 import { iterateJavaEntriesAsUtf8 } from "./source-jar-reader.js";
+import { memberDeclarationText } from "./symbols/symbol-extractor.js";
 
 type SearchModSourceSearchType = "class" | "method" | "field" | "content" | "all";
 
@@ -49,15 +50,15 @@ const REGEX_FILE_BATCH_SIZE = DECOMPILED_JAVA_READ_CONCURRENCY;
 /** How the regex budget error tells a mod-search caller to search less text. */
 const REGEX_BUDGET_NARROWING = 'Or search class names only with searchType "class".';
 
-const METHOD_PATTERN = /^\s*(public|private|protected)\s+.*\(/;
+const ACCESS_MODIFIER = /^\s*(?:public|private|protected)\s+/;
 // A field declaration: a line that starts with an access modifier, then any
 // number of the other modifiers, a qualified type with an optional generic
-// argument list (spaces and commas allowed, no `(`, `)`, `;` or `=`) and `[]`
-// pairs, then the name and `;` or `=`. Every quantified group is a fixed keyword
+// argument list (spaces and commas allowed, no `(`, `)`, `;` or `=`), nested
+// type and array pairs, then the name and `;` or `=`. Each repeat uses a keyword
 // or a single character class followed by a distinct delimiter, so no input
 // backtracks catastrophically.
 const FIELD_PATTERN =
-  /^\s*(?:public|protected|private)\s+(?:(?:static|final|volatile|transient)\s+)*[\w.$]+(?:<[^();=]*>)?(?:\[\])*\s+([\w$]+)\s*[;=]/;
+  /^(?:public|protected|private)\s+(?:(?:static|final|volatile|transient)\s+)*[\w.$]+(?:<[^();=]*>(?:\.[\w$]+)*)?(?:\s*\[\])*\s+([\w$]+)\s*[;=]/;
 
 /** The query as a regex; `literal` when it was not a valid one and is matched as escaped text. */
 function buildRegex(query: string): { regex: RegExp; literal: boolean } {
@@ -84,7 +85,7 @@ function batchFile(className: string, filePath: string, lines: string[] | undefi
  * A hit position in a batch: the class name of file `file` (line -1), or its
  * line `line` (0-based) with the line's type.
  */
-type BatchMatch = { file: number; line: number; lineType?: "method" | "field" | "content"; fieldName?: string };
+type BatchMatch = { file: number; line: number; lineType?: "method" | "field" | "content"; memberName?: string };
 
 /**
  * Runs the caller's regex over the batch in order: each file's simple class
@@ -122,12 +123,14 @@ function findBatchMatches(
         continue;
       }
       const text = lines[line]!;
-      const fieldName = FIELD_PATTERN.exec(text)?.[1];
-      const lineType = fieldName !== undefined ? "field" : METHOD_PATTERN.test(text) ? "method" : "content";
+      const declaration = ACCESS_MODIFIER.test(text) ? memberDeclarationText(text) : undefined;
+      const fieldName = declaration ? FIELD_PATTERN.exec(declaration)?.[1] : undefined;
+      const methodName = !fieldName && declaration?.includes("(") ? extractMethodName(declaration) : undefined;
+      const lineType = fieldName ? "field" : methodName ? "method" : "content";
       if (searchType !== "all" && searchType !== lineType) {
         continue;
       }
-      matches.push({ file, line, lineType, fieldName });
+      matches.push({ file, line, lineType, memberName: fieldName ?? methodName });
       if (matches.length >= maxHits) {
         return matches;
       }
@@ -144,7 +147,7 @@ function batchMatchHit(file: BatchFile, match: BatchMatch): SearchModSourceHit {
   const lines = file.lines!;
   return {
     type: match.lineType,
-    name: match.fieldName ?? (match.lineType === "method" ? extractMethodName(lines[match.line]!) : file.className),
+    name: match.memberName ?? file.className,
     file: file.filePath,
     line: match.line + 1,
     context: extractLineContext(lines, match.line)

@@ -115,6 +115,13 @@ function withoutAnnotations(text: string): string {
   return text.includes("@") ? text.replace(ANY_ANNOTATION, "").trim() : text;
 }
 
+/** A single-line member search must ignore parentheses in annotations and record headers. */
+export function memberDeclarationText(rawLine: string): string | undefined {
+  const line = withoutAnnotations(stripJavaNoise([rawLine])[0]!.trim());
+  if (CLASS_DECLARATION.test(line) || ANNOTATION_TYPE_DECLARATION.test(line)) return undefined;
+  return line;
+}
+
 function matchMethodDeclaration(text: string): RegExpMatchArray | null {
   return text.match(METHOD_BLOCK_DECLARATION) ?? text.match(METHOD_ABSTRACT_DECLARATION);
 }
