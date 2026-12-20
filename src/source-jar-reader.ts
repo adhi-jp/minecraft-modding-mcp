@@ -874,42 +874,48 @@ export async function collectMatchedJarEntriesAsBuffers(
   );
 }
 
+// Bound read-ahead by the actual streaming limit, never by sizes claimed in
+// the ZIP directory. Unbounded or very large entries are read one at a time.
+const MAX_JAVA_BATCH_BYTES = 8 * 1024 * 1024;
+const MAX_JAVA_BATCH_FILES = 8;
+
 export async function* iterateJavaEntriesAsUtf8(
   jarPath: string, maxBytes?: number
 ): AsyncGenerator<JavaEntryText> {
+  const batchSize = maxBytes !== undefined && maxBytes > 0
+    ? Math.max(1, Math.min(MAX_JAVA_BATCH_FILES, Math.floor(MAX_JAVA_BATCH_BYTES / maxBytes)))
+    : 1;
   const zipFile = await openZipFile(jarPath);
   try {
     while (true) {
-      const entry = await readNextEntry(zipFile);
-      if (!entry) {
-        break;
-      }
-      if (!hasJavaSourceExtension(entry.fileName)) {
-        continue;
-      }
-      if (!isSecureJarEntryPath(entry.fileName)) {
-        continue;
+      const batch: ZipEntry[] = [];
+      let directoryError: unknown;
+      try {
+        while (batch.length < batchSize) {
+          const entry = await readNextEntry(zipFile);
+          if (!entry) break;
+          if (hasJavaSourceExtension(entry.fileName) && isSecureJarEntryPath(entry.fileName)) {
+            batch.push(entry);
+          }
+        }
+      } catch (error) {
+        directoryError = error;
       }
 
-      let buf: Buffer;
-      try {
-        buf = await readEntryStream(zipFile, entry, jarPath, maxBytes);
-      } catch (err) {
-        if (err instanceof EntryTooLargeError) {
-          log("warn", "source_jar.entry_too_large", {
-            jarPath,
-            entryPath: entry.fileName,
-            maxBytes
-          });
+      // Settle all streams before yielding so an early return leaves no work
+      // outstanding. Report failures in archive order, after any valid prefix.
+      const reads = await Promise.allSettled(batch.map((entry) => readEntryStream(zipFile, entry, jarPath, maxBytes)));
+      for (const [index, read] of reads.entries()) {
+        const filePath = batch[index]!.fileName;
+        if (read.status === "rejected") {
+          if (!(read.reason instanceof EntryTooLargeError)) throw read.reason;
+          log("warn", "source_jar.entry_too_large", { jarPath, entryPath: filePath, maxBytes });
           continue;
         }
-        throw err;
+        yield { filePath, content: decodeUtf8OrThrow(read.value, jarPath, filePath) };
       }
-      const content = decodeUtf8OrThrow(buf, jarPath, entry.fileName);
-      yield {
-        filePath: entry.fileName,
-        content
-      };
+      if (directoryError) throw directoryError;
+      if (batch.length < batchSize) break;
     }
   } finally {
     zipFile.close();

@@ -143,6 +143,55 @@ test("iterateJavaEntriesAsUtf8 skips entries exceeding maxBytes limit", async ()
   assert.deepEqual(collected, ["com/example/Small.java"]);
 });
 
+test("Java read-ahead stays bounded by the configured entry limit and stops with its reader", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-java-batch-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  await createJar(jarPath, Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`File${i}.java`, `// ${i}`])));
+  const streams = t.mock.method(yauzl.ZipFile.prototype, "openReadStream");
+
+  for (const limit of [1_000_000, 4 * 1024 * 1024, 10_000_000, undefined]) {
+    streams.mock.resetCalls();
+    const entries = iterateJavaEntriesAsUtf8(jarPath, limit);
+    try {
+      assert.equal((await entries.next()).value?.filePath, "File0.java");
+      const reads = streams.mock.callCount();
+      if (limit === 1_000_000) assert.ok(reads > 1, "ordinary source entries are read in batches");
+      if (limit === undefined || limit > 8 * 1024 * 1024) assert.equal(reads, 1);
+      else assert.ok(reads <= 8 && reads * limit <= 8 * 1024 * 1024);
+    } finally {
+      await entries.return(undefined);
+    }
+  }
+});
+
+test("a read-ahead error is reported at its own entry, after earlier valid Java files", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-java-order-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  await createCraftedJar(jarPath, [
+    { name: "A.java", data: "// first", method: "deflate" },
+    { name: "A.java", data: "// second" },
+    { name: "B.java", data: Buffer.from([0xff]) },
+    { name: "C.java", data: "bad length", method: "deflate", declaredUncompressedSize: 1 }
+  ]);
+  const entries = iterateJavaEntriesAsUtf8(jarPath, 1024);
+  assert.equal((await entries.next()).value?.content, "// first");
+  assert.equal((await entries.next()).value?.content, "// second");
+  await assert.rejects(entries.next(), /B\.java.*not valid UTF-8/);
+  assert.equal((await entries.next()).done, true);
+});
+
+test("a broken directory after Java entries does not swallow a partial batch", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "reader-java-directory-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const jarPath = join(root, "sample.jar");
+  await createJar(jarPath, { "A.java": "// first", "../B.java": "// invalid" });
+  const entries = iterateJavaEntriesAsUtf8(jarPath, 1024);
+  assert.equal((await entries.next()).value?.content, "// first");
+  await assert.rejects(entries.next(), /invalid relative path/i);
+});
+
 test("sourceJarReader checks .java suffix without lowercasing every entry name", async () => {
   const source = await readFile("src/source-jar-reader.ts", "utf8");
 
