@@ -9,6 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- With `mapping` set, a symbol regex such as `get..Name` keeps its wildcards instead of being treated as a qualified class name.
 - `member-list` now follows the full nesting of a class when falling back to decompiled source. Two nested classes with the same simple name could return each other's members.
 - `mod-search` recognizes fields with type annotations and uses the declared method name even when an annotation has arguments. Java record headers now count as content instead of methods.
 - Replacing a JAR while preserving its size and modification time could leave class listings, decompiled source or remapped output stale. Mod decompilation and remapping may rebuild existing cached results once after the update.

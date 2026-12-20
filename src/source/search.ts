@@ -813,14 +813,16 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         translationPackagePrefix = name.slice(0, lastDot);
       }
     };
-    const identityQuery = intent === "symbol" && originalQuery.includes(".") && /^[\w.$]+$/.test(originalQuery)
-      && input.queryNamespace !== undefined && (
-        input.queryNamespace === artifactMapping || (
-          isProvenUnobfuscatedArtifact(svc, artifact) &&
-          ((input.queryNamespace === "mojang" && artifactMapping === "obfuscated")
-            || (input.queryNamespace === "obfuscated" && artifactMapping === "mojang"))
-        )
-      );
+    // Even in regex mode a qualified name is translated. Empty segments
+    // (as in "." or "get..Value") can only be part of the expression.
+    const qualifiedQuery = intent === "symbol" && /^[\w$]+(?:\.[\w$]+)+$/.test(originalQuery);
+    const identityQuery = qualifiedQuery && input.queryNamespace !== undefined && (
+      input.queryNamespace === artifactMapping || (
+        isProvenUnobfuscatedArtifact(svc, artifact) &&
+        ((input.queryNamespace === "mojang" && artifactMapping === "obfuscated")
+          || (input.queryNamespace === "obfuscated" && artifactMapping === "mojang"))
+      )
+    );
     if (identityQuery) {
       prepareSymbolQuery(originalQuery);
     }
@@ -842,7 +844,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       && artifact.version
       && !identityQuery
     ) {
-      if (intent === "symbol" && originalQuery.includes(".") && /^[\w.$]+$/.test(originalQuery)) {
+      if (qualifiedQuery) {
         try {
           const translated = await svc.mappingService.findMapping({
             version: artifact.version,

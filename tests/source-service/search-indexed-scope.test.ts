@@ -1091,3 +1091,18 @@ test("SourceService unmatched resource scope keeps its warning text and code", a
     }
   });
 });
+
+test("a regex symbol query with a mapping keeps dots as wildcards across pages", async () => {
+  const { service, resolved } = await getScopeFixture();
+  const input = {
+    artifactId: resolved.artifactId, queryNamespace: "obfuscated" as const,
+    intent: "symbol" as const, query: "Scoped..edle", match: "regex" as const, limit: 3
+  };
+  const first = await service.searchClassSource(input);
+  const control = await service.searchClassSource({ ...input, queryNamespace: undefined, limit: 6 });
+  assert.equal(control.hits.length, 6);
+  assert.deepEqual(first.hits, control.hits.slice(0, 3));
+  assert.ok(first.nextCursor);
+  const second = await service.searchClassSource({ ...input, cursor: first.nextCursor });
+  assert.deepEqual(second.hits, control.hits.slice(3));
+});
