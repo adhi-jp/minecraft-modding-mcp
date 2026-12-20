@@ -401,10 +401,7 @@ function parseLegacyForgeMod(content: string): Partial<ModAnalysisResult> {
 // Main export
 // ---------------------------------------------------------------------------
 
-export async function analyzeModJar(
-  jarPath: string,
-  options?: AnalyzeModOptions
-): Promise<ModAnalysisResult> {
+async function inspectModDirectory(jarPath: string, includeClasses = false) {
   let resolvedPath: string;
   try {
     resolvedPath = normalizeJarPath(jarPath);
@@ -430,17 +427,31 @@ export async function analyzeModJar(
     });
   }
 
-  // Class counting
-  const classEntries = entries.filter((e) => e.endsWith(".class"));
-  const javaEntries = entries.filter((e) => e.endsWith(".java"));
-  const classCount = classEntries.length;
-  const classes = options?.includeClasses ? classEntries : undefined;
-  const jarKind: ModJarKind =
-    classEntries.length > 0 && javaEntries.length > 0
-      ? "mixed"
-      : javaEntries.length > 0
-        ? "source"
-        : "binary";
+  let classCount = 0;
+  let hasSources = false;
+  const classes: string[] | undefined = includeClasses ? [] : undefined;
+  for (const entry of entries) {
+    if (entry.endsWith(".class")) {
+      classCount++;
+      classes?.push(entry);
+    } else if (entry.endsWith(".java")) {
+      hasSources = true;
+    }
+  }
+  const jarKind: ModJarKind = hasSources ? (classCount > 0 ? "mixed" : "source") : "binary";
+  return { resolvedPath, entries, classCount, classes, jarKind };
+}
+
+/** Search needs only the directory to choose between source and binary handling. */
+export async function detectModJarKind(jarPath: string): Promise<ModJarKind> {
+  return (await inspectModDirectory(jarPath)).jarKind;
+}
+
+export async function analyzeModJar(
+  jarPath: string,
+  options?: AnalyzeModOptions
+): Promise<ModAnalysisResult> {
+  const { resolvedPath, entries, classCount, classes, jarKind } = await inspectModDirectory(jarPath, options?.includeClasses);
 
   // Detect loader and parse metadata
   let loader: ModLoader = "unknown";

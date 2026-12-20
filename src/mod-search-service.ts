@@ -1,12 +1,13 @@
-import { readFile } from "node:fs/promises";
+import { readFile as readFileCallback } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 import { mapWithConcurrencyLimit } from "./concurrency.js";
 import { createError, ERROR_CODES } from "./errors.js";
 import { log } from "./logger.js";
 import { ModDecompileService } from "./mod-decompile-service.js";
 import { validateAndNormalizeJarPath } from "./path-resolver.js";
-import { analyzeModJar } from "./mod-analyzer.js";
+import { detectModJarKind } from "./mod-analyzer.js";
 import { RegexBudget } from "./regex-budget.js";
 import { extractLineContext, sourcePathToFqcn } from "./source/shared-utils.js";
 import { iterateJavaEntriesAsUtf8 } from "./source-jar-reader.js";
@@ -41,12 +42,17 @@ export type SearchModSourceOutput = {
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const MAX_QUERY_LENGTH = 200;
+// The callback API has lower per-file overhead for the many small files
+// in a decompiled mod. Keep each batch asynchronous and bounded.
+const readFile = promisify(readFileCallback);
 const DECOMPILED_JAVA_READ_CONCURRENCY = 8;
 /**
  * Files matched per regex budget run. Files are read outside the budget a
  * batch at a time, decompiled ones concurrently; one vm call costs about 0.2 ms.
  */
 const REGEX_FILE_BATCH_SIZE = DECOMPILED_JAVA_READ_CONCURRENCY;
+// A decompiled class-name search already has every name in memory.
+const REGEX_CLASS_NAME_BATCH_SIZE = 256;
 /** How the regex budget error tells a mod-search caller to search less text. */
 const REGEX_BUDGET_NARROWING = 'Or search class names only with searchType "class".';
 
@@ -219,8 +225,7 @@ export class ModSearchService {
     }
     const startedAt = performance.now();
 
-    const jarAnalysis = await analyzeModJar(jarPath);
-    if (jarAnalysis.jarKind === "source") {
+    if (await detectModJarKind(jarPath) === "source") {
       warnings.push("Detected source jar; searching Java entries directly without decompilation.");
       const directResult = await this.searchSourceJarEntriesDirect({
         jarPath,
@@ -256,22 +261,12 @@ export class ModSearchService {
     let totalHits = 0;
     let reachedLimit = false;
 
-    for (
-      let batchStartIndex = 0;
-      batchStartIndex < classNames.length;
-      batchStartIndex += DECOMPILED_JAVA_READ_CONCURRENCY
-    ) {
-      if (hits.length >= limit) {
-        reachedLimit = true;
-        break;
-      }
-
-      const batchClassNames = classNames.slice(
-        batchStartIndex,
-        batchStartIndex + DECOMPILED_JAVA_READ_CONCURRENCY
-      );
+    const readLines = searchesLines(searchType);
+    const batchSize = readLines ? REGEX_FILE_BATCH_SIZE : REGEX_CLASS_NAME_BATCH_SIZE;
+    for (let batchStartIndex = 0; batchStartIndex < classNames.length; batchStartIndex += batchSize) {
+      const batchClassNames = classNames.slice(batchStartIndex, batchStartIndex + batchSize);
       // The batch's files are read and split into lines outside the regex budget.
-      const contents = searchesLines(searchType)
+      const contents = readLines
         ? await mapWithConcurrencyLimit(
           batchClassNames,
           DECOMPILED_JAVA_READ_CONCURRENCY,

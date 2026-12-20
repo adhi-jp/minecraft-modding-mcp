@@ -10,6 +10,7 @@ import { ERROR_CODES } from "../../src/errors.ts";
 import type { DecompileModJarOutput } from "../../src/mod-decompile-service.ts";
 import { ModSearchService } from "../../src/mod-search-service.ts";
 import { regexBudgetDefaults } from "../../src/regex-budget.ts";
+import { __getZipOpenCount } from "../../src/source-jar-reader.ts";
 import { createJar } from "../helpers/zip.ts";
 
 test("searchModSource sets truncated at limit and preserves first decompile warnings", async () => {
@@ -140,6 +141,24 @@ test("searchModSource normalizes jarPath before decompile delegation", async () 
 
   assert.equal(result.totalHits, 0);
   assert.deepEqual(delegatedJarPaths, [realpathSync(jarPath)]);
+});
+
+test("class-only mod search keeps name order over multiple batches without reading Java bodies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mod-search-names-"));
+  const jarPath = join(root, "demo.jar");
+  await createJar(jarPath, {
+    "com/example/Foo.java": "class Foo {}",
+    "com/example/Foo.class": Buffer.alloc(4),
+    "fabric.mod.json": JSON.stringify({ id: "demo", version: "1.0" })
+  });
+  const names = Array.from({ length: 600 }, (_, i) => `com.example.File${i}`);
+  const service = new ModSearchService(buildDecompiledStub(root, names) as any);
+  (service as any).readDecompiledClassFile = () => assert.fail("class search must use names alone");
+  const opens = __getZipOpenCount();
+  const result = await service.searchModSource({ jarPath, searchType: "class", query: "^File(1|303|588|599)$", limit: 3 });
+  assert.equal(__getZipOpenCount() - opens, 1, "routing a mixed jar needs only the directory, not mod metadata");
+  assert.deepEqual(result.hits.map((hit) => hit.name), [names[1], names[303], names[588]]);
+  assert.equal(result.truncated, true);
 });
 
 test("searchModSource rejects overly long queries", async () => {
