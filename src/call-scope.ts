@@ -156,7 +156,7 @@ export function recordCallWarnings(warnings: ReadonlyArray<CallScopeWarning>): v
 /**
  * Runs `task` with a reader of `jarPath`. Inside a call the reader is shared
  * with every other read of the same jar identity (`identity` names the file's
- * size and mtime, so a rewritten jar gets a new reader) and the call closes
+ * stat fields, so a rewritten jar gets a new reader) and the call closes
  * it; outside a call the reader is opened for this task and closed after it.
  * The task must not keep the reader after it settles.
  */

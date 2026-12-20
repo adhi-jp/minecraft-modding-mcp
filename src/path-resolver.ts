@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync, type Stats } from "node:fs";
 import { extname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { JarStatStamp } from "./types.js";
@@ -83,6 +83,11 @@ export function buildJarSignature(stats: { mtimeMs: number; size: number }): str
   return `${Math.trunc(stats.mtimeMs)}:${stats.size}`;
 }
 
+/** Internal cache key for a file at a known path, including same-mtime replacements. */
+export function buildJarCacheIdentity(stats: Pick<Stats, "size" | "mtimeMs" | "ino" | "ctimeMs">): string {
+  return `${stats.size}:${stats.mtimeMs}:${stats.ino}:${stats.ctimeMs}`;
+}
+
 /**
  * Read a jar's stat stamp: it stats the file, it does not read a byte of it.
  *
@@ -90,15 +95,16 @@ export function buildJarSignature(stats: { mtimeMs: number; size: number }): str
  * derived and composed in `src/artifact-identity.ts`; nothing this returns is
  * an artifactId, and nothing keys an artifact by it.
  *
- * Its one production caller is the `jarSignature` field in
- * `src/minecraft-explorer-service.ts`, which publishes this stat-based value to
- * callers of `get-project-context`.
+ * The public jarSignature stays path/mtime/size based. The internal cache
+ * also tracks replacement and writes that preserve modification time, just
+ * like the local content digest cache.
  */
-export function readJarStatStamp(jarPath: string): JarStatStamp {
+export function readJarStatStamp(jarPath: string): JarStatStamp & { cacheIdentity: string } {
   const resolvedPath = normalizeJarPath(jarPath);
   const stats = statSync(resolvedPath);
   return {
     sourcePath: resolvedPath,
+    cacheIdentity: buildJarCacheIdentity(stats),
     sourceArtifactId: createHash("sha256").update(`jar|${resolvedPath}|${buildJarSignature(stats)}`).digest("hex"),
     signature: buildJarSignature(stats),
     signatureParts: {

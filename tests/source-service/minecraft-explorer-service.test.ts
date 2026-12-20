@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, stat, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
+import { CallScope, runInCallScope } from "../../src/call-scope.ts";
 import { ERROR_CODES } from "../../src/errors.ts";
 import { MinecraftExplorerService } from "../../src/minecraft-explorer-service.ts";
 import { __getZipOpenCount, __resetZipOpenCount } from "../../src/source-jar-reader.ts";
@@ -648,6 +649,32 @@ test("MinecraftExplorerService reloads a same-size jar rewrite when its modifica
   assert.deepEqual(first.methods.map((method) => method.name), ["first"]);
   assert.deepEqual(second.methods.map((method) => method.name), ["other"]);
   assert.notEqual(second.context.jarSignature, first.context.jarSignature);
+});
+
+test("a replacement jar with preserved size and mtime refreshes signatures and the shared reader", async () => {
+  const root = await mkdtemp(join(tmpdir(), "explorer-cache-replace-"));
+  const write = async (name: string, method: string) => {
+    const path = await createExplorerJar(root, name, {
+      "demo/Probe.class": buildClassFile({
+        internalName: "demo/Probe",
+        methods: [{ name: method, descriptor: "()V", accessFlags: ACC_PUBLIC }]
+      })
+    });
+    await utimes(path, 1600000000, 1600000000);
+    return path;
+  };
+  const jarPath = await write("original.jar", "first");
+  const replacement = await write("replacement.jar", "other");
+  const service = createService(root);
+  const query = { jarPath, fqn: "demo.Probe" };
+  await runInCallScope(new CallScope(), async () => {
+    const original = await service.getSignature(query);
+    assert.equal(original.methods[0]?.name, "first");
+    await rename(replacement, jarPath);
+    const updated = await service.getSignature(query);
+    assert.equal(updated.methods[0]?.name, "other");
+    assert.equal(updated.context.jarSignature, original.context.jarSignature, "the public stamp still uses mtime and size");
+  });
 });
 
 test("MinecraftExplorerService reuses unchanged signatures without reopening the jar", async () => {

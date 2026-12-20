@@ -846,8 +846,7 @@ export class MinecraftExplorerService {
     const jarStat = readJarStatStamp(jarPath);
     const cacheKey = [
       jarPath,
-      jarStat.signatureParts.mtimeMs,
-      jarStat.signatureParts.size,
+      jarStat.cacheIdentity,
       fqn,
       access,
       includeSynthetic ? "1" : "0",
@@ -872,7 +871,7 @@ export class MinecraftExplorerService {
     // call closes it; otherwise it is opened for this read and closed after.
     const { parsed, hierarchyClasses, warnings } = await withJarEntryReader(
       jarPath,
-      `${jarStat.signatureParts.size}|${jarStat.signatureParts.mtimeMs}`,
+      jarStat.cacheIdentity,
       async (reader) => {
         let parsed: ParsedClassFile;
         let classBuffer: Buffer;

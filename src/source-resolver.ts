@@ -28,7 +28,7 @@ import {
   resolveCachedDownload,
   type CacheFreshness
 } from "./repo-downloader.js";
-import { normalizeJarPath } from "./path-resolver.js";
+import { buildJarCacheIdentity, normalizeJarPath } from "./path-resolver.js";
 import {
   composeArtifactId,
   contentDigestSignature,
@@ -157,8 +157,7 @@ const jarArchiveObservations: JarInspectionMemo<JarArchiveObservation | undefine
 
 function jarFileStamp(jarPath: string): string | undefined {
   try {
-    const stats = statSync(jarPath);
-    return `${stats.size}:${stats.mtimeMs}:${stats.ino}:${stats.ctimeMs}`;
+    return buildJarCacheIdentity(statSync(jarPath));
   } catch {
     return undefined;
   }

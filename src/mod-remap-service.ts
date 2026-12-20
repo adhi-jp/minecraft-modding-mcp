@@ -18,6 +18,7 @@ import { resolveTinyMappingFile, type ResolvedTinyMapping } from "./mapping-serv
 import { resolveMojangTinyFile } from "./mojang-tiny-mapping-service.js";
 import { analyzeModJar, type ModLoader } from "./mod-analyzer.js";
 import { normalizePathForHost } from "./path-converter.js";
+import { buildJarCacheIdentity } from "./path-resolver.js";
 import { detectFabricLikeInputNamespace } from "./source-jar-reader.js";
 import { remapJar } from "./tiny-remapper-service.js";
 import { resolveTinyRemapperJar } from "./tiny-remapper-resolver.js";
@@ -151,7 +152,7 @@ function buildCacheKey(
   mappingIdentity: string
 ): string {
   const stat = statSync(inputJar, { throwIfNoEntry: false });
-  const signature = stat ? `${stat.mtimeMs}:${stat.size}` : "unknown";
+  const signature = stat ? buildJarCacheIdentity(stat) : "unknown";
   return createHash("sha256")
     .update(
       `${REMAP_PIPELINE_VERSION}|${inputJar}|${signature}|${fromNamespace}|${targetNamespace}|${mcVersion}|${mappingIdentity}`

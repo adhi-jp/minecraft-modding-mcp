@@ -832,7 +832,7 @@ test("mod-remap leaves out the remap-cache notice and keeps the warnings that ne
   const version = "1.21.1";
   const stat = statSync(unclassifiedJar);
   const key = createHash("sha256")
-    .update(`v3|${unclassifiedJar}|${stat.mtimeMs}:${stat.size}|intermediary|mojang|${version}|${version}-mojang-merged.tiny`)
+    .update(`v3|${unclassifiedJar}|${stat.size}:${stat.mtimeMs}:${stat.ino}:${stat.ctimeMs}|intermediary|mojang|${version}|${version}-mojang-merged.tiny`)
     .digest("hex");
   mkdirSync(join(cacheDir, "remapped-mods"), { recursive: true });
   const cached = Buffer.from("cached remap output");

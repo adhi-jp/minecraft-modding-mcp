@@ -64,7 +64,7 @@ function scopedCachePath(
   mappingIdentity?: string
 ): string {
   const stat = statSync(inputJar, { throwIfNoEntry: false });
-  const signature = stat ? `${stat.mtimeMs}:${stat.size}` : "unknown";
+  const signature = stat ? `${stat.size}:${stat.mtimeMs}:${stat.ino}:${stat.ctimeMs}` : "unknown";
   const identity =
     mappingIdentity ??
     (targetNamespace === "mojang"
@@ -104,19 +104,36 @@ function fakeClassBytesForNamespace(namespace: "intermediary" | "mojang"): Buffe
 
 async function createMinimalFabricJar(
   path: string,
-  namespace: "intermediary" | "mojang" = "intermediary"
+  namespace: "intermediary" | "mojang" = "intermediary",
+  version = "1.0.0"
 ): Promise<void> {
   const { createJar } = await import("../helpers/zip.ts");
   await createJar(path, {
     "fabric.mod.json": JSON.stringify({
       schemaVersion: 1,
       id: "example-mod",
-      version: "1.0.0",
+      version,
       depends: { minecraft: "1.21.1" }
     }),
     "com/example/ExampleMod.class": fakeClassBytesForNamespace(namespace)
   });
 }
+
+test("remapModJar does not copy a cached output from a same-size jar with the same mtime", async (t) => {
+  const root = makeTempDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = makeTestConfig(root);
+  const inputJar = join(root, "mod.jar");
+  const outputJar = join(root, "out.jar");
+  const replacement = join(root, "replacement.jar");
+  for (const version of ["1.0.0", "1.0.1"]) {
+    await createMinimalFabricJar(replacement, "mojang", version);
+    fs.utimesSync(replacement, 1700000000, 1700000000);
+    fs.renameSync(replacement, inputJar);
+    await remapModJar({ inputJar, outputJar, targetMapping: "mojang" }, config);
+    assert.deepEqual(readFileSync(outputJar), readFileSync(inputJar), version);
+  }
+});
 
 test("remapModJar rejects non-.jar input", async () => {
   const tempDir = makeTempDir();
