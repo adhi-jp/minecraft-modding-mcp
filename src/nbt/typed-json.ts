@@ -110,36 +110,43 @@ function validateLongString(value: unknown, pointer: string): ValidationResult {
   return { ok: true };
 }
 
-function validateLongStringArray(value: unknown, pointer: string): ValidationResult {
+type ArrayType = "byteArray" | "intArray" | "longArray";
+
+function validateArrayEntry(type: ArrayType, value: unknown, pointer: string): ValidationResult {
+  if (type === "longArray") return validateLongString(value, pointer);
+  return type === "byteArray"
+    ? validateIntegerInRange(value, -128, 127, pointer, "int8-array")
+    : validateIntegerInRange(value, -2147483648, 2147483647, pointer, "int32-array");
+}
+
+function validateArray(type: ArrayType, value: unknown, pointer: string): ValidationResult {
   if (!Array.isArray(value)) {
-    return fail(pointer, "int64-decimal-string-array", value);
+    const expected = type === "longArray" ? "int64-decimal-string-array" : type === "byteArray" ? "int8-array" : "int32-array";
+    return fail(pointer, expected, value);
   }
   for (let i = 0; i < value.length; i += 1) {
-    const result = validateLongString(value[i], `${pointer}/${i}`);
-    if (!result.ok) {
-      return result;
-    }
+    const result = validateArrayEntry(type, value[i], `${pointer}/${i}`);
+    if (!result.ok) return result;
   }
   return { ok: true };
 }
 
-function validateNumericArray(
-  value: unknown,
-  pointer: string,
-  expectedType: string,
-  min: number,
-  max: number
-): ValidationResult {
-  if (!Array.isArray(value)) {
-    return fail(pointer, expectedType, value);
+/** Only an inserted or replaced entry can invalidate a previously valid payload. */
+export function validateTypedNbtEntry(node: NbtNode, payloadPointer: string, key: string): ValidationResult {
+  if (node.type === "compound") {
+    return validateNode(node.value[key], `${payloadPointer}/${escapePointerToken(key)}`);
   }
-  for (let i = 0; i < value.length; i += 1) {
-    const result = validateIntegerInRange(value[i], min, max, `${pointer}/${i}`, expectedType);
-    if (!result.ok) {
-      return result;
-    }
+  if (node.type === "list" && node.elementType === "end") {
+    return fail(payloadPointer, "empty-array-for-end-list", node.value);
   }
-  return { ok: true };
+  if (node.type === "list" || node.type === "byteArray" || node.type === "intArray" || node.type === "longArray") {
+    const index = key === "-" ? node.value.length - 1 : Number(key);
+    const pointer = `${payloadPointer}/${index}`;
+    return node.type === "list"
+      ? validateTypedNbtNode(node.value[index], pointer, node.elementType)
+      : validateArrayEntry(node.type, node.value[index], pointer);
+  }
+  return fail(payloadPointer, "container", node.value);
 }
 
 function validateNode(value: unknown, pointer: string): ValidationResult {
@@ -195,17 +202,9 @@ function validateNode(value: unknown, pointer: string): ValidationResult {
       }
       return { ok: true };
     case "byteArray":
-      return validateNumericArray(node.value, `${pointer}/value`, "int8-array", -128, 127);
     case "intArray":
-      return validateNumericArray(
-        node.value,
-        `${pointer}/value`,
-        "int32-array",
-        -2147483648,
-        2147483647
-      );
     case "longArray":
-      return validateLongStringArray(node.value, `${pointer}/value`);
+      return validateArray(nodeType, node.value, `${pointer}/value`);
     case "list": {
       const elementType = node.elementType;
       if (typeof elementType !== "string" || !LIST_ELEMENT_TYPE_SET.has(elementType)) {

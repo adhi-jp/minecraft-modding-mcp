@@ -397,6 +397,25 @@ test("applyJsonPatch rejects traversal into a non-container value", () => {
   );
 });
 
+test("entry edits validate the changed element immediately and report the actual append index", () => {
+  for (const [root, value, pointer] of [
+    [{ type: "byteArray", value: [1] }, 128, "/root/value/1"],
+    [{ type: "intArray", value: [1] }, 1.5, "/root/value/1"],
+    [{ type: "longArray", value: ["1"] }, "9223372036854775808", "/root/value/1"],
+    [{ type: "list", elementType: "int", value: [] }, { type: "short", value: 2 }, "/root/value/0/type"],
+    [{ type: "list", elementType: "end", value: [] }, { type: "int", value: 2 }, "/root/value"]
+  ] as const) {
+    const source = { rootName: "", root } as TypedNbtDocument;
+    assert.throws(
+      () => applyJsonPatch(source, [
+        { op: "add", path: "/root/value/-", value },
+        { op: "remove", path: "/root/value/0" }
+      ]),
+      expectAppErrorCode(ERROR_CODES.JSON_PATCH_CONFLICT, { opIndex: 0, jsonPointer: pointer })
+    );
+  }
+});
+
 test("compound entry conflicts preserve escaped JSON pointers for writes and reads", () => {
   const source = buildDocument();
   const path = "/root/value/a~1b~0";

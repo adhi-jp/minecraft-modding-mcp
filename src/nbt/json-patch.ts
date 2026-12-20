@@ -6,6 +6,7 @@ import {
   assertValidTypedNbtDocument,
   escapePointerToken,
   validateTypedNbtDocument,
+  validateTypedNbtEntry,
   validateTypedNbtNode,
   type TypedNbtDocument
 } from "./typed-json.js";
@@ -202,7 +203,7 @@ function parseArrayIndex(
 }
 
 type NodeContext = { node: NbtNode; pointer: string; elementType?: NbtListElementType };
-type TypedSubtree = NodeContext | { root: unknown };
+type TypedSubtree = NodeContext | { root: unknown } | { payloadOf: NbtNode; pointer: string; key: string };
 
 function resolveParent(
   root: unknown,
@@ -264,7 +265,9 @@ function resolveParent(
     cursor = next;
   }
 
-  return { parent: cursor, key: tokens[tokens.length - 1], subtree: enclosingNode ?? { root } };
+  const key = tokens[tokens.length - 1];
+  const subtree = payloadOf ? { payloadOf, pointer, key } : enclosingNode ?? { root };
+  return { parent: cursor, key, subtree };
 }
 
 function readValueAtPath(root: unknown, tokens: string[], opIndex: number): unknown {
@@ -308,9 +311,13 @@ function readValueAtPath(root: unknown, tokens: string[], opIndex: number): unkn
   return cursor;
 }
 
-function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, path: string): void {
-  const validation =
-    "root" in subtree
+function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, operation: JsonPatchOperation): void {
+  // Removing a payload entry preserves homogeneity and every remaining
+  // sibling. Removing a node property still needs full node validation.
+  if ("payloadOf" in subtree && operation.op === "remove") return;
+  const validation = "payloadOf" in subtree
+    ? validateTypedNbtEntry(subtree.payloadOf, subtree.pointer, subtree.key)
+    : "root" in subtree
       ? validateTypedNbtDocument(subtree.root)
       : validateTypedNbtNode(subtree.node, subtree.pointer, subtree.elementType);
   if (!validation.ok) {
@@ -319,7 +326,7 @@ function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, path: s
       jsonPointer: validation.issue.jsonPointer,
       expectedType: validation.issue.expectedType,
       actualType: validation.issue.actualType,
-      path
+      path: operation.path
     });
   }
 }
@@ -387,7 +394,7 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
       }
 
       changed = true;
-      assertTypedNbtInvariant(subtree, i, operation.path);
+      assertTypedNbtInvariant(subtree, i, operation);
       continue;
     }
 
@@ -428,7 +435,7 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
       }
 
       changed = true;
-      assertTypedNbtInvariant(subtree, i, operation.path);
+      assertTypedNbtInvariant(subtree, i, operation);
       continue;
     }
 
@@ -475,7 +482,7 @@ export function applyJsonPatch(document: TypedNbtDocument, patch: unknown): Appl
       }
 
       changed = true;
-      assertTypedNbtInvariant(subtree, i, operation.path);
+      assertTypedNbtInvariant(subtree, i, operation);
       continue;
     }
   }

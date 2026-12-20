@@ -19,7 +19,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 - Indexing and searching a sources JAR can read several Java files at a time. Repeated class lookups in multi-module JARs such as Fabric API reuse the class lists of bundled modules.
 - `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it. Using both tools could run Java twice and keep two copies of the generated source.
-- `mod-search` reduces the cost of scanning decompiled files.
+- `mod-search` reduces the cost of scanning decompiled files. `nbt-patch` avoids rechecking every sibling after each edit to a large list, array or compound.
 
 ## [9.0.0] - 2026-12-19
 
