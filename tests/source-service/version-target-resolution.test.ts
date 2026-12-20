@@ -441,7 +441,8 @@ test("SourceService resolveArtifact does not treat version-matching mod source j
   });
   await mkdir(gradleUserHome, { recursive: true });
 
-  const service = new SourceService(buildTestConfig(root));
+  // Keep the binary-remap gate closed before it tries downloading either the tool or the mappings.
+  const service = new SourceService(buildTestConfig(root, { tinyRemapperJarPath: join(root, "missing-remapper.jar") }));
   (service as unknown as { versionService: unknown }).versionService = {
     async resolveVersionJar(version: string) {
       return {
@@ -452,22 +453,6 @@ test("SourceService resolveArtifact does not treat version-matching mod source j
       };
     }
   };
-  // Disable the mojang binary-remap gate so the test still exercises the
-  // candidate-artifact MAPPING_NOT_APPLIED path. Without this stub the gate
-  // would proceed to tiny-remap the fake version jar and fail with REMAP_FAILED.
-  const existingMappingService = (service as unknown as { mappingService: Record<string, unknown> }).mappingService;
-  (service as unknown as { mappingService: Record<string, unknown> }).mappingService = {
-    ...existingMappingService,
-    async checkMappingHealth() {
-      return {
-        mojangMappingsAvailable: false,
-        tinyMappingsAvailable: false,
-        memberRemapAvailable: false,
-        degradations: ["test stub: mojang mappings disabled"]
-      };
-    }
-  };
-
   await withGradleUserHome(gradleUserHome, () =>
     assert.rejects(
       () =>

@@ -4,7 +4,7 @@ import type { Config } from "../../src/types.ts";
 
 /**
  * Base test config with safe defaults for all fields.
- * fetch disabled (retries=0, timeout=1s), small caches, no external tools.
+ * Fetches have a 1s timeout and no retries. Stub network access in offline tests.
  */
 function baseTestConfig(root: string): Config {
   return {

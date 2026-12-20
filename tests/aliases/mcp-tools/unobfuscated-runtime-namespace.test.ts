@@ -21,6 +21,12 @@ const ITEM = "net.minecraft.world.item.Item";
 async function writeRuntimeJar(versionId: string): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), `runtime-namespace-${versionId}-`));
   const jarPath = join(root, "client.jar");
+  // Keep the inspected jar binary-only. The adjacent sources avoid a live Vineflower download.
+  await createJar(join(root, "client-sources.jar"), {
+    "net/minecraft/SharedConstants.java": "package net.minecraft; public class SharedConstants {}",
+    "net/minecraft/world/item/Item.java":
+      'package net.minecraft.world.item; public class Item { public String getDescriptionId() { return "item"; } }'
+  });
   await createJar(jarPath, {
     "version.json": JSON.stringify({ id: versionId, name: versionId }),
     "net/minecraft/SharedConstants.class": buildClassFile({

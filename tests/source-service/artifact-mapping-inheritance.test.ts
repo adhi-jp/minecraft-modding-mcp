@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
+import { stubClientJarWithMappings } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 
 /**
@@ -34,6 +35,8 @@ async function buildService(): Promise<{
   const root = await mkdtemp(join(tmpdir(), "artifact-mapping-inherit-"));
   const service = new SourceService(buildTestConfig(root));
   const artifactId = "artifact-resolved-as-mojang";
+  const binaryJarPath = join(root, "binary.jar");
+  await stubClientJarWithMappings(service, "1.21.11", binaryJarPath, "net.minecraft.world.item.Item -> dlp:\n    int CODEC -> a");
 
   seedIndexedArtifact(service, {
     artifactId,
@@ -43,7 +46,7 @@ async function buildService(): Promise<{
     qualityFlags: ["source-backed"],
     version: "1.21.11",
     sourceJarPath: join(root, "sources.jar"),
-    binaryJarPath: join(root, "binary.jar"),
+    binaryJarPath,
     files: [{ filePath: "net/minecraft/world/item/Item.java", content: SOURCE_TEXT }],
     symbols: [
       {

@@ -12,6 +12,7 @@ test("get-class-members surfaces meta.warningDetails for the truncation family",
   const root = await mkdtemp(join(tmpdir(), "warning-details-members-"));
   const jarPath = join(root, "lib.jar");
   await createJar(jarPath, {
+    "com/example/Widget.java": "package com.example; public class Widget { public void alpha() {} public void beta() {} public void gamma() {} }",
     "com/example/Widget.class": buildClassFile({
       internalName: "com/example/Widget",
       accessFlags: 0x0001,
@@ -59,6 +60,7 @@ test("get-class-members drops FIELD jvmDescriptor by default and restores it wit
   const root = await mkdtemp(join(tmpdir(), "field-descriptor-members-"));
   const jarPath = join(root, "lib.jar");
   await createJar(jarPath, {
+    "com/example/Widget.java": "package com.example; public class Widget { public int count; public void run() {} }",
     "com/example/Widget.class": buildClassFile({
       internalName: "com/example/Widget",
       accessFlags: 0x0001,
@@ -97,6 +99,7 @@ test("get-class-source / get-class-members include:[\"provenance\"] round-trips 
   const root = await mkdtemp(join(tmpdir(), "include-provenance-roundtrip-"));
   const jarPath = join(root, "lib.jar");
   await createJar(jarPath, {
+    "com/example/Widget.java": "package com.example; public class Widget { public void run() {} }",
     "com/example/Widget.class": buildClassFile({
       internalName: "com/example/Widget",
       accessFlags: 0x0001,
@@ -130,6 +133,7 @@ test("get-class-members omits provenance/qualityFlags/artifactContents by defaul
   const root = await mkdtemp(join(tmpdir(), "provenance-default-members-"));
   const jarPath = join(root, "lib.jar");
   await createJar(jarPath, {
+    "com/example/Widget.java": "package com.example; public class Widget { public void alpha() {} }",
     "com/example/Widget.class": buildClassFile({
       internalName: "com/example/Widget",
       accessFlags: 0x0001,
@@ -505,6 +509,7 @@ test("truncated inspect-minecraft class-members omits meta.detailApplied at the 
   const root = await mkdtemp(join(tmpdir(), "inspect-members-truncated-meta-"));
   const jarPath = join(root, "lib.jar");
   await createJar(jarPath, {
+    "com/example/Widget.java": "package com.example; public class Widget { public void alpha() {} public void beta() {} public void gamma() {} }",
     "com/example/Widget.class": buildClassFile({
       internalName: "com/example/Widget",
       accessFlags: 0x0001,

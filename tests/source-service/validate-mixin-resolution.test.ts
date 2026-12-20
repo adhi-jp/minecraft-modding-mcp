@@ -8,7 +8,7 @@ import type { Config } from "../../src/types.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
-import { type SourceServiceFixture } from "../helpers/source-service-fixtures.ts";
+import { stubClientJarWithMappings, type SourceServiceFixture } from "../helpers/source-service-fixtures.ts";
 
 test("SourceService validateMixin resolves a synthetic lambda method in target bytecode", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
@@ -27,11 +27,7 @@ test("SourceService validateMixin resolves a synthetic lambda method in target b
   });
 
   const service = new SourceService(buildTestConfig(root));
-  (service as any).versionService = {
-    async resolveVersionJar(version: string) {
-      return { version, jarPath };
-    }
-  };
+  await stubClientJarWithMappings(service, "1.21", jarPath);
 
   const result = await service.validateMixin({
     input: {
@@ -342,11 +338,7 @@ test("SourceService validateMixin handles representative scope and mapping resol
           ].join("\n"),
           "utf8"
         );
-        (service as any).versionService = {
-          async resolveVersionJar(version: string) {
-            return { version, jarPath };
-          }
-        };
+        await stubClientJarWithMappings(service, "1.21", jarPath);
         (service as any).explorerService = {
           async getSignature() {
             return makeSignature("net.minecraft.server.Main");
@@ -747,11 +739,7 @@ test("SourceService validateMixin handles representative scope fallback and repo
     {
       name: "falls back to vanilla when merged resolution fails",
       run: async ({ root, jarPath, service }) => {
-        (service as any).versionService = {
-          async resolveVersionJar(version: string) {
-            return { version, jarPath };
-          }
-        };
+        await stubClientJarWithMappings(service, "1.21", jarPath);
         (service as any).explorerService = {
           async getSignature() {
             return makeSignature(["tick"]);
@@ -845,11 +833,7 @@ test("SourceService validateMixin handles representative scope fallback and repo
     {
       name: "hideUncertain recomputes parseWarnings summary",
       run: async ({ jarPath, service }) => {
-        (service as any).versionService = {
-          async resolveVersionJar(version: string) {
-            return { version, jarPath };
-          }
-        };
+        await stubClientJarWithMappings(service, "1.21", jarPath);
         (service as any).explorerService = {
           async getSignature() {
             return makeSignature();
@@ -1067,11 +1051,7 @@ test("SourceService validateMixin handles representative report-shaping flows", 
       name: "can omit per-result issues while preserving summaries",
       rootPrefix: "service-validate-mixin-no-issues-",
       run: async ({ jarPath, service }) => {
-        (service as any).versionService = {
-          async resolveVersionJar(version: string) {
-            return { version, jarPath };
-          }
-        };
+        await stubClientJarWithMappings(service, "1.21", jarPath);
         (service as any).explorerService = {
           async getSignature() {
             return {
@@ -1911,11 +1891,7 @@ test("SourceService validateMixin does not retry with maven-first only because a
   });
   const validate = async (source: string, reportMode: "full" | "compact" | "summary-first") => {
     const service = new SourceService(buildTestConfig(root, { mappingSourcePriority: "loom-first" }));
-    (service as any).versionService = {
-      async resolveVersionJar(version: string) {
-        return { version, jarPath };
-      }
-    };
+    await stubClientJarWithMappings(service, "1.21", jarPath);
     const result = await service.validateMixin({
       input: { mode: "inline", source },
       version: "1.21",

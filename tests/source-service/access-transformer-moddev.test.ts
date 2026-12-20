@@ -7,6 +7,7 @@ import test from "node:test";
 import { hasLoaderRuntimeVersionToken } from "../../src/source/artifact-resolver.ts";
 import { dropSatisfiedParameterAsks } from "../../src/tool-guidance.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
+import { stubClientJarWithMappings } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -179,7 +180,7 @@ test("validateAccessTransformer detects the project loader once per request", as
       const detect = service.workspaceMappingService.detectProjectLoader.bind(service.workspaceMappingService);
       let calls = 0;
       service.workspaceMappingService.detectProjectLoader = async (path) => { calls += 1; return detect(path); };
-      service.versionService.resolveVersionJar = async () => ({ version: "1.21.11", jarPath: mergedJar });
+      await stubClientJarWithMappings(service, "1.21.11", mergedJar);
       const result = await service.validateAccessTransformer({
         content: AT_CONTENT, version: "1.21.11",
         ...(mode !== "explicit no project" ? { projectPath: root } : {}),

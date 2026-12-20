@@ -465,6 +465,7 @@ test("member-list for several classes of one jar opens the jar once and leaves n
 test("symbol-check on an unobfuscated version opens the runtime jar once for several classes", async () => {
   await buildRuntimeJar(runtimeJar);
   const service = unobfuscatedVersionService(runtimeJar);
+  service.versionService.getVersionLibraries = async () => [];
   const before = __getZipOpenCount();
   const envelope = await run(
     symbolCheckSpec,

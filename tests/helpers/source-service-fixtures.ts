@@ -3,12 +3,13 @@
 // instances over temp-dir jars, accounting-repo instrumentation, and a
 // version-approximation fixture that overrides globalThis.fetch. Search-specific
 // fixtures live in source-service-search-fixtures.ts.
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Config } from "../../src/types.ts";
 import { withEnv, withGlobalFetch } from "./env.ts";
+import { createVersionServiceStub, TEST_MOJANG_CLIENT_MAPPINGS } from "./mapping-service-fixtures.ts";
 import { buildTestConfig } from "./test-config.ts";
 import { createJar } from "./zip.ts";
 
@@ -119,6 +120,25 @@ export function instrumentCacheAccountingRepo(service: SourceServiceFixture): {
   return {
     counts: () => ({ countCalls, totalBytesCalls, lruCalls })
   };
+}
+
+/** Keep the real mapping health probe, including its client mappings parser, offline. */
+export async function stubClientJarWithMappings(
+  service: SourceServiceFixture,
+  version: string,
+  jarPath: string,
+  mappings = TEST_MOJANG_CLIENT_MAPPINGS
+): Promise<void> {
+  const dir = join(service.config.cacheDir, "mappings", version);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "client_mappings.txt"), mappings);
+
+  // MappingService retains the original VersionService instance from construction.
+  const base = `https://example.test/${version}`;
+  service.versionService.resolveVersionJar = async (requested) => ({
+    version: requested, jarPath, source: "downloaded", clientJarUrl: `${base}/client.jar`
+  });
+  service.versionService.resolveVersionMappings = createVersionServiceStub(`${base}/client.txt`).resolveVersionMappings;
 }
 
 /**

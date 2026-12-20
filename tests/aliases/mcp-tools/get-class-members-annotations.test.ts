@@ -25,6 +25,7 @@ test("get-class-members forwards includeAnnotations through the registered MCP h
   const root = await mkdtemp(join(tmpdir(), "includeannotations-"));
   const jarPath = join(root, "lib.jar");
   await createJar(jarPath, {
+    "com/example/Holder.java": "package com.example; public class Holder { @Deprecated public int legacyField; public void plain() {} }",
     "com/example/Holder.class": buildClassFile({
       internalName: "com/example/Holder",
       accessFlags: 0x0001,

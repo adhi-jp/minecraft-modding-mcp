@@ -32,7 +32,8 @@ test("SourceService getClassSource rejects package-incompatible fallback matches
     ].join("\n")
   });
 
-  const service = new SourceService(buildTestConfig(root));
+  // The binary misses the class too. Keep its fallback independent of Java and GitHub.
+  const service = new SourceService(buildTestConfig(root, { vineflowerJarPath: join(root, "missing-vineflower.jar") }));
   const resolved = await service.resolveArtifact({
     target: { kind: "jar", value: binaryJarPath },
     mapping: "obfuscated"
@@ -110,7 +111,7 @@ test("getClassSource CLASS_NOT_FOUND preserves representative context details", 
     return {
       root,
       binaryJarPath,
-      service: new SourceService(buildTestConfig(root))
+      service: new SourceService(buildTestConfig(root, { vineflowerJarPath: join(root, "missing-vineflower.jar") }))
     };
   }
 

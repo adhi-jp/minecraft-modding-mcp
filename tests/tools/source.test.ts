@@ -21,6 +21,7 @@ import { createError, ERROR_CODES } from "../../src/errors.ts";
 import { javaRunner, type JavaProcessOptions } from "../../src/java-process.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
+import { VersionService } from "../../src/version-service.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { withEnv } from "../helpers/env.ts";
 import { exactClassMapping, withVersionManifestStub } from "../helpers/source-service-fixtures.ts";
@@ -2265,7 +2266,11 @@ test("source-export writes under a \\\\wsl.localhost or drive outputDir converte
   });
 });
 
-test("every source tool validates its examples and rejects unknown, misspelled and one-class-only keys", async () => {
+test("every source tool validates its examples and rejects unknown, misspelled and one-class-only keys", async (t) => {
+  // The examples reach target resolution after validation. Do not download a real game jar or export its source.
+  t.mock.method(VersionService.prototype, "resolveVersionJar", async () => {
+    throw createError({ code: ERROR_CODES.REPO_FETCH_FAILED, message: "Offline example target." });
+  });
   for (const spec of SOURCE_TOOL_SPECS) {
     for (const example of spec.examples) {
       assert.equal(spec.inputSchema.safeParse(example).success, true, `${spec.name} example ${JSON.stringify(example)}`);

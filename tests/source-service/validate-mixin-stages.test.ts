@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
+import { stubClientJarWithMappings } from "../helpers/source-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -395,11 +396,7 @@ test("SourceService validateMixin reportMode='compact' keeps resolutionTrace whe
   await createJar(jarPath, {});
   const service = new SourceService(buildTestConfig(root));
 
-  (service as any).versionService = {
-    async resolveVersionJar(version: string) {
-      return { version, jarPath };
-    }
-  };
+  await stubClientJarWithMappings(service, "1.21", jarPath);
   (service as any).workspaceMappingService = {
     async detectCompileMapping() {
       return { resolved: false, evidence: [], warnings: [] };
