@@ -1509,6 +1509,9 @@ export async function getClassSource(
 
     const fallbackInput = {
       binaryJarPath: normalizedBinaryJarPath,
+      ...(activeIsDecompiled && activeArtifactId === artifactId && !activeSourceJarPath
+        ? { knownDecompiledArtifactId: artifactId }
+        : {}),
       version,
       coordinate,
       requestedMapping,

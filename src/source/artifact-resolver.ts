@@ -1637,6 +1637,7 @@ export async function resolveVersionContext(svc: SourceService, input: {
 
 export async function resolveBinaryFallbackArtifact(svc: SourceService, input: {
   binaryJarPath?: string;
+  knownDecompiledArtifactId?: string;
   version?: string;
   coordinate?: string;
   requestedMapping: SourceMapping;
@@ -1653,7 +1654,7 @@ export async function resolveBinaryFallbackArtifact(svc: SourceService, input: {
 
   const fallbackResolved = await resolveSourceTargetInternal(
     { kind: "jar", value: binaryJarPath },
-    { allowDecompile: true, preferBinaryOnly: true },
+    { allowDecompile: true, preferBinaryOnly: true, knownDecompiledArtifactId: input.knownDecompiledArtifactId },
     svc.config
   );
   fallbackResolved.version = fallbackResolved.version ?? input.version;

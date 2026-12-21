@@ -222,20 +222,21 @@ export class SymbolsRepo {
     } else if (options.match === "prefix") {
       const likePattern = `${escapedLowerQuery}%`;
       // Printable ASCII has a one-byte successor under SQLite's BINARY collation.
-      // With one kind, the raw name range covers every case variant and the
-      // symbol_name index can stop at LIMIT in order. Leave overlong patterns to
+      // With a singular kind filter, the raw name range covers every case variant
+      // and the symbol_name index can stop at LIMIT in order. For a kind list,
+      // seek on the lower(symbol_name) index. Leave overlong patterns to
       // SQLite so an empty name range cannot skip its LIKE error.
-      const canUseNameRange = !symbolKinds?.length
-        && /^[\x20-\x7E]+$/.test(normalizedQuery)
+      const canUseNameRange = /^[\x20-\x7E]+$/.test(normalizedQuery)
         && [likePattern, packagePathLike, filePathLike].every((pattern) =>
           pattern === undefined || Buffer.byteLength(pattern) <= SQLITE_MAX_LIKE_PATTERN_LENGTH
         );
       if (canUseNameRange) {
         const last = normalizedLowerQuery.length - 1;
         const upper = normalizedLowerQuery.slice(0, last) + String.fromCharCode(normalizedLowerQuery.charCodeAt(last) + 1);
-        const nameKey = options.symbolKind ? "symbol_name" : "lower(symbol_name)";
+        const useRawName = options.symbolKind && !symbolKinds?.length;
+        const nameKey = useRawName ? "symbol_name" : "lower(symbol_name)";
         where.push(`${nameKey} >= ?`, `${nameKey} < ?`);
-        params.push(options.symbolKind ? normalizedLowerQuery.toUpperCase() : normalizedLowerQuery, upper);
+        params.push(useRawName ? normalizedLowerQuery.toUpperCase() : normalizedLowerQuery, upper);
       }
       where.push("lower(symbol_name) LIKE ? ESCAPE '\\'");
       params.push(likePattern);

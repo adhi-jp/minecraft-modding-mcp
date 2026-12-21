@@ -482,8 +482,9 @@ function appliedMaxLines(input: SourceReadInput, mode: SourceMode): number | und
 export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
   name: "source-read",
   description:
-    "Read the Java source of 1-50 classes from one artifact (Minecraft, dependency or mod jar): a member outline " +
-    "(mode metadata), a line window (snippet) or the whole file (full). Read-only; source-export writes files. " +
+    "Read Java source for 1-50 classes from one artifact: outline (metadata), window (snippet), or whole file (full). " +
+    "Read-only. source-export writes files. " +
+    'Only result.items with status "ok" have sourceText. Keep successes and inspect error and meta.nextActions for failures. ' +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"classes":["net.minecraft.world.item.Item"],"mode":"snippet"}',
   annotations: { readOnlyHint: true },
   inputSchema: sourceReadInput,
@@ -614,10 +615,40 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
       };
     });
 
+    const nextActions = followUps.list();
+    const qualityFlags = (shared.resolved ?? shared.stored)?.qualityFlags;
+    // An exact class lookup can miss a renamed class. Offer one prefix search
+    // for the batch, only when the existing recovery can search this artifact
+    // in the requested namespace. Prefixes cannot be translated.
+    if (
+      input.allowDecompile !== false &&
+      mapping === shared.artifact.mappingApplied &&
+      qualityFlags !== undefined &&
+      !qualityFlags.includes("shell-jar") &&
+      !qualityFlags.includes("partial-source-no-net-minecraft") &&
+      items.some((item) => item.status === "not_found") &&
+      nextActions.some((action) => {
+        const actionTarget = action.params.target as CatalogTarget | undefined;
+        return action.tool === "class-find" && action.template !== true &&
+          actionTarget?.kind === "artifact" && actionTarget.artifactId === shared.artifactId;
+      })
+    ) {
+      nextActions.push({
+        tool: "source-search",
+        params: {
+          target: { kind: "artifact", artifactId: shared.artifactId },
+          query: "<class-name-prefix>",
+          intent: "symbol",
+          match: "prefix"
+        },
+        template: true,
+        reason: "If an exact class-find lookup fails, replace <class-name-prefix> with a shorter simple name prefix (try omitting the last word). Add packagePrefix if known."
+      });
+    }
     return {
       result: { items, counts: itemCounts(items, sourceReadSpec.statuses), artifact },
       warnings,
-      nextActions: followUps.list(),
+      nextActions,
       truncation
     };
   }

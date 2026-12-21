@@ -200,7 +200,7 @@ export class FilesRepo {
   private readonly matchingTextPathsStmt;
   private readonly matchingTextContentsStmt;
   private readonly getByPathsStmtCache = new Map<number, ReturnType<SqliteDatabase["prepare"]>>();
-  private readonly classLookupStmtCache = new Map<number, ReturnType<SqliteDatabase["prepare"]>>();
+  private readonly classLookupStmtCache = new Map<string, ReturnType<SqliteDatabase["prepare"]>>();
 
   constructor(private readonly db: SqliteDatabase) {
     this.deleteStmt = this.db.prepare(`
@@ -596,13 +596,17 @@ export class FilesRepo {
     };
   }
 
-  private getClassLookupStmt(exactPathCount: number): ReturnType<SqliteDatabase["prepare"]> {
-    const cached = this.classLookupStmtCache.get(exactPathCount);
+  private getClassLookupStmt(exactPathCount: number, usePrefixRange: boolean): ReturnType<SqliteDatabase["prepare"]> {
+    const key = `${exactPathCount}:${usePrefixRange}`;
+    const cached = this.classLookupStmtCache.get(key);
     if (cached) {
       return cached;
     }
 
     const exactPlaceholders = Array.from({ length: exactPathCount }, () => "?").join(", ");
+    const packagePredicate = usePrefixRange
+      ? "file_path >= ? AND file_path < ?"
+      : "(? = '' OR instr(file_path, ?) = 1)";
     // COALESCE evaluates the ranked fallbacks only on an exact miss. Ranking
     // all three sources together scanned the artifact even for a known path.
     const statement = this.db.prepare(`
@@ -627,7 +631,7 @@ export class FilesRepo {
             OR symbol_name = ?
             OR qualified_name LIKE ?
           )
-          AND (? = '' OR instr(file_path, ?) = 1)
+          AND ${packagePredicate}
 
         UNION ALL
 
@@ -635,7 +639,7 @@ export class FilesRepo {
         FROM files
         WHERE artifact_id = ?
           AND (file_path = ? OR file_path LIKE ? ESCAPE '\\')
-          AND (? = '' OR instr(file_path, ?) = 1)
+          AND ${packagePredicate}
       )
       SELECT coalesce(
         (SELECT file_path FROM exact_file),
@@ -643,7 +647,7 @@ export class FilesRepo {
       ) AS file_path
     `);
 
-    this.classLookupStmtCache.set(exactPathCount, statement);
+    this.classLookupStmtCache.set(key, statement);
     return statement;
   }
 
@@ -661,7 +665,11 @@ export class FilesRepo {
       return undefined;
     }
 
-    const stmt = this.getClassLookupStmt(normalizedExactFilePaths.length);
+    // A slash-terminated path prefix has the exact exclusive upper bound
+    // obtained by replacing its final slash with the next byte, "0".
+    const usePrefixRange = expectedPrefix.endsWith("/");
+    const prefixParams = [expectedPrefix, usePrefixRange ? expectedPrefix.slice(0, -1) + "0" : expectedPrefix];
+    const stmt = this.getClassLookupStmt(normalizedExactFilePaths.length, usePrefixRange);
     const fileName = `${normalizedSimpleName}.java`;
     const row = stmt.get(
       artifactId,
@@ -672,13 +680,11 @@ export class FilesRepo {
       normalizedClassName,
       normalizedSimpleName,
       `%.${normalizedSimpleName}`,
-      expectedPrefix,
-      expectedPrefix,
+      ...prefixParams,
       artifactId,
       fileName,
       `%/${fileName}`,
-      expectedPrefix,
-      expectedPrefix
+      ...prefixParams
     ) as { file_path: string | null };
 
     return row.file_path ?? undefined;

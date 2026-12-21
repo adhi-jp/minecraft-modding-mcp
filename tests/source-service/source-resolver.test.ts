@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import { createHash } from "node:crypto";
 import { existsSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath, sep } from "node:path";
 import test from "node:test";
+
+import * as yauzl from "yauzl";
 
 import { ERROR_CODES, isAppError } from "../../src/errors.ts";
 import type { MavenCoordinate } from "../../src/maven-resolver.ts";
@@ -107,6 +109,43 @@ test("resolveSourceTarget(targetKind=jar) can bypass exact sibling sources when 
   assert.equal(resolved.isDecompiled, true);
   assert.equal(resolved.binaryJarPath, binaryJarPath);
   assert.equal(resolved.sourceJarPath, undefined);
+});
+
+test("binary fallback rechecks Java sources when an identical jar changes during shape inspection", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "resolver-binary-replaced-during-inspection-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binaryJarPath = join(root, "example.jar");
+  const replacementPath = join(root, "replacement.jar");
+  const classBytes = Buffer.from([0xca, 0xfe, 0xba, 0xbe]);
+  await createJar(binaryJarPath, { "p/Old.class": classBytes, "assets/marker": "old" });
+  await createJar(replacementPath, { "p/New.class": classBytes, "p/New.java": "package p; class New {}" });
+  const replacement = await readFile(replacementPath);
+  const target = { kind: "jar", value: binaryJarPath } as const;
+  const options = { allowDecompile: true, preferBinaryOnly: true };
+  const config = buildTestConfig(root);
+  const original = await resolveSourceTarget(target, options, config);
+  assert.equal(original.isDecompiled, true);
+
+  // Invalidate the shape memo without changing the binary's identity. Replace
+  // the jar after the shape walk, before resolution checks the identity again.
+  await utimes(binaryJarPath, new Date(), new Date(Date.now() + 5_000));
+  const close = yauzl.ZipFile.prototype.close;
+  let entriesAtReplacement: number | undefined;
+  t.mock.method(yauzl.ZipFile.prototype, "close", function (this: yauzl.ZipFile) {
+    if (entriesAtReplacement === undefined) {
+      entriesAtReplacement = this.entriesRead;
+      writeFileSync(binaryJarPath, replacement);
+    }
+    close.call(this);
+  });
+
+  const resolved = await resolveSourceTarget(target, { ...options, knownDecompiledArtifactId: original.artifactId }, config);
+  assert.equal(entriesAtReplacement, 1, "the first walk stopped at the first class entry, without scanning for Java sources");
+  assert.equal(resolved.origin, "local-jar");
+  assert.equal(resolved.isDecompiled, false);
+  assert.equal(resolved.sourceJarPath, binaryJarPath);
+  assert.notEqual(resolved.artifactId, original.artifactId);
+  assert.equal(resolved.artifactId, (await resolveSourceTarget(target, options, config)).artifactId);
 });
 
 test("resolveSourceTarget(targetKind=jar) adopts sibling binary jar when input is a sources jar", async () => {

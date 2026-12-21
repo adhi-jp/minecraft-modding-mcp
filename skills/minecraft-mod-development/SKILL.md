@@ -116,6 +116,15 @@ shortlist on one target, send one `classes` list (`source-read`,
 `member-list`) or one `symbols` list (`symbol-check`, `symbol-map`) of 1-50
 entries instead of repeated single calls.
 
+For each `source-read` batch, check every item's `status` before using or
+saving `sourceText`. Only `ok` items contain it. Keep successful reads and
+inspect failed items' `error` (including `didYouMean`) and `meta.nextActions`.
+If an exact `class-find` lookup misses and a `source-search` template is
+offered, replace `<class-name-prefix>` with a shorter simple name (such as
+`GameTestBatch` for `GameTestBatchRunner`) and narrow with `packagePrefix` if
+known. Verify candidates before using them. Retry only unresolved classes
+with verified names, or report which classes remain missing in the artifact.
+
 | Need | Start with | Then, only if needed |
 | --- | --- | --- |
 | FQCN from a simple name | `class-find` | `source-search` (`intent: "symbol"`) |

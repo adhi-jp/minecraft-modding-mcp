@@ -9,6 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `source-read` now explains how to handle a batch with missing classes. If an exact lookup fails, `meta.nextActions` can now suggest a `source-search` call with a shorter class name prefix.
 - `source-search` and `search-class-source` now check all indexed candidates in scope. Common words, broad path queries and symbol names could lose matches before filtering or ranking, even with a restrictive `fileGlob`. Restart a previously cut search from page one after upgrading, since the additional hits can change the order and page boundaries. A scan can still stop at its byte budget.
 - With `mapping` set, a symbol regex such as `get..Name` keeps its wildcards instead of being treated as a qualified class name.
 - `member-list` now follows the full nesting of a class when falling back to decompiled source. Two nested classes with the same simple name could return each other's members.
@@ -21,6 +22,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Performance
 
+- Missing classes in `source-read` and `source-export` take less time to look up. Both tools narrow the search for alternative paths and similar names, and can skip a scan for Java sources in an unchanged JAR they already decompiled.
 - `source-read` and `source-export` skip the search for alternative files when a class name resolves to an exact indexed path. This reduces the time to read a batch of classes.
 - Broad symbol searches use less memory. With no path filter, indexed text searches read matches and their source together.
 - Mapping lookups use less memory when several names or descriptors lead to a single result. This reduces the cost of keeping multiple Minecraft versions in memory.

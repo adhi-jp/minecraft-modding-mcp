@@ -1107,6 +1107,7 @@ export class SourceService {
 
   async resolveBinaryFallbackArtifact(input: {
     binaryJarPath?: string;
+    knownDecompiledArtifactId?: string;
     version?: string;
     coordinate?: string;
     requestedMapping: SourceMapping;

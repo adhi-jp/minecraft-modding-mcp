@@ -1146,6 +1146,8 @@ test("a class that fails stays inside its item while the other classes are read"
   const [found, missing] = reply.envelope.result!.items!;
   assert.equal(found!.status, "ok");
   assert.equal(missing!.status, "not_found");
+  assert.equal(Object.hasOwn(missing!, "sourceText"), false);
+  assert.equal(Object.hasOwn(missing!, "totalLines"), false);
   for (const key of ["code", "retryClass", "issueOrigin"]) {
     assert.equal(missing!.error[key], legacy[key], key);
   }
@@ -1173,6 +1175,75 @@ test("a class that fails stays inside its item while the other classes are read"
   assert.equal(members.isError, false);
   assert.deepEqual(members.envelope.result!.items!.map((item) => item.status), ["not_found", "ok"]);
   assert.equal(members.envelope.result!.items![0]!.error.code, "ERR_CLASS_NOT_FOUND");
+});
+
+test("source-read keeps successes on either side of a miss and offers a prefix search if exact class lookup fails", async () => {
+  const classes = ["com.example.Widget", "com.example.LongRunner", "com.example.Gadget"];
+  const reply = await catalog("source-read", { target: jarTarget(), classes, mode: "full", withProvenance: true });
+  assert.equal(reply.isError, false);
+  assert.deepEqual(reply.envelope.result!.items!.map((item) => item.className), classes);
+  const [first, missing, last] = reply.envelope.result!.items!;
+  assert.equal(first!.status, "ok");
+  assert.match(first!.sourceText, /public class Widget/);
+  assert.equal(missing!.status, "not_found");
+  for (const key of ["sourceText", "totalLines", "returnedRange", "provenance", "qualityFlags", "artifactContents"]) {
+    assert.equal(Object.hasOwn(missing!, key), false, key);
+  }
+  assert.equal(missing!.error.code, ERROR_CODES.CLASS_NOT_FOUND);
+  assert.equal(last!.status, "ok");
+  assert.match(last!.sourceText, /public class Gadget/);
+  for (const item of [first!, last!]) {
+    assert.equal(typeof item.totalLines, "number");
+    assert.ok(item.returnedRange);
+    assert.ok(item.provenance?.resolvedFrom?.origin);
+    assert.ok(Array.isArray(item.qualityFlags));
+    assert.ok(item.artifactContents);
+    assert.equal(Object.hasOwn(item, "error"), false);
+  }
+  assert.deepEqual(reply.envelope.result!.counts, { total: 3, ok: 2, not_found: 1, ambiguous: 0, unavailable: 0, error: 0 });
+
+  const target = { kind: "artifact", artifactId: reply.envelope.result!.artifact.artifactId };
+  const actions = reply.envelope.meta.nextActions!;
+  const lookup = actions.find((action) => action.tool === "class-find");
+  assert.deepEqual(lookup?.params, { target, className: "LongRunner" });
+  assert.equal((await catalog("class-find", lookup!.params)).envelope.result!.status, "not_found");
+  const search = actions.at(-1)!;
+  assert.deepEqual(actions.filter((action) => action.tool === "source-search"), [search]);
+  assert.equal(search.template, true);
+  assert.deepEqual(search.params, { target, query: "<class-name-prefix>", intent: "symbol", match: "prefix" });
+  assert.match(search.reason!, /exact class-find lookup fails/);
+  const related = await catalog("source-search", { ...search.params, query: "Long", packagePrefix: "com.example" });
+  assert.equal(related.envelope.result!.status, "ok");
+  assert.ok(related.envelope.result!.hits.some((hit: { symbol?: { qualifiedName?: string } }) => hit.symbol?.qualifiedName === "com.example.Long"));
+});
+
+test("source-read offers one prefix search template for ordinary misses and none for partial sources, shells, declined decompilation or mismatched names", async () => {
+  const services = missingClassServices();
+  for (const { qualityFlags, allowDecompile, mapping, count } of [
+    { qualityFlags: [], allowDecompile: true, mapping: undefined, count: 1 },
+    { qualityFlags: [], allowDecompile: true, mapping: "mojang", count: 1 },
+    { qualityFlags: [], allowDecompile: true, mapping: "yarn", count: 0 },
+    { qualityFlags: ["partial-source-no-net-minecraft"], allowDecompile: true, mapping: undefined, count: 0 },
+    { qualityFlags: ["shell-jar"], allowDecompile: true, mapping: undefined, count: 0 },
+    { qualityFlags: [], allowDecompile: false, mapping: undefined, count: 0 }
+  ]) {
+    const withFlags: CatalogServices = {
+      ...services,
+      resolveArtifact: async (input) => ({ ...await services.resolveArtifact(input), qualityFlags }),
+      getArtifact: (artifactId) => ({ artifactId, qualityFlags, version: "26.3" } as ReturnType<CatalogServices["getArtifact"]>),
+      reportedArtifactNamespace: () => "mojang"
+    };
+    for (const target of [{ kind: "version", version: "26.3" }, { kind: "artifact", artifactId: "artifact-stub" }]) {
+      const reply = await injected("source-read", {
+        target, classes: ["net.minecraft.FirstMissing", "net.minecraft.SecondMissing"], allowDecompile, ...defined({ mapping })
+      }, withFlags);
+      const label = `${target.kind} ${qualityFlags.join(",") || "complete"} allowDecompile=${allowDecompile} mapping=${mapping ?? "omitted"}`;
+      assert.deepEqual(reply.result!.items!.map((item) => item.status), ["not_found", "not_found"], label);
+      const actions = reply.meta.nextActions!;
+      assert.equal(actions.filter((action) => action.tool === "class-find").length, 2, label);
+      assert.equal(actions.filter((action) => action.tool === "source-search").length, count, label);
+    }
+  }
 });
 
 test("the source family fails the whole call like the 8.x tools when the shared target fails", async () => {

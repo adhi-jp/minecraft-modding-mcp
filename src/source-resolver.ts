@@ -678,6 +678,8 @@ function binaryJarQualityFlags(archive: BinaryJarArchive): string[] {
 export interface ResolveSourceTargetOptions {
   allowDecompile: boolean;
   preferBinaryOnly?: boolean;
+  /** The already decompiled artifact being searched by a binary fallback. */
+  knownDecompiledArtifactId?: string;
   preferredRepos?: string[];
   /**
    * When set to "mojang-remapped", the artifactId hash gets a dedicated
@@ -863,10 +865,22 @@ export async function resolveSourceTarget(
     const maybeAdjacentSourceCandidates =
       adjacentSourceCandidates.length > 0 ? adjacentSourceCandidates : undefined;
     const preferBinaryOnly = options.preferBinaryOnly ?? false;
+    const decompileIdentityOptions = {
+      signatureQualifier: DECOMPILE_SIGNATURE_QUALIFIER,
+      mappingVariant: options.mappingVariant
+    };
+    // The decompile route already proved that the subject had no Java sources.
+    // Verify that the same bytes are still at this path before skipping the scan.
+    const knownDecompile =
+      options.knownDecompiledArtifactId !== undefined &&
+      preferBinaryOnly &&
+      options.allowDecompile &&
+      !options.onSubjectJarScanned &&
+      (await jarArtifactIdentity(resolvedJarPath, decompileIdentityOptions)).artifactId === options.knownDecompiledArtifactId;
 
-    const subjectScan = await scanSubjectJarForJavaSources(resolvedJarPath);
-    options.onSubjectJarScanned?.(subjectScan);
-    if (subjectScan.hasJavaSources) {
+    const subjectScan = knownDecompile ? undefined : await scanSubjectJarForJavaSources(resolvedJarPath);
+    if (subjectScan) options.onSubjectJarScanned?.(subjectScan);
+    if (subjectScan?.hasJavaSources) {
       const siblingBinaryJarPath = resolveSiblingBinaryJarCandidate(resolvedJarPath);
       const binaryJarPath =
         siblingBinaryJarPath ??
@@ -919,10 +933,11 @@ export async function resolveSourceTarget(
     // no `.java` entries.
     const subjectArchive = await inspectSubjectJarArchive(resolvedJarPath);
     const subjectQualityFlags = subjectArchive ? binaryJarQualityFlags(subjectArchive) : [];
-    const identity = await jarArtifactIdentity(resolvedJarPath, {
-      signatureQualifier: DECOMPILE_SIGNATURE_QUALIFIER,
-      mappingVariant: options.mappingVariant
-    });
+    const identity = await jarArtifactIdentity(resolvedJarPath, decompileIdentityOptions);
+    if (knownDecompile && identity.artifactId !== options.knownDecompiledArtifactId) {
+      // The jar changed during inspection. Recheck the new subject for Java sources.
+      return resolveSourceTarget(input, { ...options, knownDecompiledArtifactId: undefined }, explicitConfig);
+    }
     return {
       artifactId: identity.artifactId,
       artifactSignature: identity.signature,

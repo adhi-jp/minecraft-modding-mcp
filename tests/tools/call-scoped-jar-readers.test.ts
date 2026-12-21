@@ -622,6 +622,71 @@ test("outside a catalog call every class resolves the binary fallback on its own
   assert.equal(fallbackCalls(), 2);
 });
 
+test("a missed source in an indexed decompile skips the Java scan only while the binary identity matches", async (t) => {
+  const fixture = mkdtempSync(join(root, "same-binary-fallback-"));
+  const binary = join(fixture, "example.jar");
+  const vineflowerJarPath = join(fixture, "vineflower.jar");
+  writeFileSync(vineflowerJarPath, Buffer.from([0x50, 0x4b]));
+  await buildRuntimeJar(binary);
+  t.mock.method(javaRunner, "assertAvailable", async () => {});
+  const decompile = t.mock.method(javaRunner, "run", async ({ args }: { args: string[] }) => {
+    const output = join(args.at(-1)!, "net/minecraft/gen");
+    mkdirSync(output, { recursive: true });
+    // Gen1 is present in bytecode but missing from the decompiler output.
+    writeFileSync(join(output, "Gen0.java"), "package net.minecraft.gen;\npublic class Gen0 {}\n");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const service = new SourceService(buildTestConfig(fixture, { vineflowerJarPath }));
+  const resolved = await service.resolveArtifact({ target: { kind: "jar", value: binary }, mapping: "obfuscated" });
+  assert.equal(resolved.isDecompiled, true);
+  assert.equal(decompile.mock.callCount(), 1);
+  const { artifactId } = resolved;
+  const target = { kind: "artifact", artifactId };
+  const read = (classes: string[], allowDecompile?: boolean) =>
+    run(sourceReadSpec, { target, classes, mode: "full", ...(allowDecompile !== undefined ? { allowDecompile } : {}) }, service);
+
+  // Invalidate the process-local archive inspections without changing its bytes.
+  utimesSync(binary, new Date(), new Date(Date.now() + 5_000));
+  const ingest = t.mock.method(service, "ingestIfNeeded");
+  const before = __getZipOpenCount();
+  const missed = await read([fqnOf(0), fqnOf(1), fqnOf(99)], false);
+  assert.deepEqual(missed.result?.items.map((item: any) => [item.status, item.error?.code]), [
+    ["ok", undefined], ["not_found", "ERR_CLASS_NOT_FOUND"], ["not_found", "ERR_CLASS_NOT_FOUND"]
+  ], JSON.stringify(missed));
+  assert.equal(ingest.mock.callCount(), 1, "the fallback still checks the index and records a hit");
+  assert.equal(__getZipOpenCount() - before, 1, "only the binary shape inspection opens the unchanged jar");
+  assert.equal(decompile.mock.callCount(), 1);
+
+  // A stale index can no longer serve the fallback under false, but a real
+  // bytecode miss in the same batch must keep its ordinary not-found status.
+  const meta = service.indexMetaRepo.get(artifactId)!;
+  service.indexMetaRepo.upsert({ ...meta, indexSchemaVersion: meta.indexSchemaVersion - 1 });
+  const declined = await read([fqnOf(1), fqnOf(99)], false);
+  assert.deepEqual(declined.result?.items.map((item: any) => [item.status, item.error?.code]), [
+    ["unavailable", "ERR_DECOMPILE_DISABLED"], ["not_found", "ERR_CLASS_NOT_FOUND"]
+  ], JSON.stringify(declined));
+  assert.equal(decompile.mock.callCount(), 1);
+
+  // A new binary at the original path may now hold Java sources. The resolver
+  // must still inspect the subject and take the embedded-source route.
+  await createJar(binary, {
+    [`${internalName(1)}.class`]: classFile(1),
+    [`${internalName(1)}.java`]: "package net.minecraft.gen;\npublic class Gen1 { int fromEmbeddedSource; }\n"
+  });
+  const changed = await read([fqnOf(1)], false);
+  assert.equal(changed.result?.items[0].status, "ok", JSON.stringify(changed));
+  assert.notEqual(changed.result?.items[0].artifactId, artifactId);
+  assert.match(changed.result!.items[0].sourceText, /fromEmbeddedSource/);
+  assert.equal(decompile.mock.callCount(), 1);
+  // Source ingestion closes its archive in a finally block, but the asynchronous
+  // descriptor close may settle after the index and response are complete.
+  const deadline = Date.now() + 5_000;
+  while (__getOpenZipHandleCount() !== 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(__getOpenZipHandleCount(), 0);
+});
+
 test("a jar rewritten between two calls is read fresh by the second", async () => {
   const jarPath = join(root, "jars", "rewritten.jar");
   await buildRuntimeJar(jarPath, "before");

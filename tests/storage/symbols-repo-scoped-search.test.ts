@@ -225,15 +225,15 @@ test("findScopedSymbols seeks within the name index for an ASCII prefix", async 
 
   const prepare = repos.db.prepare.bind(repos.db);
   const recorded = t.mock.method(repos.db, "prepare");
-  for (const symbolKind of [undefined, "method"]) {
-    const result = repos.symbols.findScopedSymbols({ artifactId, query: "TICK_", match: "prefix", symbolKind });
+  for (const options of [{}, { symbolKind: "method" }, { symbolKinds: ["class", "method"] }]) {
+    const result = repos.symbols.findScopedSymbols({ artifactId, query: "TICK_", match: "prefix", ...options });
     assert.deepEqual(result.items.map((row) => row.symbolName), ["TICK_Server", "TiCK_Server", "tick_Server"]);
 
     const sql = recorded.mock.calls.at(-1)?.arguments[0];
     assert.ok(sql);
     const placeholders = Array.from(sql.matchAll(/\?/g), () => null);
     const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...placeholders);
-    const nameKey = symbolKind ? "symbol_name" : "<expr>";
+    const nameKey = options.symbolKind ? "symbol_name" : "<expr>";
     assert.ok(plan.some(({ detail }) => {
       const search = String(detail);
       return search.includes(`${nameKey}>?`) && search.includes(`${nameKey}<?`);
@@ -253,15 +253,18 @@ test("findScopedSymbols prefix keeps its ordering when a limit cuts through ties
     line: 1
   })));
 
-  const expected = repos.db.prepare<{ symbol_kind: string }>(`
-    SELECT file_path, symbol_kind, symbol_name, qualified_name, line
-    FROM symbols
-    WHERE artifact_id = ? AND lower(symbol_name) LIKE ? ESCAPE '\\'
-    ORDER BY symbol_name ASC, file_path ASC, line ASC
-    LIMIT ?
-  `).all(artifactId, "tick\\_%", 2);
-  const result = repos.symbols.findScopedSymbols({ artifactId, query: "TICK_", match: "prefix", limit: 2 });
-  assert.deepEqual(result.items.map((row) => row.symbolKind), expected.map((row) => row.symbol_kind));
+  for (const symbolKinds of [undefined, ["field", "method", "class"]]) {
+    const expected = repos.db.prepare<{ symbol_kind: string }>(`
+      SELECT file_path, symbol_kind, symbol_name, qualified_name, line
+      FROM symbols
+      WHERE artifact_id = ? ${symbolKinds ? "AND symbol_kind IN (?, ?, ?)" : ""}
+        AND lower(symbol_name) LIKE ? ESCAPE '\\'
+      ORDER BY symbol_name ASC, file_path ASC, line ASC
+      LIMIT ?
+    `).all(artifactId, ...(symbolKinds ?? []), "tick\\_%", 2);
+    const result = repos.symbols.findScopedSymbols({ artifactId, query: "TICK_", match: "prefix", symbolKinds, limit: 2 });
+    assert.deepEqual(result.items.map((row) => row.symbolKind), expected.map((row) => row.symbol_kind));
+  }
 });
 
 test("findScopedSymbols prefix preserves literal LIKE behavior at the ASCII boundary", async () => {
