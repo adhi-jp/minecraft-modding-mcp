@@ -225,6 +225,7 @@ export type MissingMixinMember = {
   targetName: string;
   names: string[];
   descriptor?: string;
+  matchingTargets?: Set<string>;
 };
 
 export type ResolvedTargetMembers = {

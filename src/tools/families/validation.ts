@@ -20,7 +20,7 @@ import { buildEarlyTasksForBlocked, type ValidateProjectDeps } from "../../entry
 import { VerifyMixinTargetService, type VerifyMixinTargetDeps } from "../../entry-tools/verify-mixin-target-service.js";
 import { createError, ERROR_CODES, isAppError, type ErrorCode } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
-import { uncheckedCounts } from "../../mixin-validator.js";
+import { isLoaderPatchIssue, uncheckedCounts } from "../../mixin-validator.js";
 import type { ValidationIssue } from "../../mixin/types.js";
 import { normalizePathForHost } from "../../path-converter.js";
 import type {
@@ -455,6 +455,18 @@ function mixinIssueCounts(totals: { totalValidationErrors: number; totalValidati
   return { errors: totals.totalValidationErrors, warnings: totals.totalValidationWarnings };
 }
 
+function needsLoaderCheck(output: ValidateMixinOutput | undefined): boolean {
+  return !!output?.results.some(entry => entry.result?.issues.some(isLoaderPatchIssue));
+}
+
+function loaderCheck(tool: string, params: Record<string, unknown>): CatalogNextAction {
+  return {
+    tool,
+    params: { ...params, scope: "loader" },
+    reason: "Check whether the loader's patches supply the missing Minecraft class or member."
+  };
+}
+
 /** One validated source: the service's result for it, or the error it failed with. */
 function mixinItem(
   entry: ValidateMixinBatchResult,
@@ -591,6 +603,7 @@ export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
     const statuses = items.map((item) => item.status as CatalogStatus);
     const status = overallStatus(statuses);
     const nextActions: CatalogNextAction[] = followUps.list();
+    if (needsLoaderCheck(output)) nextActions.unshift(loaderCheck(call.tool, mixinRequestParams(input)));
     if (input.detail === "summary" && statuses.some((entry) => entry === "invalid" || entry === "partial")) {
       nextActions.push({
         tool: "mixin-validate",
@@ -1110,7 +1123,7 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
       )
     ];
     const status = overallStatus(items.map((item) => item.status));
-    const nextActions =
+    const nextActions: CatalogNextAction[] =
       input.detail === "summary"
         ? items.some((item) => item.status !== "ok")
           ? [
@@ -1122,6 +1135,9 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
             ]
           : []
         : followUps.list();
+    if (discovered.mixins.some(path => needsLoaderCheck(records.get(path)?.output as ValidateMixinOutput | undefined))) {
+      nextActions.unshift(loaderCheck(call.tool, request));
+    }
     return {
       result: {
         project: {

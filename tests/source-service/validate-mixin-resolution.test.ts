@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -1957,6 +1957,35 @@ test("SourceService validateMixin does not retry with maven-first only because a
     assert.equal(retryWarning(warnings), true, `${reportMode}: ${JSON.stringify(warnings)}`);
     assert.equal(appliedSourcePriority, "maven-first", reportMode);
   }
+});
+
+test("an external nested class absent from mappings can still be read from the runtime jar", async t => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "validate-mixin-nested-runtime-"));
+  const service = new SourceService(buildTestConfig(root));
+  t.after(async () => {
+    service.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {
+    "example/mod/Menu$Button.class": buildClassFile({ internalName: "example/mod/Menu$Button" }),
+    "example/mod/Widget.class": buildClassFile({ internalName: "example/mod/Widget" })
+  });
+  await stubClientJarWithMappings(service, "1.21", jarPath);
+  const lookups = t.mock.method(service.mappingService, "checkSymbolExists");
+  const source = `import example.mod.Menu.Button;
+import example.mod.Widget;
+@Mixin({Button.class, Widget.class})
+class M {}`;
+  const result = await service.validateMixin({
+    input: { mode: "inline", source }, version: "1.21", mapping: "mojang", explain: true, reportMode: "full"
+  });
+  const single = result.results[0].result!;
+  assert.equal(single.validationStatus, "full", JSON.stringify(single.issues));
+  assert.deepEqual(single.provenance?.resolutionTrace?.filter(s => s.step === "signature").map(s => s.input),
+    ["example.mod.Menu$Button", "example.mod.Widget"]);
+  assert.ok(lookups.mock.calls.every(call => call.arguments[0].name !== "example.mod.Widget"));
 });
 
 test("SourceService validateMixin reports a target outside Minecraft's packages as such when its name also has no mapping", async () => {

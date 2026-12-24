@@ -2,7 +2,7 @@ import { checkHandler } from "./handler-parameters.js";
 import { needsPointCheck, targetsLoaderClass } from "./injection-points.js";
 import type { ParsedMixin } from "../mixin-parser.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
-import { isQualifiedNonVanillaClassName } from "../source/class-source.js";
+import { isOutsideMinecraftNamespace, mayBeExternalImport, qualifiedMixinTarget } from "./imports.js";
 import type {
   AggregatedWarningGroup,
   InjectorCheck,
@@ -29,6 +29,7 @@ import {
   uncheckedCounts
 } from "./helpers.js";
 import {
+  noteLoaderPatches,
   selectInjectors,
   type InjectorSelection,
   validateAccessor,
@@ -36,38 +37,11 @@ import {
   validateShadow
 } from "./annotation-validators.js";
 
-/**
- * The fully qualified name of a target class as the mixin wrote it, resolved
- * through the file's imports as the target lookup resolves it; undefined when
- * the source does not establish it (a simple name, or a nested class of an
- * outer class, that nothing imports). A lookup offered by that unqualified name
- * would answer not found even for a class that exists.
- */
-export function qualifiedTargetName(written: string, imports: ReadonlyMap<string, string> | undefined): string | undefined {
-  if (!written.includes(".")) return imports?.get(written);
-  const [first, ...rest] = written.split(".");
-  if (first !== undefined && /^[A-Z]/.test(first)) {
-    const outer = imports?.get(first);
-    return outer !== undefined ? `${outer}$${rest.join("$")}` : undefined;
-  }
-  return written;
-}
-
 // The parser's wording for an injector whose `method` it could not read; the annotation is group 1.
 const UNREAD_INJECTOR_WARNING_RE =
   /@(\w+) (?:could not parse method attribute|could not parse method array element|missing method attribute|method array is empty)/;
 
-/**
- * Whether a target's qualified name is known and lies outside Minecraft's packages. A name
- * the source does not qualify may still be a Minecraft class, so it does not count.
- */
-export function isOutsideMinecraftNamespace(qualified: string | undefined): boolean {
-  return qualified !== undefined && isQualifiedNonVanillaClassName(qualified);
-}
-
-// The skipped members whose only reason is a target outside Minecraft's packages. Another
-// source of the same Minecraft jar cannot supply such a target, so these alone warrant no
-// retry with other sources; the mark stays off the reply.
+// Another source of the jar cannot settle an ambiguous import or supply an external class.
 const outsideTargetSkips = new WeakSet<ResolvedMember>();
 
 export function isSkippedForOutsideTarget(member: ResolvedMember): boolean {
@@ -89,7 +63,7 @@ export function prepareInjectorChecks(
   return {
     results: selections.map(selection => ({
       ...selection,
-      handler: checkHandler(selection, parsed.imports),
+      handler: checkHandler(selection, parsed),
       point: selection.injector.points.some(needsPointCheck) ? "unchecked" : "ok"
     }))
   };
@@ -110,7 +84,7 @@ export function validateParsedMixin(
   healthReport?: MappingHealthReport,
   symbolExistsButSignatureFailed?: Set<string>,
   deferredBudgetTargets?: Set<string>,
-  missing?: MissingMixinMember[],
+  missing: MissingMixinMember[] = [],
   checks?: InjectorChecks
 ): MixinValidationResult {
   const issues: ValidationIssue[] = [];
@@ -124,12 +98,12 @@ export function validateParsedMixin(
     return owned ? names.filter((name) => owned.has(name)) : names;
   };
   // The members that a failed target leaves unvalidated: those whose owner targets it.
-  const membersOf = (targetName: string): ParsedMixin => ({
+  const skipMembers = (targetName: string): void => addSkippedMembers({
     ...parsed,
     injections: parsed.injections.filter((member) => targetsOf(member, [targetName]).length > 0),
     shadows: parsed.shadows.filter((member) => targetsOf(member, [targetName]).length > 0),
     accessors: parsed.accessors.filter((member) => targetsOf(member, [targetName]).length > 0)
-  });
+  }, resolvedMembers, targetName);
 
   const confidenceReason = confidence === "uncertain"
     ? `Mapping fallback: requested "${provenance?.requestedMapping}" but applied "${provenance?.mappingApplied}".`
@@ -138,14 +112,13 @@ export function validateParsedMixin(
       : undefined;
 
   const resolvedMembers: ResolvedMember[] = [];
-  // Issues about a target that may lie outside the Minecraft jar: a lookup against that jar
-  // could not settle them, so none is offered.
-  const noLookupIssues = new Set<ValidationIssue>();
+  const noLookupIssues = new Map<ValidationIssue, string>();
 
   // Check target classes exist
   for (const target of parsed.targets) {
     if (!targetMembers.has(target.className)) {
-      const qualified = qualifiedTargetName(target.className, parsed.imports);
+      const qualified = qualifiedMixinTarget(parsed, target.className);
+      const possible = parsed.stringTargets?.has(target) ? undefined : parsed.ambiguousImports?.get(target.className);
       if (mappingFailedTargets?.has(target.className)) {
         // Mapping failure — report as warning with distinct kind
         issues.push({
@@ -160,7 +133,7 @@ export function validateParsedMixin(
           resolutionPath: "target-mapping-failed",
           falsePositiveRisk: healthReport?.overallHealthy === false ? "high" : "medium"
         });
-        addSkippedMembers(membersOf(target.className), resolvedMembers);
+        skipMembers(target.className);
       } else if (symbolExistsButSignatureFailed?.has(target.className)) {
         // Symbol exists in mapping graph but getSignature failed — tool limitation, not code issue
         issues.push({
@@ -176,11 +149,11 @@ export function validateParsedMixin(
           issueOrigin: "tool_issue",
           falsePositiveRisk: "high"
         });
-        addSkippedMembers(membersOf(target.className), resolvedMembers);
+        skipMembers(target.className);
       } else if (deferredBudgetTargets?.has(target.className)) {
         // Deferred by stage budget; the targetOutcomes entry already records
         // this, so skip member validation rather than emit a not-found error.
-        addSkippedMembers(membersOf(target.className), resolvedMembers);
+        skipMembers(target.className);
       } else if (signatureFailedTargets?.has(target.className)) {
         issues.push({
           severity: "warning",
@@ -195,27 +168,34 @@ export function validateParsedMixin(
           issueOrigin: "tool_issue",
           falsePositiveRisk: "high"
         });
-        addSkippedMembers(membersOf(target.className), resolvedMembers);
-      } else if (qualified !== undefined && isOutsideMinecraftNamespace(qualified)) {
-        // Only the Minecraft jar is searched, so a class from another mod, a library or this
-        // mod itself is absent from it as surely as a misspelled one; neither can be told here.
+        skipMembers(target.className);
+      } else if (possible || isOutsideMinecraftNamespace(qualified) || mayBeExternalImport(parsed, target.className)) {
+        const name = qualified ?? target.className;
+        const reason = possible
+          ? "More than one imported class matches. Use a single-type import or a fully qualified class name."
+          : qualified
+            ? "The target's package is outside Minecraft's, and only the Minecraft jar is searched."
+            : "An on-demand import may refer to a class outside Minecraft's packages.";
         const issue: ValidationIssue = {
           severity: "warning",
           kind: "validation-incomplete",
           annotation: "@Mixin",
           target: target.className,
-          message: `Could not find "${qualified}" in the Minecraft jar. Check the import or spelling; a target outside Minecraft (another mod, a library, or this mod's own class) cannot be verified here. Member checks were skipped.`,
+          message: possible
+            ? `Ambiguous target "${name}" could be ${possible.join(" or ")}. Member checks were skipped.`
+            : `Could not find "${name}" in the Minecraft jar. Check the import or spelling; a target outside Minecraft (another mod, a library, or this mod's own class) cannot be verified here. Member checks were skipped.`,
           confidence: "uncertain",
-          confidenceReason: "The target's package is outside Minecraft's, and only the Minecraft jar is searched.",
+          confidenceReason: reason,
           category: "resolution",
-          resolutionPath: "target-class-missing",
+          ...(possible ? {} : { resolutionPath: "target-class-missing" }),
           issueOrigin: "tool_issue",
           falsePositiveRisk: "high"
         };
         issues.push(issue);
-        noLookupIssues.add(issue);
+        noLookupIssues.set(issue, possible ? reason :
+          `"${name}" is not in the Minecraft jar, which is the only place this check looks. A misspelled import and a class from another mod, a library or this mod read the same here, so the target and its members were not verified.`);
         const firstSkipped = resolvedMembers.length;
-        addSkippedMembers(membersOf(target.className), resolvedMembers);
+        skipMembers(target.className);
         for (const member of resolvedMembers.slice(firstSkipped)) {
           outsideTargetSkips.add(member);
         }
@@ -238,14 +218,24 @@ export function validateParsedMixin(
   // Only validate members against targets that were resolved
   const resolvedTargetNames = targetNames.filter((t) => targetMembers.has(t));
 
+  const matches = new Map<number, Set<string>>();
   for (const inj of parsed.injections) {
-    validateInjection(inj, targetMembers, targetsOf(inj, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport, missing);
+    const group = inj.selectorGroup;
+    if (group !== undefined && !matches.has(group)) matches.set(group, new Set());
+    validateInjection(inj, targetMembers, targetsOf(inj, resolvedTargetNames), issues, resolvedMembers, confidence,
+      confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport, missing,
+      group === undefined ? undefined : matches.get(group));
+  }
+  for (const { issue, targetName, matchingTargets } of missing) {
+    if (matchingTargets?.has(targetName)) {
+      issue.severity = "warning";
+      issue.message += " The injector applies through another selector that matches this target class.";
+    }
   }
 
   let injectionPoints = 0;
   let handlerParameters = 0;
-  const { loader, results } = checks ?? prepareInjectorChecks(parsed, targetMembers, mappingFailedTargets, remapFailedMembers);
-  const patchSource = loader === "forge" ? "Forge" : loader === "neoforge" ? "NeoForge" : undefined;
+  const { loader: patchSource, results } = checks ?? prepareInjectorChecks(parsed, targetMembers, mappingFailedTargets, remapFailedMembers);
   for (const { injector, targets, handler, point } of results) {
     if (handler === "unchecked") handlerParameters++;
     if (point === "unchecked") injectionPoints++;
@@ -333,6 +323,10 @@ export function validateParsedMixin(
   let resolutionErrors = 0;
   let parseWarningCount = 0;
   for (const issue of issues) {
+    if (patchSource && issue.kind === "target-not-found" && issue.confidence !== "uncertain" &&
+      provenance?.requestedScope === "vanilla" && provenance.appliedScope === "vanilla") {
+      noteLoaderPatches(issue, patchSource);
+    }
     if (issue.category === "parse" && resolvedAnnotations.has(issue.annotation)) {
       issue.message += " (Note: other members with the same annotation resolved successfully.)";
     }
@@ -398,11 +392,11 @@ export function validateParsedMixin(
 
     for (const issue of issues) {
       if (noLookupIssues.has(issue)) {
-        issue.explanation = `"${qualifiedTargetName(issue.target, parsed.imports) ?? issue.target}" is not in the Minecraft jar, which is the only place this check looks. A misspelled import and a class from another mod, a library or this mod read the same here, so the target and its members were not verified.`;
+        issue.explanation = noLookupIssues.get(issue);
         continue;
       }
       // Every lookup names the class by its qualified name, or is not offered.
-      const targetClass = qualifiedTargetName(issue.target.split("#")[0] ?? issue.target, parsed.imports);
+      const targetClass = qualifiedMixinTarget(parsed, issue.target.split("#")[0]);
       switch (issue.kind) {
         case "target-not-found":
           issue.explanation = `The class "${issue.target}" was not found in the game jar. It may be misspelled, from a different version, or use a different mapping namespace.`;

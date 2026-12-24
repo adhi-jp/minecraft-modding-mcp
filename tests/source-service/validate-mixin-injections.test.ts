@@ -94,6 +94,24 @@ const current = "Lnet/minecraft/HopperBlockEntity;ejectItems(Lnet/minecraft/Leve
 const previous = current.replace("I)", "Lnet/minecraft/BlockPos;Lnet/minecraft/BlockState;Lnet/minecraft/HopperBlockEntity;)");
 const invoke = (target: string) => `value="INVOKE", target="${target}"`;
 
+test("an ownerless call can identify an exact caller but never lists other overloads", async t => {
+  const run = await setup(t);
+  const [miss] = (await run("checkFallDamage", invoke("ejectItems(I)V"))).issues;
+  assert.equal(miss.kind, "injection-point-not-found");
+  assert.doesNotMatch(miss.message, /Other calls|tryMoveItems|\.parent/);
+  const [exact] = (await run("checkFallDamage", invoke("ejectItems(Lnet/minecraft/Level;I)Z"))).issues;
+  assert.match(exact.message, /matching instruction.*tryMoveItems.*\.parent/);
+});
+
+test("an overload called in another method names the caller and descriptor in the requested mapping", async t => {
+  const run = await setup(t);
+  const [issue] = (await run("checkFallDamage", invoke(previous))).issues;
+  assert.equal(issue.kind, "injection-point-not-found");
+  assert.ok(issue.message.includes("." + selector.split("(")[0]), issue.message);
+  assert.ok(issue.message.includes(current), issue.message);
+  assert.doesNotMatch(issue.message, /\.parent|Select it/);
+});
+
 test("a removed overload absent from mappings suggests the actual inherited call on the bytecode owner", async t => {
   const run = await setup(t);
   const result = await run(selector, invoke(previous), "Level level, CallbackInfoReturnable<Boolean> ci");

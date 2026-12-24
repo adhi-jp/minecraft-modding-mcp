@@ -76,9 +76,10 @@ async function fits(lookup: InstructionLookup, ref: MemberInstruction, wanted: T
 
 async function suggest(
   lookup: InstructionLookup, refs: MemberInstruction[], wanted: Target[]
-): Promise<string[]> {
+) {
   const preferred = new Set<string>();
   const fallback = new Set<string>();
+  let localOverload = false;
   for (const ref of refs) {
     const candidates = wanted.filter(target => target.name && sameOperation(ref, target) &&
       !(target.assign && ref.descriptor.endsWith(")V")));
@@ -87,19 +88,27 @@ async function suggest(
     if (!name || !candidates.some(target => target.name === name)) continue;
     const { owner, descriptor } = await lookup.translate(ref);
     if (owner && descriptor) {
+      localOverload ||= ref.kind === "method" && candidates.some(target =>
+        target.name === name && target.owner === owner && target.descriptor && target.descriptor !== descriptor);
       const sameOwner = candidates.some(target => target.name === name && (!target.owner || target.owner === owner));
       const suggestions = sameOwner ? preferred : fallback;
       if (suggestions.size < 5) suggestions.add(`L${owner};${name}${ref.kind === "field" ? ":" : ""}${descriptor}`);
       if (preferred.size === 5) break;
     }
   }
-  return [...(preferred.size ? preferred : fallback)];
+  return { suggestions: [...(preferred.size ? preferred : fallback)], localOverload };
 }
 
-async function containingMethod(
-  selection: InjectorSelection, lookup: InstructionLookup, wanted: Target[]
+async function containingMethods(
+  selection: InjectorSelection, lookup: InstructionLookup, wanted: Target[], localOverload: boolean
 ): Promise<string | undefined> {
+  const matches: string[] = [];
+  const overloads: string[] = [];
+  let overloadCount = 0;
+  let count = 0;
+  let single: string | undefined;
   for (const target of selection.targets) {
+    methods:
     for (const other of [...target.methods, ...target.constructors]) {
       if (selection.methods?.includes(other)) continue;
       const runtimeName = lookup.runtimeName(other);
@@ -108,22 +117,46 @@ async function containingMethod(
       if (!lambda && (unmapped || target.uncertainDescriptors?.has(other))) continue;
       const body = await lookup.read(other);
       if (!body) continue;
+      let overload: string | undefined;
       for (const ref of body) {
         for (const point of wanted) {
-          if (!(await fits(lookup, ref, point))) continue;
+          if (!(await fits(lookup, ref, point))) {
+            if (count || overload || localOverload || point.kind !== "method" ||
+              !point.owner || !point.name || !point.descriptor) continue;
+            if (!(await fits(lookup, ref, { ...point, descriptor: undefined }))) continue;
+            const { owner, descriptor } = await lookup.translate(ref);
+            if (owner && descriptor && descriptor !== point.descriptor) {
+              const caller = unmapped ? runtimeName : other.name;
+              overload = `${other.ownerFqn}.${caller}${other.jvmDescriptor} calls L${owner};${point.name}${descriptor}`;
+            }
+            continue;
+          }
+          if (++count > 3) continue methods;
           const instruction = ref.kind === "method" ? "call" : "field access";
           if (lambda) {
             const name = unmapped ? runtimeName : other.name;
             const note = unmapped || name === runtimeName ? " No mapped name is available for this lambda." : "";
-            return `The ${instruction} has moved into the lambda body ${other.ownerFqn}.${name}.${note} ` +
+            matches.push(`lambda body ${other.ownerFqn}.${name}${note ? " (no mapped name)" : ""}`);
+            single = `The ${instruction} has moved into the lambda body ${other.ownerFqn}.${name}.${note} ` +
               `Select it with method = "${name}".`;
+          } else {
+            matches.push(`${other.ownerFqn}.${other.name}${other.jvmDescriptor}`);
+            single = `Method ${other.ownerFqn}.${other.name} contains this ${instruction}. ` +
+              `Select it with method = "${other.name}${other.jvmDescriptor}".`;
           }
-          return `Method ${other.ownerFqn}.${other.name} contains this ${instruction}. ` +
-            `Select it with method = "${other.name}${other.jvmDescriptor}".`;
+          continue methods;
         }
       }
+      if (overload && ++overloadCount <= 3) overloads.push(overload);
     }
   }
+  if (!count && overloadCount) {
+    const more = overloadCount > 3 ? ` and ${overloadCount - 3} more` : "";
+    return `Other calls use a different descriptor. ${overloads.join(", ")}${more}.`;
+  }
+  if (count <= 1) return single;
+  const more = count > matches.length ? ` and ${count - matches.length} more` : "";
+  return `A matching instruction occurs in ${matches.join(", ")}${more}. Check which method to select.`;
 }
 
 export async function checkPoints(selection: InjectorSelection, lookup: InstructionLookup): Promise<InjectorCheck> {
@@ -164,8 +197,8 @@ export async function checkPoints(selection: InjectorSelection, lookup: Instruct
   }
   if (matched) return "ok";
 
-  const suggestions = await suggest(lookup, refs, wanted);
-  const elsewhere = await containingMethod(selection, lookup, wanted);
+  const { suggestions, localOverload } = await suggest(lookup, refs, wanted);
+  const elsewhere = await containingMethods(selection, lookup, wanted, localOverload);
   const requested = points.map(point => `${point.value} "${point.target}"` +
     (point.opcode === undefined ? "" : ` with opcode ${point.opcode}`)).join(" or ");
   const selected = methods.map(m => m.ownerFqn + "." + m.name + m.jvmDescriptor).join(", ");

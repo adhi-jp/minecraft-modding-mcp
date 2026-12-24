@@ -1,6 +1,8 @@
 import { parseMethodDescriptor } from "../minecraft-explorer-service.js";
+import type { ParsedMixin } from "../mixin-parser.js";
 import type { InjectorCheck } from "./types.js";
 import type { InjectorSelection } from "./annotation-validators.js";
+import { qualifiedMixinTarget, qualifiedTargetName } from "./imports.js";
 
 function simple(type: string): string {
   return type.split(/[.$]/).at(-1)!;
@@ -9,10 +11,10 @@ function simple(type: string): string {
 function matches(written: string, actual: string, imports: ReadonlyMap<string, string>): boolean | undefined {
   const base = written.replace(/\[\]/g, "");
   const [first, ...nested] = base.split(/[.$]/);
-  const imported = imports.get(first);
+  const imported = qualifiedTargetName(base, imports);
   const binary = actual.replaceAll("$", ".");
   if (!imported && !nested.length) return simple(actual) === written;
-  const qualified = [imported ?? first, ...nested].join(".").replaceAll("$", ".") + written.slice(base.length);
+  const qualified = (imported ?? base).replaceAll("$", ".") + written.slice(base.length);
   if (binary === qualified || (!imported && /^[A-Z]/.test(first) && binary.endsWith("." + qualified))) return true;
   // Java permits a subclass to qualify a member type declared by its superclass.
   if (nested.length && actual.includes("$") && simple(actual) === simple(written)) return;
@@ -47,13 +49,15 @@ function compareArguments(given: string[], expected: string[], imports: Readonly
 /** Captured locals after the callback never enter the argument comparison. */
 export function checkHandler(
   { injector, methods, targets }: InjectorSelection,
-  imports: ReadonlyMap<string, string>
+  parsed: ParsedMixin
 ): InjectorCheck {
+  const { imports, ambiguousImports } = parsed;
   const { parameters: given, callback } = injector;
   if (!given || !callback || !methods) return "unchecked";
+  if (given.some(type => ambiguousImports?.has(type.replace(/\[\]/g, "")))) return "unchecked";
   if (methods.some(member => targets.some(t => t.uncertainDescriptors?.has(member)))) return "unchecked";
   if (methods.some(member => member.name === "<init>") && targets.some(t => {
-    const name = imports.get(t.className) ?? t.className;
+    const name = qualifiedMixinTarget(parsed, t.className) ?? t.className;
     return !!((t.classAccessFlags ?? 0) & 0x4000) || name.includes("$") ||
       /(?:^|\.)[A-Z][\w$]*\./.test(name) || t.constructors.some(m => m.ownerFqn.includes("$"));
   })) return "unchecked";

@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { parseMixinSource } from "../../src/mixin-parser.ts";
 import { validateParsedMixin } from "../../src/mixin-validator.ts";
+import { checkPoints } from "../../src/mixin/injection-points.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { buildClassFile, code } from "../helpers/classfile.ts";
 import { stubClientJarWithMappings } from "../helpers/source-service-fixtures.ts";
@@ -24,10 +25,16 @@ async function fixture(t: test.TestContext) {
     ...member(0xb6, "pkg/Child", "read", "()I"),
     ...member(0xb2, "pkg/Child", "flag", "Z"), 0xb1]);
   const empty = code(() => [0xb1]);
-  await createJar(jarPath, Object.fromEntries(["A", "B"].map(name => [name + ".class", buildClassFile({
+  await createJar(jarPath, Object.fromEntries(["A", "B", "pkg/ui/Outer$Panel$1"].map(name => [name + ".class", buildClassFile({
     internalName: name, methods: [
       { name: "one", descriptor: name === "A" ? "(I)V" : "(J)V", attributes: [name === "A" ? empty : call] },
       { name: "two", descriptor: "(J)V", attributes: [call] },
+      ...["first", "second", "third", "fourth", "fifth"].map((caller, i) => ({
+        name: caller, descriptor: "()V", attributes: [code(({ member }) => [
+          ...member(0xb6, "pkg/Child", "shared", "()V"), ...member(0xb6, "pkg/Child", "shared", "()V"),
+          ...(i < 2 ? member(0xb4, "pkg/Child", "sharedField", "I") : []), 0xb1
+        ])]
+      })),
       { name: "fields", descriptor: "(J)V", attributes: [code(({ member }) => [
         ...[178, 179, 180, 181].flatMap(op => member(op, "pkg/Owner", "field" + op, "I")), 0xb1
       ])] },
@@ -117,6 +124,93 @@ test("a call found elsewhere identifies the containing method or lambda as a met
   assert.match(inside.message, /call.*moved.*lambda/i);
   assert.match(inside.message, /no mapped name/i);
   assert.match(inside.message, /method\s*=\s*"lambda\$one\$0/);
+});
+
+test("multiple callers are listed once per method with up to three selectors and the remaining count", async t => {
+  const run = await fixture(t);
+  const [call] = (await run(point("shared"))).issues;
+  assert.equal(call.kind, "injection-point-not-found");
+  assert.match(call.message, /first\(\)V.*second\(\)V.*third\(\)V.*2 more/);
+  assert.doesNotMatch(call.message, /fourth|fifth|Select it/);
+  const [field] = (await run(point("sharedField", "FIELD"))).issues;
+  assert.match(field.message, /first\(\)V.*second\(\)V/);
+  assert.doesNotMatch(field.message, /third|more|Select it/);
+});
+
+test("a selected caller suggests its own descriptor and searches elsewhere only for an exact match", async () => {
+  const methods = ["first", "second"].map(name => ({
+    ownerFqn: "A", name, jvmDescriptor: "()V", javaSignature: `void ${name}()`, accessFlags: 1, isSynthetic: false
+  }));
+  const run = (otherDescriptor: string) => checkPoints({
+    injector: {
+      annotation: "Inject", line: 1, selectors: ["first"], incomplete: false, optionalPoint: false,
+      points: [{ value: "INVOKE", target: "Lpkg/Child;shared(I)V" }]
+    },
+    methods: [methods[0]],
+    targets: [{ className: "A", methods, constructors: [], fields: [] }]
+  }, {
+    runtimeName: method => method.name,
+    read: async method => [{
+      kind: "method", owner: "pkg/Child", name: "shared", descriptor: method === methods[0] ? "()V" : otherDescriptor
+    }],
+    async translate(ref) {
+      assert.notEqual(ref.descriptor, "(J)V", "a different overload in another method needs no translation");
+      return ref;
+    }
+  });
+  const local = await run("(J)V");
+  assert.ok(typeof local === "object");
+  assert.deepEqual(local.suggestions, ["Lpkg/Child;shared()V"]);
+  assert.match(local.message, /Check Lpkg\/Child;shared\(\)V\.$/);
+  const exact = await run("(I)V");
+  assert.ok(typeof exact === "object");
+  assert.match(exact.message, /Method A\.second contains this call\. Select it with method = "second\(\)V"\.$/);
+});
+
+test("other callers of a different overload are limited to three and give way to an exact match", async t => {
+  const run = await fixture(t);
+  const stale = point("Lpkg/Child;shared(I)V");
+  const [miss] = (await run(stale)).issues;
+  assert.match(miss.message, /first\(\)V.*shared\(\)V.*second\(\)V.*third\(\)V.*2 more/);
+  assert.doesNotMatch(miss.message, /fourth|fifth|Select it/);
+  const [exact] = (await run(`{${stale}, ${point("Lpkg/Other;inside()V")}}`)).issues;
+  assert.match(exact.message, /moved into the lambda body/);
+  assert.doesNotMatch(exact.message, /first|shared\(\)V/);
+  for (const target of ["Lpkg/Other;shared(I)V", "Lpkg/Child;(Z)V", "Lpkg/Child;absent"]) {
+    const [issue] = (await run(point(target))).issues;
+    assert.doesNotMatch(issue.message, /first|shared\(\)V/);
+  }
+});
+
+test("a method selector with a dotted owner still checks its descriptor, handler and instruction targets", async t => {
+  const run = await fixture(t);
+  const target = 'targets = "pkg.ui.Outer$Panel$1"';
+  for (const method of ['"pkg/ui/Outer$Panel$1.two(J)V"', '"pkg.ui.Outer$Panel$1.two(J)V"', '"Lpkg/ui/Outer$Panel$1;two(J)V"']) {
+    for (const at of [point("pkg/Child.run(I)V"), point("pkg.Child.flag:Z", "FIELD")]) {
+      const result = await run(at, method, "", "Inject", "", target);
+      assert.deepEqual(result.issues, []);
+      assert.equal(result.unchecked, undefined);
+    }
+  }
+  const wrong = await run(point("run"), '"pkg/ui/Outer$Panel$1.two(I)V"', "", "Inject", "", target);
+  assert.deepEqual(wrong.issues.map(issue => issue.kind), ["descriptor-mismatch"]);
+});
+
+test("only an explicit zero requirement makes an absent injector method or overload optional", async t => {
+  const run = await fixture(t);
+  const optional = await run('@At("HEAD")', '{"absent", "two(Z)V"}', ", require = 0");
+  assert.equal(optional.validationStatus, "partial");
+  assert.equal(optional.valid, true);
+  assert.deepEqual(optional.issues.map(issue => [issue.kind, issue.severity]), [
+    ["method-not-found", "warning"], ["descriptor-mismatch", "warning"]
+  ]);
+  for (const issue of optional.issues) {
+    assert.match(issue.message, /require\s*=\s*0.*(?:does nothing|skipped|no effect)/i);
+  }
+  for (const options of ["", ", require = 1", ", remap = false"]) {
+    const required = await run('@At("HEAD")', '"absent"', options, "Redirect", '@Group(name="g")');
+    assert.equal(required.issues[0]?.severity, "error");
+  }
 });
 
 test("partial member references compare only stated parts including the instruction owner", async t => {

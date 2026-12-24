@@ -1,16 +1,18 @@
 import type { MemberInstruction, ReadInstructions } from "../../../class-instructions.js";
 import { isExactAtEveryHop } from "../../../mapping/lookup.js";
+import { isOutsideMinecraftNamespace, mayBeExternalImport, qualifiedMixinTarget } from "../../../mixin/imports.js";
 import { checkPoints, type InstructionLookup } from "../../../mixin/injection-points.js";
 import { prepareInjectorChecks, type InjectorChecks } from "../../../mixin/parsed-validator.js";
 import type { SourceService } from "../../../source-service.js";
 import { readSymbolHierarchy } from "../../lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair, platformClass, remappedClassName } from "../../lifecycle/mapping-helpers.js";
 import type { MutableMixinPipelineContext } from "../pipeline-context.js";
-import { findValidateMixinClassMapping } from "./target-lookup.js";
+import { findValidateMixinClassMapping, projectPatchSource } from "./target-lookup.js";
 
 export function createInjectionCaches() {
   return {
     readers: new Map<string, Promise<ReadInstructions | undefined>>(),
+    classes: new Map<string, Promise<Set<string> | undefined>>(),
     names: new Map<string, Promise<string | undefined>>(),
     loaders: new Map<string, Promise<string | undefined>>()
   };
@@ -138,17 +140,14 @@ export async function checkInjectors(svc: SourceService, ctx: MutableMixinPipeli
     if (result.point === "unchecked") result.point = await checkPoints(result, lookup);
   }
 
-  const { projectPath, batchCaches } = ctx.input;
-  if (projectPath && checks.results.some(r => typeof r.point === "object" || typeof r.handler === "object")) {
-    const loaders = batchCaches!.injections.loaders;
-    let pending = loaders.get(projectPath);
-    if (!pending) {
-      pending = svc.workspaceMappingService.detectProjectLoader(projectPath)
-        .then(({ loader, evidence }) => loader ?? evidence.find(e => e.loader === "forge" || e.loader === "neoforge")?.loader)
-        .catch(() => undefined);
-      loaders.set(projectPath, pending);
-    }
-    checks.loader = await pending;
+  // A target miss affects the reported lookup outcome. Member misses can wait
+  // until the hierarchy check has the list of actual findings.
+  const missingTarget = ctx.requestedScope === "vanilla" && ctx.requestedMapping === ctx.mappingApplied &&
+    ctx.targetOutcomes.some(({ targetClass, status }) => status === "ok" && !ctx.targetMembers.has(targetClass) &&
+      !ctx.parsed.ambiguousImports?.has(targetClass) && !mayBeExternalImport(ctx.parsed, targetClass) &&
+      !isOutsideMinecraftNamespace(qualifiedMixinTarget(ctx.parsed, targetClass)));
+  if (missingTarget || checks.results.some(r => typeof r.point === "object" || typeof r.handler === "object")) {
+    checks.loader = await projectPatchSource(svc, ctx);
   }
   return checks;
 }

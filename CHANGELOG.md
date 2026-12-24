@@ -76,6 +76,9 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - In Yarn names, `mixin-validate`, `symbol-check` and `symbol-map` now find classes and members that Yarn leaves unnamed, such as `method_34723` or an anonymous class. Previously mixins that target them were reported as wrong.
 - The first `mixin-validate` call with `scope: "loader"` or `"merged"` could spend 40 seconds preparing the JAR and then fail with `ERR_STAGE_BUDGET_PRE_PARSE`. It now continues with the finished JAR.
 - `symbol-check` in Yarn names now returns the descriptor of a method in Yarn names. Previously the descriptor used intermediary class names such as `net/minecraft/class_2338`.
+- `mixin-validate` and `project-validate` no longer report these correct mixins as wrong: classes imported with a wildcard, accessors for names in capitals such as `getMAX_AGE`, `@Invoker` methods such as `createLevel` for a constructor, `@Shadow` fields with an initial value, and method selectors that name their class with dots.
+- An injector whose method is missing is now a warning if the mixin still applies, because it sets `require = 0` or because another selector in its `method` list matches. Lists with one name per mod loader were reported as errors.
+- In Forge and NeoForge projects checked against the vanilla JAR, a missing class or member is now reported as `likely` instead of `definite`, with a call that checks the loader's JAR.
 
 ### Performance
 

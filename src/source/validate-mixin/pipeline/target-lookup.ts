@@ -1,16 +1,17 @@
 import { performance } from "node:perf_hooks";
 
 import { ERROR_CODES, isAppError } from "../../../errors.js";
-import { explainInheritedMember } from "../../../mixin/annotation-validators.js";
+import { explainInheritedMember, noteLoaderPatches } from "../../../mixin/annotation-validators.js";
 import type { MissingMixinMember } from "../../../mixin/types.js";
 import type { ParsedMixinTarget } from "../../../mixin-parser.js";
 import type { FindMappingOutput as MappingFindMappingOutput } from "../../../mapping-service.js";
 import type { TargetOutcome as MixinTargetOutcome } from "../../../mixin-validator.js";
-import { isOutsideMinecraftNamespace, qualifiedTargetName } from "../../../mixin/parsed-validator.js";
+import { isOutsideMinecraftNamespace, mayBeExternalImport, nestedBinaryName, qualifiedMixinTarget, resolveImport } from "../../../mixin/imports.js";
 import type { SourceService } from "../../../source-service.js";
 import type { MappingSourcePriority, SourceMapping } from "../../../types.js";
 import { readSymbolHierarchy } from "../../lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "../../lifecycle/mapping-helpers.js";
+import { binaryClassEntries } from "../../nested-jars.js";
 import type { ValidateMixinSingleInput } from "../../validate-mixin.js";
 import type { MutableMixinPipelineContext } from "../pipeline-context.js";
 
@@ -56,6 +57,21 @@ export function findValidateMixinClassMapping(svc: SourceService, input: {
   return pending;
 }
 
+export async function projectPatchSource(svc: SourceService, ctx: MutableMixinPipelineContext): Promise<string | undefined> {
+  const { projectPath, batchCaches } = ctx.input;
+  if (!projectPath) return;
+  const loaders = batchCaches!.injections.loaders;
+  let pending = loaders.get(projectPath);
+  if (!pending) {
+    pending = svc.workspaceMappingService.detectProjectLoader(projectPath).then(({ loader, evidence }) =>
+      loader ?? evidence.find(e => e.loader === "forge" || e.loader === "neoforge")?.loader
+    ).catch(() => undefined);
+    loaders.set(projectPath, pending);
+  }
+  const loader = await pending;
+  return loader === "forge" ? "Forge" : loader === "neoforge" ? "NeoForge" : undefined;
+}
+
 export async function explainInheritedMembers(
   svc: SourceService,
   ctx: MutableMixinPipelineContext,
@@ -66,8 +82,9 @@ export async function explainInheritedMembers(
   const runtimeNames = requestedMapping === signatureLookupMapping ||
     isUnobfuscatedIdentityPair(version, requestedMapping, signatureLookupMapping);
   for (const miss of missing) {
+    if (miss.issue.severity !== "error" || !miss.names.some(name => name && name !== "<init>" && name !== "<clinit>")) continue;
     const fqn = ctx.targetMembers.get(miss.targetName)!.runtimeName;
-    const owner = qualifiedTargetName(miss.targetName, ctx.parsed.imports) ?? miss.targetName;
+    const owner = qualifiedMixinTarget(ctx.parsed, miss.targetName) ?? miss.targetName;
     const kind = miss.issue.kind === "field-not-found" ? "field" : "method";
     for (const name of miss.names) {
       try {
@@ -96,13 +113,48 @@ export async function explainInheritedMembers(
       }
     }
   }
+  if (input.projectPath && ctx.requestedScope === "vanilla") {
+    const patchable = missing.filter(({ issue, targetName }) =>
+      issue.confidence !== "uncertain" && (issue.severity === "error" || input.minSeverity !== "error") &&
+      (!input.warningCategoryFilter?.length || input.warningCategoryFilter.includes(issue.category!)) &&
+      !isOutsideMinecraftNamespace(qualifiedMixinTarget(ctx.parsed, targetName)));
+    const loader = patchable.length ? await projectPatchSource(svc, ctx) : undefined;
+    if (loader) for (const { issue } of patchable) noteLoaderPatches(issue, loader);
+  }
+}
+
+function importLookup(svc: SourceService, ctx: MutableMixinPipelineContext) {
+  const { version, requestedMapping, signatureLookupMapping, input, jarPath } = ctx;
+  const runtimeNames = requestedMapping === signatureLookupMapping ||
+    isUnobfuscatedIdentityPair(version, requestedMapping, signatureLookupMapping);
+  const entries = input.batchCaches!.injections.classes;
+  return async (name: string): Promise<boolean> => {
+    if (!runtimeNames) {
+      try {
+        const mapped = await svc.mappingService.checkSymbolExists({
+          version, kind: "class", name, sourceMapping: requestedMapping, sourcePriority: ctx.currentSourcePriority,
+          projectPath: input.projectPath, gradleUserHome: input.gradleUserHome
+        });
+        if (mapped.status === "resolved") return true;
+      } catch {
+        // The jar can contain classes with unchanged names even without mappings.
+      }
+    }
+    let pending = entries.get(jarPath);
+    if (!pending) {
+      pending = binaryClassEntries(jarPath);
+      entries.set(jarPath, pending);
+    }
+    return (await pending)?.has(name.replaceAll(".", "/") + ".class") ?? false;
+  };
 }
 
 async function processSingleMixinTarget(
   svc: SourceService,
   ctx: MutableMixinPipelineContext,
   target: ParsedMixinTarget,
-  targetIndex: number
+  targetIndex: number,
+  exists: (name: string) => Promise<boolean>
 ): Promise<MixinTargetOutcome> {
   const totalTargets = ctx.parsed.targets.length;
   await ctx.stageEmitter("target-lookup", {
@@ -116,8 +168,22 @@ async function processSingleMixinTarget(
   if (ctx.testHooks?.beforeTargetIter) {
     await ctx.testHooks.beforeTargetIter(targetIndex);
   }
-  const qualified = qualifiedTargetName(target.className, ctx.parsed.imports);
-  const resolvedClassName = qualified ?? target.className;
+  const stringTarget = ctx.parsed.stringTargets?.has(target);
+  if (!stringTarget) {
+    await resolveImport(ctx.parsed, target.className, exists);
+    if (ctx.parsed.ambiguousImports?.has(target.className) ||
+      (mayBeExternalImport(ctx.parsed, target.className) && !await exists(target.className))) {
+      return targetOutcome(ctx, target, targetStartedAt);
+    }
+  }
+  const qualified = qualifiedMixinTarget(ctx.parsed, target.className);
+  let resolvedClassName = qualified ?? target.className;
+  if (!stringTarget && isOutsideMinecraftNamespace(qualified)) {
+    const binary = nestedBinaryName(resolvedClassName);
+    if (binary !== resolvedClassName && !await exists(resolvedClassName) && await exists(binary)) {
+      resolvedClassName = binary;
+    }
+  }
   let obfuscatedName = resolvedClassName;
 
   // On a 26.1+ runtime Mojang and the as-shipped names are the same names.
@@ -296,6 +362,12 @@ async function processSingleMixinTarget(
     }
   }
 
+  return targetOutcome(ctx, target, targetStartedAt);
+}
+
+function targetOutcome(
+  ctx: MutableMixinPipelineContext, target: ParsedMixinTarget, targetStartedAt: number
+): MixinTargetOutcome {
   const targetElapsed = performance.now() - targetStartedAt;
   const hadToolIssue =
     ctx.mappingFailedTargets.has(target.className) ||
@@ -337,6 +409,7 @@ export async function runTargetLookupStage(svc: SourceService, ctx: MutableMixin
   }
 
   const totalTargets = ctx.parsed.targets.length;
+  const exists = importLookup(svc, ctx);
   const deadline = Math.min(targetLookupStartedAt + ctx.stageBudgets.targetLookup, ctx.validationDeadline);
   for (let targetIndex = 0; targetIndex < totalTargets; targetIndex++) {
     if (performance.now() >= deadline) {
@@ -345,7 +418,7 @@ export async function runTargetLookupStage(svc: SourceService, ctx: MutableMixin
       break;
     }
     const target = ctx.parsed.targets[targetIndex];
-    const outcome = await processSingleMixinTarget(svc, ctx, target, targetIndex);
+    const outcome = await processSingleMixinTarget(svc, ctx, target, targetIndex, exists);
     ctx.targetOutcomes.push(outcome);
     ctx.processedTargetCount += 1;
   }
@@ -369,6 +442,15 @@ export async function runTargetLookupStage(svc: SourceService, ctx: MutableMixin
           budgetMs: ctx.stageBudgets.targetLookup
         });
       }
+    }
+  }
+
+  if (ctx.targetMembers.size > 0) {
+    const parameters = new Set(ctx.parsed.injectors?.flatMap(injector =>
+      injector.parameters?.map(type => type.replace(/\[\]/g, "")) ?? []));
+    for (const parameter of parameters) {
+      if (/^(?:boolean|byte|char|double|float|int|long|short)$/.test(parameter)) continue;
+      await resolveImport(ctx.parsed, parameter, exists);
     }
   }
 

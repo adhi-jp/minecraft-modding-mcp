@@ -2,7 +2,60 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { parseMixinSource } from "../../src/mixin-parser.ts";
+import { validateParsedMixin } from "../../src/mixin-validator.ts";
+import { makeTargetMembers } from "../helpers/mixin-validator-fixtures.ts";
 import { ACCESSOR_CASES, INVOKER_CASES } from "./mixin-parser-fixtures.ts";
+
+test("constructor invokers keep the target-specific name when a class cannot be checked", () => {
+  const parsed = parseMixinSource(`@Mixin({example.Dialog.class, View.class})
+interface Factory {
+  @Invoker static Dialog newDialog() { throw new AssertionError(); }
+}`);
+  const result = validateParsedMixin(parsed, new Map([["View", makeTargetMembers("View", { methods: ["dialog"] })]]), []);
+  assert.deepEqual(result.resolvedMembers?.map(m => [m.name, m.status]), [["<init>", "skipped"], ["dialog", "resolved"]]);
+});
+
+test("new and create infer constructors per target and otherwise follow invoker naming rules", () => {
+  const parsed = parseMixinSource(`@Mixin({net.minecraft.ui.View.class, Dialog.class})
+interface Factory {
+  @Invoker static View createView() { throw new AssertionError(); }
+  @Invoker()
+  static View newView_$md42() { throw new AssertionError(); }
+  @Invoker void createMenu();
+  @Invoker void newURL();
+  @Invoker("createView") void createView(int n);
+  @Accessor int createTab();
+  @Accessor int newView();
+}`);
+  const result = validateParsedMixin(parsed, new Map([
+    ["net.minecraft.ui.View", makeTargetMembers("net.minecraft.ui.View", {
+      constructors: ["<init>"], methods: ["createMenu", "URL", "createView"], fields: ["createTab", "newView"]
+    })],
+    ["Dialog", makeTargetMembers("Dialog", {
+      methods: ["view", "menu", "URL", "createView"], fields: ["createTab", "newView"]
+    })]
+  ]), []);
+  assert.deepEqual(result.issues.map(i => i.target), ["net.minecraft.ui.View#menu"]);
+  assert.deepEqual(result.resolvedMembers?.slice(0, 4).map(m => m.resolvedTo), [
+    "net.minecraft.ui.View#<init>", "Dialog#view", "net.minecraft.ui.View#<init>", "Dialog#view"
+  ]);
+});
+
+test("accessors and invokers strip the generated suffix before testing the whole inferred name for uppercase", () => {
+  const parsed = parseMixinSource(`@Mixin(Example.class)
+interface Access {
+  @Accessor void setY_LIMIT_2(int value);
+  @Accessor int getY();
+  @Accessor String getNBTValue();
+  @Accessor boolean isREADY_$md$123();
+  @Invoker void invokeReset_$md();
+  @Invoker void callIOStream_$md42();
+  @Accessor("Y_$md") int getExplicit();
+  @Accessor int getlowercase();
+}`);
+  assert.deepEqual(parsed.accessors.map(entry => entry.targetName),
+    ["Y_LIMIT_2", "Y", "nBTValue", "READY", "reset", "iOStream", "Y_$md", "getlowercase"]);
+});
 
 test("parseMixinSource parses @Accessor declarations across target inference variants", () => {
   for (const testCase of ACCESSOR_CASES) {

@@ -1,5 +1,5 @@
 import type { SignatureMember } from "../minecraft-explorer-service.js";
-import type { ParsedAccessor, ParsedInjection, ParsedInjector, ParsedMixin, ParsedShadow } from "../mixin-parser.js";
+import { accessorTarget, type ParsedAccessor, type ParsedInjection, type ParsedInjector, type ParsedMixin, type ParsedShadow } from "../mixin-parser.js";
 import type {
   IssueConfidence,
   MappingHealthReport,
@@ -66,12 +66,25 @@ function reportMissingMember(
   targetName: string,
   names: string[],
   descriptor: string | undefined,
-  issue: ValidationIssue
+  issue: ValidationIssue,
+  matchingTargets?: Set<string>
 ): void {
   issues.push(issue);
-  if (issue.severity === "error" && names.some((name) => name && name !== "<init>" && name !== "<clinit>")) {
-    missing?.push({ issue, targetName, names, descriptor });
-  }
+  missing?.push({ issue, targetName, names, descriptor, matchingTargets });
+}
+
+// Keep the retry signal off the wire. Other remapping problems also use "likely".
+const loaderPatchIssues = new WeakSet<ValidationIssue>();
+
+export function isLoaderPatchIssue(issue: ValidationIssue): boolean {
+  return loaderPatchIssues.has(issue);
+}
+
+export function noteLoaderPatches(issue: ValidationIssue, loader: string): void {
+  issue.confidence = "likely";
+  issue.confidenceReason = `${loader} patches were not checked. Only the vanilla jar was read. Use scope: "loader" to check the patched jar.`;
+  issue.message += " " + issue.confidenceReason;
+  loaderPatchIssues.add(issue);
 }
 
 export function explainInheritedMember(
@@ -165,7 +178,8 @@ export function validateInjection(
   remapFailedMembers?: Map<string, Set<string>>,
   signatureFailedTargets?: Set<string>,
   healthReport?: MappingHealthReport,
-  missing?: MissingMixinMember[]
+  missing?: MissingMixinMember[],
+  matchingTargets?: Set<string>
 ): void {
   for (const targetName of targetNames) {
     const members = targetMembers.get(targetName);
@@ -173,6 +187,9 @@ export function validateInjection(
 
     const methodNames = allMethodNames(members);
     const parsed = injectionSelector(inj.method);
+    const optionalNote = !inj.optional ? "" : inj.grouped
+      ? " With require = 0, the injector does nothing if no method matches. The group still needs at least one match."
+      : " With require = 0, the injector does nothing if no method matches and the mixin does not fail.";
     if (!parsed) {
       resolvedMembers.push({
         annotation: `@${inj.annotation}`,
@@ -244,18 +261,18 @@ export function validateInjection(
       );
 
       reportMissingMember(issues, missing, targetName, [methodName], descriptor, {
-        severity: memberDegraded ? "warning" : "error",
+        severity: inj.optional || memberDegraded ? "warning" : "error",
         kind: "method-not-found",
         annotation: `@${inj.annotation}`,
         target: `${targetName}#${inj.method}`,
-        message: `Method "${methodName}" not found in target class "${targetName}".${descriptorHint}${memberDegraded ? " (infrastructure degraded; may be false positive)" : ""}`,
+        message: `Method "${methodName}" not found in target class "${targetName}".${descriptorHint}${memberDegraded ? " (infrastructure degraded; may be false positive)" : ""}${optionalNote}`,
         suggestions: suggestions.length > 0 ? suggestions : undefined,
         line: inj.line,
         confidence: issueConfidence,
         confidenceReason: issueConfidenceReason,
         resolutionPath,
         falsePositiveRisk: computeFalsePositiveRisk(healthReport, resolutionPath, issueConfidence)
-      });
+      }, matchingTargets);
       resolvedMembers.push({
         annotation: `@${inj.annotation}`,
         name: methodName,
@@ -293,13 +310,13 @@ export function validateInjection(
           ? []
           : [...new Set(sameNameMembers.map((member) => member.jvmDescriptor))];
         reportMissingMember(issues, missing, targetName, anyName ? [] : [methodName], refDescriptor, {
-          severity: mappingDegraded ? "warning" : "error",
+          severity: inj.optional || mappingDegraded ? "warning" : "error",
           kind: "descriptor-mismatch",
           annotation: `@${inj.annotation}`,
           target: `${targetName}#${inj.method}`,
           message: `${anyName
             ? `No method in "${targetName}" matches descriptor ${refDescriptor}.`
-            : `Method "${methodName}" exists in "${targetName}" but no overload matches descriptor ${refDescriptor} (available: ${available.join(", ")}).`}${mappingDegraded ? " (mapping degraded; may be a remap artifact)" : ""}`,
+            : `Method "${methodName}" exists in "${targetName}" but no overload matches descriptor ${refDescriptor} (available: ${available.join(", ")}).`}${mappingDegraded ? " (mapping degraded; may be a remap artifact)" : ""}${optionalNote}`,
           suggestions: available.length > 0 ? available : undefined,
           line: inj.line,
           confidence: issueConfidence,
@@ -308,7 +325,7 @@ export function validateInjection(
             : confidenceReason,
           resolutionPath,
           falsePositiveRisk: computeFalsePositiveRisk(healthReport, resolutionPath, issueConfidence)
-        });
+        }, matchingTargets);
         resolvedMembers.push({
           annotation: `@${inj.annotation}`,
           name: displayName,
@@ -339,6 +356,7 @@ export function validateInjection(
           status: "not-found"
         });
       } else {
+        matchingTargets?.add(targetName);
         resolvedMembers.push({
           annotation: `@${inj.annotation}`,
           name: displayName,
@@ -433,10 +451,11 @@ export function validateAccessor(
       ? allMethodNames(members)
       : allFieldNames(members);
 
-    if (!candidateNames.includes(accessor.targetName)) {
+    const name = accessorTarget(accessor, targetName);
+    if (!candidateNames.includes(name)) {
       const { issueConfidence, issueConfidenceReason, resolutionPath, memberDegraded } = notFoundDegradation(
         targetName,
-        accessor.targetName,
+        name,
         confidence,
         confidenceReason,
         remapFailedMembers,
@@ -444,16 +463,16 @@ export function validateAccessor(
         healthReport
       );
 
-      const suggestions = suggestSimilar(accessor.targetName, candidateNames);
-      const inferenceHint = accessor.targetName !== accessor.name
-        ? ` (inferred "${accessor.targetName}" from "${accessor.name}" via prefix removal)`
+      const suggestions = suggestSimilar(name, candidateNames);
+      const inferenceHint = name !== accessor.name
+        ? ` (inferred "${name}" from "${accessor.name}" via prefix removal)`
         : "";
-      reportMissingMember(issues, missing, targetName, [accessor.targetName], undefined, {
+      reportMissingMember(issues, missing, targetName, [name], undefined, {
         severity: memberDegraded ? "warning" : "error",
         kind: accessor.annotation === "Invoker" ? "method-not-found" : "field-not-found",
         annotation: `@${accessor.annotation}`,
-        target: `${targetName}#${accessor.targetName}`,
-        message: `Target "${accessor.targetName}" not found in class "${targetName}".${inferenceHint}${memberDegraded ? " (infrastructure degraded; may be false positive)" : ""}`,
+        target: `${targetName}#${name}`,
+        message: `Target "${name}" not found in class "${targetName}".${inferenceHint}${memberDegraded ? " (infrastructure degraded; may be false positive)" : ""}`,
         suggestions: suggestions.length > 0 ? suggestions : undefined,
         line: accessor.line,
         confidence: issueConfidence,
@@ -461,9 +480,9 @@ export function validateAccessor(
         resolutionPath,
         falsePositiveRisk: computeFalsePositiveRisk(healthReport, resolutionPath, issueConfidence)
       });
-      resolvedMembers.push({ annotation: `@${accessor.annotation}`, name: accessor.targetName, line: accessor.line, status: "not-found" });
+      resolvedMembers.push({ annotation: `@${accessor.annotation}`, name, line: accessor.line, status: "not-found" });
     } else {
-      resolvedMembers.push({ annotation: `@${accessor.annotation}`, name: accessor.targetName, line: accessor.line, resolvedTo: `${targetName}#${accessor.targetName}`, status: "resolved" });
+      resolvedMembers.push({ annotation: `@${accessor.annotation}`, name, line: accessor.line, resolvedTo: `${targetName}#${name}`, status: "resolved" });
     }
   }
 }

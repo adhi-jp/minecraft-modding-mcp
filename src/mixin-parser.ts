@@ -58,6 +58,10 @@ export type ParsedInjection = {
   annotation: string;
   method: string;
   line: number;
+  optional?: boolean;
+  grouped?: boolean;
+  /** Source offset shared only by selectors from the same annotation. */
+  selectorGroup?: number;
   /**
    * Index into `ParsedMixin.mixins` of the innermost `@Mixin` class enclosing this member
    * (a member of a nested non-mixin class belongs to the nearest enclosing `@Mixin` class).
@@ -85,6 +89,7 @@ export type ParsedAccessor = {
   annotation: "Accessor" | "Invoker";
   name: string;
   targetName: string;
+  constructorType?: string;
   line: number;
   /** Owning `@Mixin` class; see `ParsedInjection.mixinIndex`. */
   mixinIndex?: number;
@@ -100,6 +105,11 @@ export type ParsedMixin = {
    */
   mixins?: ParsedMixinClass[];
   priority?: number;
+  packageName?: string;
+  /** The same spelling can be a class literal in one mixin and a string in another. */
+  stringTargets?: Set<ParsedMixinTarget>;
+  onDemandImports?: string[];
+  ambiguousImports?: Map<string, string[]>;
   imports: Map<string, string>;
   injections: ParsedInjection[];
   injectors?: ParsedInjector[];
@@ -117,7 +127,8 @@ const TYPE_DECL_RE = /(?<![\w$.@])(?:class|interface|enum|record)\s+([\w$]+)/;
 const CLASS_DECL_RE = /^\s*(?:@[\w$.]+(?:\([^)]*\))?\s+)*(?:public\s+|final\s+|abstract\s+|sealed\s+)*\b(?:class|interface)\s+(\w+)/;
 
 // import statements for FQCN resolution
-const IMPORT_RE = /\bimport\s+([\w.$]+)\s*;/g;
+const PACKAGE_RE = /\bpackage\s+([\w.$]+)\s*;/;
+const IMPORT_RE = /\bimport\s+(static\s+)?([\w$]+(?:\s*\.\s*[\w$]+)*)(\s*\.\s*\*)?\s*;/g;
 
 // @Mixin(Foo.class)  or  @Mixin({Foo.class, Bar.class})  or  @Mixin(value = Foo.class)
 // Also handles  @Mixin(value = {Foo.class, Bar.class}, priority = 900)
@@ -161,9 +172,8 @@ const ACCESSOR_ANNOTATION_START_RE = /^@(Accessor|Invoker)\s*\(/;
 const ACCESSOR_EXPLICIT_RE = /"([^"]+)"/;
 
 // Naming conventions for accessor/invoker target inference
-const GETTER_PREFIX_RE = /^(?:get|is)([A-Z].*)/;
-const SETTER_PREFIX_RE = /^set([A-Z].*)/;
-const INVOKER_PREFIX_RE = /^(?:invoke|call)([A-Z].*)/;
+const ACCESSOR_NAME_RE = /^(?:get|is|set|invoke|call)([A-Z].*?)(?:_\$md.*)?$/;
+const FACTORY_NAME_RE = /^(?:new|create)([A-Z].*?)(?:_\$md.*)?$/;
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
@@ -389,10 +399,6 @@ function findAnnotatedClassBody(
   return null;
 }
 
-function isUpperCaseLetter(ch: string): boolean {
-  return ch !== ch.toLowerCase() && ch === ch.toUpperCase();
-}
-
 /**
  * Skip past annotations (including multi-line ones) starting at `startIndex`.
  * Returns the index of the first non-annotation line.
@@ -436,22 +442,6 @@ function skipAnnotations(lines: string[], startIndex: number): { index: number; 
 const INLINE_ANNOTATION_RE = /\s*@[\w$.]+(?:\([^)]*\))?\s*/g;
 function stripInlineAnnotations(line: string): string {
   return line.replace(INLINE_ANNOTATION_RE, " ").trim();
-}
-
-/**
- * JavaBeans `Introspector.decapitalize`, which SpongePowered Mixin's AccessorInfo
- * uses for inflection: leave the name unchanged when its first two characters are
- * both upper case (getURL -> URL, getNBT -> NBT), otherwise lower-case the first
- * character (getId -> id, getHealth -> health).
- */
-function decapitalize(name: string): string {
-  if (name.length === 0) {
-    return name;
-  }
-  if (name.length > 1 && isUpperCaseLetter(name.charAt(1)) && isUpperCaseLetter(name.charAt(0))) {
-    return name;
-  }
-  return name.charAt(0).toLowerCase() + name.slice(1);
 }
 
 /**
@@ -738,13 +728,18 @@ function leadingAnnotationRun(lines: string[], startIndex: number): { endIndex: 
  * Mixin strips the prefix from methods only (a prefixed field is rejected), so a field
  * keeps its declared name.
  */
-function makeShadow(
-  kind: "field" | "method",
-  name: string,
+function parseShadow(
+  text: string,
   line: number,
   prefix: string,
   aliases: string[] | undefined
-): ParsedShadow {
+): ParsedShadow | undefined {
+  const equals = text.indexOf("=");
+  const declaration = equals < 0 ? text : text.slice(0, equals + 1);
+  const method = declaration.includes("(") ? METHOD_DECL_RE.exec(declaration) : null;
+  const name = (method ?? FIELD_DECL_RE.exec(declaration))?.[2];
+  if (!name) return;
+  const kind = method ? "method" : "field";
   const targetName = kind === "method" && prefix !== "" && name.length > prefix.length && name.startsWith(prefix)
     ? name.slice(prefix.length)
     : name;
@@ -857,20 +852,19 @@ function handlerParameters(decl: HandlerDeclaration, variables: Set<string>): Pi
   }
 }
 
-function inferAccessorTarget(methodName: string): string {
-  const getterMatch = GETTER_PREFIX_RE.exec(methodName);
-  if (getterMatch) {
-    return decapitalize(getterMatch[1]);
-  }
-  const setterMatch = SETTER_PREFIX_RE.exec(methodName);
-  if (setterMatch) {
-    return decapitalize(setterMatch[1]);
-  }
-  const invokerMatch = INVOKER_PREFIX_RE.exec(methodName);
-  if (invokerMatch) {
-    return decapitalize(invokerMatch[1]);
-  }
-  return methodName;
+function parseAccessor(
+  annotation: ParsedAccessor["annotation"], name: string, line: number, explicit?: string
+): ParsedAccessor {
+  if (explicit) return { annotation, name, line, targetName: explicit };
+  const constructorType = annotation === "Invoker" ? FACTORY_NAME_RE.exec(name)?.[1] : undefined;
+  const stem = constructorType ?? ACCESSOR_NAME_RE.exec(name)?.[1];
+  const targetName = !stem ? name : stem === stem.toUpperCase() ? stem : stem[0].toLowerCase() + stem.slice(1);
+  return { annotation, name, line, targetName, ...(constructorType ? { constructorType } : {}) };
+}
+
+export function accessorTarget(accessor: ParsedAccessor, target: string): string {
+  return accessor.constructorType && accessor.constructorType === target.split(/[.$/]/).at(-1)
+    ? "<init>" : accessor.targetName;
 }
 
 /* ------------------------------------------------------------------ */
@@ -903,6 +897,7 @@ export function parseMixinSource(source: string): ParsedMixin {
   const constants = stringConstants(strippedSource, lines, lineBodies);
   const parseWarnings: string[] = [];
   const targets: ParsedMixinTarget[] = [];
+  const stringTargets = new Set<ParsedMixinTarget>();
   const mixins: ParsedMixinClass[] = [];
   const injections: ParsedInjection[] = [];
   const injectors: ParsedInjector[] = [];
@@ -921,13 +916,15 @@ export function parseMixinSource(source: string): ParsedMixin {
   const shadows: ParsedShadow[] = [];
   const accessors: ParsedAccessor[] = [];
   const imports = new Map<string, string>();
+  const onDemandImports: string[] = [];
   let className = "";
   let priority: number | undefined;
 
   // --- Pass 0: extract imports ---
   for (const match of code.matchAll(IMPORT_RE)) {
-    const fqcn = match[1];
-    imports.set(fqcn.substring(fqcn.lastIndexOf(".") + 1), fqcn);
+    const fqcn = match[2].replace(/\s+/g, "");
+    if (match[3]) onDemandImports.push(fqcn);
+    else if (!match[1]) imports.set(fqcn.substring(fqcn.lastIndexOf(".") + 1), fqcn);
   }
 
   // --- Pass 1: find @Mixin annotations and class name ---
@@ -944,6 +941,7 @@ export function parseMixinSource(source: string): ParsedMixin {
       annotationTargets.push(match[1]);
     }
     // targets = "..." or targets = {"a", "b"} string form
+    const literalCount = annotationTargets.length;
     const targetsStringMatch = MIXIN_TARGETS_STRING_RE.exec(mixinText);
     if (targetsStringMatch) {
       const arrayContent = targetsStringMatch[1]; // {..."..."...} content
@@ -959,13 +957,12 @@ export function parseMixinSource(source: string): ParsedMixin {
       }
     }
     const ownTargets: ParsedMixinTarget[] = [];
-    for (const targetName of annotationTargets) {
-      if (!targets.some((entry) => entry.className === targetName)) {
-        targets.push({ className: targetName });
-      }
-      if (!ownTargets.some((entry) => entry.className === targetName)) {
-        ownTargets.push({ className: targetName });
-      }
+    for (const [index, targetName] of annotationTargets.entries()) {
+      if (ownTargets.some(entry => entry.className === targetName)) continue;
+      const target = { className: targetName };
+      ownTargets.push(target);
+      if (index >= literalCount) stringTargets.add(target);
+      if (!targets.some(entry => entry.className === targetName)) targets.push(target);
     }
     const priorityMatch = MIXIN_PRIORITY_RE.exec(mixinText);
     const ownPriority = priorityMatch ? parseInt(priorityMatch[1], 10) : undefined;
@@ -1057,6 +1054,7 @@ export function parseMixinSource(source: string): ParsedMixin {
       const { text: fullAnnotation, endIndex, close } = collectAnnotationSpan(lines, i, column);
       const attrs = annotationAttributes(annotationArguments(fullAnnotation) ?? "");
       const methodValue = attrs.get("method");
+      const optional = attrs.get("require") === "0";
       const body = lineBodies[i];
       const literals = body && constants.get(body);
       const { isArray, values, unreadable } = readStringValues(methodValue ?? "", literals);
@@ -1064,6 +1062,7 @@ export function parseMixinSource(source: string): ParsedMixin {
       const start = starts[i] + column;
       const declaration = close < 0 ? undefined : handlerDeclaration(code, start + close);
       const owner = innermostMixinIndex(mixins, lineNum);
+      const inGroup = declaration !== undefined && grouped.has(declaration.open);
       const handler = annotation === "Inject" && declaration &&
         !coerced.has(declaration.open) && !surrogates.has(`${owner}:${declaration.name}`)
         ? handlerParameters(declaration, variables)
@@ -1072,14 +1071,18 @@ export function parseMixinSource(source: string): ParsedMixin {
         annotation, line: lineNum, selectors, ...handler, locals: attrs.has("locals"),
         incomplete: unreadable > 0 || !selectors.length || attrs.has("target"),
         points: parsePoints(attrs, literals),
-        optionalPoint: (declaration !== undefined && grouped.has(declaration.open)) || attrs.get("require") === "0" ||
+        optionalPoint: inGroup || optional ||
           attrs.get("remap") === "false" || (owner !== undefined && noRemap.has(owner))
       });
       if (methodValue === undefined) {
         parseWarnings.push(`Line ${lineNum}: @${annotation} missing method attribute.`);
       } else {
         for (const selector of selectors) {
-          injections.push({ annotation, method: selector, line: lineNum });
+          injections.push({
+            annotation, method: selector, line: lineNum,
+            ...(optional ? { optional, grouped: inGroup } : {}),
+            ...(selectors.length > 1 ? { selectorGroup: start } : {})
+          });
         }
         if (isArray) {
           for (let n = 0; n < unreadable; n++) {
@@ -1119,18 +1122,9 @@ export function parseMixinSource(source: string): ParsedMixin {
     // --- @Shadow ---
     const shadowMatched = matchLineAnnotation(line, SHADOW_ANNOTATION_RE);
     if (shadowMatched) {
-      let shadowText = line.slice(shadowMatched.offset);
-      // Declaration text sharing a line with the annotation (e.g. `@Shadow @Final private
-      // int x;`, or `) private int x;` closing a wrapped `@Shadow(` argument list).
-      let inlineDecl = stripInlineAnnotations(line);
-      let annotationEnd = i;
+      const { endIndex: annotationEnd, rest } = leadingAnnotationRun(lines, i);
       // prefix/aliases are read from the whole argument list, even when it wraps.
-      const span = collectAnnotationSpan(lines, i, shadowMatched.offset);
-      if (span.close >= 0) {
-        shadowText = span.text;
-        inlineDecl = stripInlineAnnotations(span.text.slice(span.close));
-        annotationEnd = span.endIndex;
-      }
+      const shadowText = collectAnnotationSpan(lines, i, shadowMatched.offset).text;
       // An explicit `prefix = ""` means strip nothing, so absent and empty must stay apart.
       const shadowAttributes = annotationAttributes(annotationArguments(shadowText) ?? "");
       const prefixValue = shadowAttributes.get("prefix");
@@ -1142,14 +1136,9 @@ export function parseMixinSource(source: string): ParsedMixin {
         ? []
         : readStringValues(aliasesValue).values.filter((alias) => alias !== "");
       const aliases = aliasList.length > 0 ? aliasList : undefined;
-      const inlineMethodMatch = inlineDecl.includes("(") ? METHOD_DECL_RE.exec(inlineDecl) : null;
-      const inlineFieldMatch = !inlineMethodMatch ? FIELD_DECL_RE.exec(inlineDecl) : null;
-      if (inlineMethodMatch) {
-        shadows.push(makeShadow("method", inlineMethodMatch[2], lineNum, prefix, aliases));
-        i = annotationEnd + 1;
-        continue;
-      } else if (inlineFieldMatch) {
-        shadows.push(makeShadow("field", inlineFieldMatch[2], lineNum, prefix, aliases));
+      const inline = parseShadow(stripInlineAnnotations(rest), lineNum, prefix, aliases);
+      if (inline) {
+        shadows.push(inline);
         i = annotationEnd + 1;
         continue;
       }
@@ -1160,13 +1149,9 @@ export function parseMixinSource(source: string): ParsedMixin {
       declLine = skipped.index;
       if (declLine < lines.length) {
         const declText = stripInlineAnnotations(skipped.declText ?? lines[declLine]);
-        const methodDeclMatch = METHOD_DECL_RE.exec(declText);
-        const fieldDeclMatch = FIELD_DECL_RE.exec(declText);
-        // Method if it has parentheses
-        if (declText.includes("(") && methodDeclMatch) {
-          shadows.push(makeShadow("method", methodDeclMatch[2], lineNum, prefix, aliases));
-        } else if (fieldDeclMatch) {
-          shadows.push(makeShadow("field", fieldDeclMatch[2], lineNum, prefix, aliases));
+        const shadow = parseShadow(declText, lineNum, prefix, aliases);
+        if (shadow) {
+          shadows.push(shadow);
         } else {
           parseWarnings.push(`Line ${lineNum}: Could not parse @Shadow member declaration.`);
         }
@@ -1204,9 +1189,7 @@ export function parseMixinSource(source: string): ParsedMixin {
       // Try same-line declaration first
       const inlineMethodMatch = inlineDecl.includes("(") ? METHOD_DECL_RE.exec(inlineDecl) : null;
       if (inlineMethodMatch) {
-        const methodName = inlineMethodMatch[2];
-        const targetName = explicitTarget ?? inferAccessorTarget(methodName);
-        accessors.push({ annotation, name: methodName, targetName, line: lineNum });
+        accessors.push(parseAccessor(annotation, inlineMethodMatch[2], lineNum, explicitTarget));
         i++;
         continue;
       }
@@ -1218,9 +1201,7 @@ export function parseMixinSource(source: string): ParsedMixin {
       if (methodLine < lines.length) {
         const methodDeclMatch = METHOD_DECL_RE.exec(stripInlineAnnotations(skipped.declText ?? lines[methodLine]));
         if (methodDeclMatch) {
-          const methodName = methodDeclMatch[2];
-          const targetName = explicitTarget ?? inferAccessorTarget(methodName);
-          accessors.push({ annotation, name: methodName, targetName, line: lineNum });
+          accessors.push(parseAccessor(annotation, methodDeclMatch[2], lineNum, explicitTarget));
         } else {
           parseWarnings.push(`Line ${lineNum}: Could not parse @${annotation} method declaration.`);
         }
@@ -1242,13 +1223,20 @@ export function parseMixinSource(source: string): ParsedMixin {
   injections.forEach(assignOwner);
   injectors.forEach(assignOwner);
   shadows.forEach(assignOwner);
-  accessors.forEach(assignOwner);
+  for (const accessor of accessors) {
+    assignOwner(accessor);
+    const own = accessor.mixinIndex === undefined ? targets : mixins[accessor.mixinIndex].targets;
+    if (own.length === 1) accessor.targetName = accessorTarget(accessor, own[0].className);
+  }
 
   return {
     className,
     targets,
     mixins,
     priority,
+    packageName: PACKAGE_RE.exec(code)?.[1],
+    stringTargets,
+    onDemandImports,
     imports,
     injections,
     injectors,

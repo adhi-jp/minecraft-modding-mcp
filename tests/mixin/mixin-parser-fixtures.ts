@@ -591,7 +591,7 @@ public interface PlayerAccessor {
     entry: { annotation: "Accessor", name: "getId", targetName: "id" }
   },
   {
-    name: "is-getter with acronym keeps leading caps (isXRayEnabled -> XRayEnabled)",
+    name: "mixed-case is-getter lowers its first letter (isXRayEnabled -> xRayEnabled)",
     source: `
 @Mixin(PlayerEntity.class)
 public interface PlayerAccessor {
@@ -599,7 +599,7 @@ public interface PlayerAccessor {
   boolean isXRayEnabled();
 }
 `,
-    entry: { annotation: "Accessor", name: "isXRayEnabled", targetName: "XRayEnabled" }
+    entry: { annotation: "Accessor", name: "isXRayEnabled", targetName: "xRayEnabled" }
   },
   {
     name: "after multi-line annotation",
@@ -830,7 +830,7 @@ public abstract class ItemEntityMixin {
     }
   },
   {
-    name: "wildcard imports are ignored",
+    name: "a wildcard does not add a single-type import",
     source: `
 import java.util.*;
 import net.minecraft.world.entity.item.ItemEntity;

@@ -32,6 +32,7 @@ export {
 } from "./mixin/helpers.js";
 
 export { validateParsedMixin } from "./mixin/parsed-validator.js";
+export { isLoaderPatchIssue } from "./mixin/annotation-validators.js";
 
 export {
   validateParsedAccessTransformer,

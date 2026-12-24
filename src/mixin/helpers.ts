@@ -1,4 +1,4 @@
-import type { ParsedMixin } from "../mixin-parser.js";
+import { accessorTarget, type ParsedMixin } from "../mixin-parser.js";
 import type { SignatureMember } from "../minecraft-explorer-service.js";
 import type {
   ConfidenceBreakdown,
@@ -134,7 +134,7 @@ export function suggestByEditDistance(name: string, candidates: string[], maxDis
 /* ------------------------------------------------------------------ */
 
 /**
- * Strip owner prefix (`Lowner;`) and JVM descriptor (`(...)V`) from a
+ * Strip owner prefix (`Lowner;` or `owner.`) and JVM descriptor (`(...)V`) from a
  * Mixin method reference, returning just the method name.
  *
  * Examples:
@@ -144,25 +144,12 @@ export function suggestByEditDistance(name: string, candidates: string[], maxDis
  *   "<init>()V"                                                 → "<init>"
  *   "tick"                                                      → "tick"
  */
-function stripOwnerPrefix(ref: string): string {
-  if (!ref.startsWith("L")) return ref;
-  const ownerEnd = ref.indexOf(";");
-  if (ownerEnd === -1) return ref;
-  const parenIdx = ref.indexOf("(");
-  // Owner prefixes appear before the descriptor, e.g. Lpkg/Class;method(I)V.
-  // If ';' appears inside the descriptor, this is not an owner prefix.
-  if (parenIdx !== -1 && ownerEnd > parenIdx) return ref;
-  return ref.substring(ownerEnd + 1);
-}
-
 export function extractMethodName(ref: string): string {
-  let s = stripOwnerPrefix(ref);
-  // Remove descriptor: everything from '(' onwards
-  const parenIdx = s.indexOf("(");
-  if (parenIdx !== -1) {
-    s = s.substring(0, parenIdx);
-  }
-  return s;
+  const split = ref.indexOf("(");
+  const head = split < 0 ? ref : ref.slice(0, split);
+  const dot = head.lastIndexOf(".");
+  if (dot >= 0) return head.slice(dot + 1);
+  return head.startsWith("L") ? head.slice(head.indexOf(";") + 1) : head;
 }
 
 /**
@@ -173,11 +160,9 @@ export function extractMethodName(ref: string): string {
  *   "tick"                                                      → undefined
  */
 export function extractMethodDescriptor(ref: string): string | undefined {
-  // After stripping optional owner prefix, find '('
-  const s = stripOwnerPrefix(ref);
-  const parenIdx = s.indexOf("(");
+  const parenIdx = ref.indexOf("(");
   if (parenIdx !== -1) {
-    return s.substring(parenIdx);
+    return ref.substring(parenIdx);
   }
   return undefined;
 }
@@ -371,7 +356,7 @@ export function buildQuickSummary(
   return notes.length > 0 ? `${base} ${notes.join(" ")}` : base;
 }
 
-export function addSkippedMembers(parsed: ParsedMixin, resolvedMembers: ResolvedMember[]): void {
+export function addSkippedMembers(parsed: ParsedMixin, resolvedMembers: ResolvedMember[], target: string): void {
   for (const inj of parsed.injections) {
     resolvedMembers.push({
       annotation: `@${inj.annotation}`,
@@ -393,7 +378,7 @@ export function addSkippedMembers(parsed: ParsedMixin, resolvedMembers: Resolved
   for (const accessor of parsed.accessors) {
     resolvedMembers.push({
       annotation: `@${accessor.annotation}`,
-      name: accessor.targetName,
+      name: accessorTarget(accessor, target),
       line: accessor.line,
       status: "skipped"
     });

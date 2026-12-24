@@ -27,6 +27,13 @@ class M<Value> {
   }]]), [], undefined, "definite");
 }
 
+test("lowercase imported outer types qualify nested handler parameters", () => {
+  const result = check("class_21.class_34[] values, CallbackInfo ci", ["([Lnet/minecraft/class_21$class_34;)V"],
+    undefined, "", "Player", 0, "", "import net.minecraft.class_21;");
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.unchecked, undefined);
+});
+
 for (const [importName, written, actual] of [
   ["block.Block", "Block.Properties", "Lblock/BlockBehaviour$Properties;"],
   ["block.*", "Block.Settings[]", "[Lblock/AbstractBlock$Settings;"],

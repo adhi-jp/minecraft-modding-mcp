@@ -4,6 +4,35 @@ import test from "node:test";
 import { parseMixinSource } from "../../src/mixin-parser.ts";
 import { SHADOW_CASES } from "./mixin-parser-fixtures.ts";
 
+test("inline annotation arguments leave each shadow on its own line", () => {
+  const parsed = parseMixinSource(`@Mixin(View.class) class M {
+    @Shadow @Tags({"left)", "x=y"}) private int width;
+    @Shadow private int height;
+    @Shadow(aliases = {"old"}) @Tags(value = @Tag(id = 1), order = 2) private int depth;
+    @Shadow private int scale;
+    @Accessor @Tags({"left)", "x=y"}) abstract int getWidth();
+    @Invoker @Tags(value = @Tag(id = 1), order = 2) abstract void callReset();
+  }`);
+  assert.deepEqual(parsed.parseWarnings, []);
+  assert.deepEqual(parsed.accessors.map(a => [a.name, a.line]), [["getWidth", 6], ["callReset", 7]]);
+  assert.deepEqual(parsed.shadows.map(s => [s.name, s.line, s.aliases]), [
+    ["width", 2, undefined], ["height", 3, undefined], ["depth", 4, ["old"]], ["scale", 5, undefined]
+  ]);
+});
+
+test("shadow field initializers cannot supply a method declaration", () => {
+  const parsed = parseMixinSource(`@Mixin(View.class) class M {
+    @Shadow @Final @Mutable private static final Queue TASKS = new LocalQueue();
+    @Shadow(aliases = {"pending"})
+    @Final private Queue backlog = new TaskQueue();
+    @Shadow void reset() { backlog = new TaskQueue(); }
+  }`);
+  assert.deepEqual(parsed.parseWarnings, []);
+  assert.deepEqual(parsed.shadows.map(s => [s.kind, s.name, s.aliases]), [
+    ["field", "TASKS", undefined], ["field", "backlog", ["pending"]], ["method", "reset", undefined]
+  ]);
+});
+
 test("parseMixinSource parses @Shadow declarations across field and method forms", () => {
   for (const testCase of SHADOW_CASES) {
     const result = parseMixinSource(testCase.source);
