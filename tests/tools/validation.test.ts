@@ -796,7 +796,10 @@ function assertSameValidation(validation: Record<string, any>, legacy: Record<st
     const { valid: _valid, validationStatus: _validationStatus, warnings: _warnings, ...legacyRest } = entry.result;
     assert.equal(status, expectedStatus(entry.result), `${label}: status of ${entry.result.className}`);
     if (status === "ok") {
-      assert.deepEqual(rest, { className: entry.result.className }, `${label}: a passing item at summary names its class only`);
+      assert.deepEqual(rest, {
+        className: entry.result.className,
+        ...(entry.result.unchecked ? { unchecked: entry.result.unchecked } : {})
+      }, `${label}: a passing summary retains the class and any unchecked counts`);
       return;
     }
     assert.deepEqual(withoutTimings(rest), withoutTimings(legacyRest), `${label}: result of ${entry.result.className}`);
@@ -1383,7 +1386,8 @@ test("mixin-validate reduces a passing item at summary to what names it and its 
   const request = { configPaths: [configOf(MOJ)], projectPath: MOJ };
   const summary = (await catalog("mixin-validate", request)).envelope.result!.validation;
   const passing = summary.items[0];
-  assert.deepEqual(Object.keys(passing).sort(), ["className", "source", "status"]);
+  assert.deepEqual(Object.keys(passing).sort(), ["className", "source", "status", "unchecked"]);
+  assert.deepEqual(passing.unchecked, { handlerParameters: 1 });
   assert.deepEqual([passing.className, passing.status, passing.source.path], ["GoodMixin", "ok", mixinPath(MOJ, "GoodMixin")]);
   for (const item of summary.items.slice(1)) {
     assert.equal(item.status, "invalid", "positive control: the failing items");

@@ -234,7 +234,7 @@ export async function resolveToObfuscatedMemberName(
  * class (player `Input` and dialog `Input`) answers `ambiguous`, with the twin reached by
  * simple name.
  */
-function remappedClassName(mapped: FindMappingOutput): string | undefined {
+export function remappedClassName(mapped: FindMappingOutput): string | undefined {
   if (mapped.status !== "resolved" && mapped.status !== "ambiguous") {
     return undefined;
   }
@@ -262,6 +262,10 @@ async function overrideNames(
   return names.size === 0 && signature.warnings.length > 0 ? undefined : names;
 }
 
+export function platformClass(name: string): boolean {
+  return /^(?:java|javax|jdk|sun)\./.test(name);
+}
+
 export async function remapSignatureMembers(
   svc: SourceService,
   members: SignatureMember[],
@@ -282,7 +286,7 @@ export async function remapSignatureMembers(
   context: { minecraftVersion: string | undefined; jarPath?: string; hierarchy?: SymbolHierarchyCache } = {
     minecraftVersion: version
   }
-): Promise<{ members: SignatureMember[]; failedNames: Set<string> }> {
+): Promise<{ members: SignatureMember[]; failedNames: Set<string>; uncertainDescriptors?: Set<SignatureMember> }> {
   const failedNames = new Set<string>();
   if (
     sourceMapping === targetMapping ||
@@ -295,6 +299,7 @@ export async function remapSignatureMembers(
   const memberKeyToRemapped = new Map<string, string>();
   const memberDescriptorRemapped = new Map<string, string>();
   const ownerToRemapped = new Map<string, string>();
+  const translatedClasses = new Set<string>();
 
   for (const member of members) {
     const memberKey = `${member.ownerFqn}\0${member.name}\0${member.jvmDescriptor}`;
@@ -321,6 +326,7 @@ export async function remapSignatureMembers(
         const remappedOwner = remappedClassName(mapped);
         if (remappedOwner) {
           ownerToRemapped.set(obfuscatedFqn, remappedOwner);
+          translatedClasses.add(obfuscatedFqn);
         }
       } catch {
         // keep source FQN as fallback
@@ -358,6 +364,7 @@ export async function remapSignatureMembers(
           const remappedClass = remappedClassName(mapped);
           if (remappedClass) {
             ownerToRemapped.set(dotFqn, remappedClass);
+            translatedClasses.add(dotFqn);
           }
         } catch {
           // keep source name as fallback
@@ -488,6 +495,7 @@ export async function remapSignatureMembers(
   pushAggregatedRemapWarning(warnings, "Remap failed for", remapErrorNames, kind, sourceMapping, targetMapping);
 
   const isField = kind === "field";
+  const uncertainDescriptors = new Set<SignatureMember>();
   return {
     members: members.map((member) => {
       const memberKey = `${member.ownerFqn}\0${member.name}\0${member.jvmDescriptor}`;
@@ -495,7 +503,7 @@ export async function remapSignatureMembers(
       const remappedOwner = ownerToRemapped.get(member.ownerFqn) ?? member.ownerFqn;
       const remappedDescriptor = memberDescriptorRemapped.get(memberKey)
         ?? remapJvmDescriptor(member.jvmDescriptor, classMap);
-      return {
+      const mapped = {
         ...member,
         name: remappedName,
         ownerFqn: remappedOwner,
@@ -506,7 +514,16 @@ export async function remapSignatureMembers(
           isField
         )
       };
+      // A retained runtime spelling alone cannot disprove a Java parameter type.
+      if (!isField) {
+        for (const match of member.jvmDescriptor.matchAll(/L([^;]+);/g)) {
+          const type = match[1].replaceAll("/", ".");
+          if (!platformClass(type) && !translatedClasses.has(type)) uncertainDescriptors.add(mapped);
+        }
+      }
+      return mapped;
     }),
+    uncertainDescriptors,
     failedNames
   };
 }

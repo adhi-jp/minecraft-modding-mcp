@@ -1,8 +1,11 @@
+import { checkHandler } from "./handler-parameters.js";
+import { needsPointCheck, targetsLoaderClass } from "./injection-points.js";
 import type { ParsedMixin } from "../mixin-parser.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { isQualifiedNonVanillaClassName } from "../source/class-source.js";
 import type {
   AggregatedWarningGroup,
+  InjectorCheck,
   IssueCategory,
   IssueConfidence,
   MappingHealthReport,
@@ -22,9 +25,12 @@ import {
   classifyStructuredWarning,
   computeConfidenceBreakdown,
   computeValidationStatus,
-  summarizeResolvedMembers
+  summarizeResolvedMembers,
+  uncheckedCounts
 } from "./helpers.js";
 import {
+  selectInjectors,
+  type InjectorSelection,
   validateAccessor,
   validateInjection,
   validateShadow
@@ -68,6 +74,27 @@ export function isSkippedForOutsideTarget(member: ResolvedMember): boolean {
   return outsideTargetSkips.has(member);
 }
 
+export type InjectorChecks = {
+  results: Array<InjectorSelection & { handler: InjectorCheck; point: InjectorCheck }>;
+  loader?: string;
+};
+
+export function prepareInjectorChecks(
+  parsed: ParsedMixin,
+  targetMembers: Map<string, ResolvedTargetMembers>,
+  mappingFailedTargets?: Set<string>,
+  remapFailedMembers?: Map<string, Set<string>>
+): InjectorChecks {
+  const selections = selectInjectors(parsed, targetMembers, mappingFailedTargets, remapFailedMembers);
+  return {
+    results: selections.map(selection => ({
+      ...selection,
+      handler: checkHandler(selection, parsed.imports),
+      point: selection.injector.points.some(needsPointCheck) ? "unchecked" : "ok"
+    }))
+  };
+}
+
 export function validateParsedMixin(
   parsed: ParsedMixin,
   targetMembers: Map<string, ResolvedTargetMembers>,
@@ -83,7 +110,8 @@ export function validateParsedMixin(
   healthReport?: MappingHealthReport,
   symbolExistsButSignatureFailed?: Set<string>,
   deferredBudgetTargets?: Set<string>,
-  missing?: MissingMixinMember[]
+  missing?: MissingMixinMember[],
+  checks?: InjectorChecks
 ): MixinValidationResult {
   const issues: ValidationIssue[] = [];
   const targetNames = parsed.targets.map((t) => t.className);
@@ -212,6 +240,34 @@ export function validateParsedMixin(
 
   for (const inj of parsed.injections) {
     validateInjection(inj, targetMembers, targetsOf(inj, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport, missing);
+  }
+
+  let injectionPoints = 0;
+  let handlerParameters = 0;
+  const { loader, results } = checks ?? prepareInjectorChecks(parsed, targetMembers, mappingFailedTargets, remapFailedMembers);
+  const patchSource = loader === "forge" ? "Forge" : loader === "neoforge" ? "NeoForge" : undefined;
+  for (const { injector, targets, handler, point } of results) {
+    if (handler === "unchecked") handlerParameters++;
+    if (point === "unchecked") injectionPoints++;
+    if (typeof handler === "string" && typeof point === "string") continue;
+    const patched = patchSource ?? (injector.points.some(targetsLoaderClass) ? "Loader" : undefined);
+    const note = patched ? `${patched} patches were not checked.` : undefined;
+    const report = (kind: ValidationIssue["kind"], finding: InjectorCheck) => {
+      if (typeof finding === "string") return;
+      issues.push({
+        kind,
+        severity: patched ? "warning" : "error",
+        confidence: patched ? "uncertain" : confidence,
+        confidenceReason: note ?? confidenceReason,
+        annotation: "@" + injector.annotation,
+        line: injector.line,
+        target: `${targets.map(t => t.className).join(", ")}#${injector.selectors.join(", ")}`,
+        ...finding,
+        message: note ? `${finding.message} ${note}` : finding.message
+      });
+    };
+    report("handler-parameters-mismatch", handler);
+    report("injection-point-not-found", point);
   }
 
   for (const shadow of parsed.shadows) {
@@ -386,6 +442,12 @@ export function validateParsedMixin(
             });
           }
           break;
+        case "handler-parameters-mismatch":
+          issue.explanation = "An @Inject handler must use CallbackInfo for void methods and CallbackInfoReturnable for value-returning methods. Any parameters before the callback must match the selected method's full argument list in order.";
+          break;
+        case "injection-point-not-found":
+          issue.explanation = "An @At target must match an instruction in a method selected by the injector. Check the owner, name, descriptor and any FIELD opcode against the bytecode for this version.";
+          break;
         case "method-not-found": {
           issue.explanation = `The method was not found in the target class. It may be named differently in the current mapping, or might not exist in this version.`;
           if (version && targetClass) {
@@ -474,6 +536,7 @@ export function validateParsedMixin(
 
   return {
     className: parsed.className,
+    ...uncheckedCounts(injectionPoints, handlerParameters),
     targets: targetNames,
     priority: parsed.priority,
     valid: definiteErrors === 0,

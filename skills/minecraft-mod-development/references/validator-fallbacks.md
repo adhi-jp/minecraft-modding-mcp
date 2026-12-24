@@ -74,7 +74,18 @@ Manual checks:
 - Confirm the method or field exists with the recorded descriptor.
 - Treat `didYouMean[]` candidates from class lookups as hints; verify the
   selected owner before editing.
-- Confirm the injection point's owner and call descriptor for `@At`.
+- Even on `ok`, read `unchecked.injectionPoints` and `unchecked.handlerParameters`.
+  They count injectors left unchecked in that class or config. The checks cover
+  members, readable `@Inject` parameters and callbacks, and actual `INVOKE`,
+  `INVOKE_ASSIGN` and `FIELD` instructions. For `injection-point-not-found`,
+  check the `@At` owner, name, descriptor and field opcode. If the message
+  identifies another method or a lambda body, select it in `method`.
+  For `handler-parameters-mismatch`, compare the current arguments and use
+  `CallbackInfo` for void or `CallbackInfoReturnable` for a value.
+  Verify other handlers, local capture, inherited member types, `NEW`,
+  `CONSTANT`, `LOAD`, `STORE`, point arguments, slices and ordinals manually.
+  Check loader patches before acting on uncertain warnings, including in
+  mixed workspaces and for Forge, NeoForge or Fabric types in `@At`.
 - Prefer accessor or invoker Mixins when access is the only goal.
 - Keep client-only targets out of server-reachable mixin arrays.
 - Run the narrowest compile task, then the root build when module wiring

@@ -10,6 +10,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Added
 
 - `file-list` accepts `entries: "jar"` to browse every file in the backing JAR, including `assets/` and `data/`, without Java or decompilation. For Minecraft versions before 26.1 the listing shows the client JAR as shipped, with obfuscated class names. The default, `entries: "source"`, still lists indexed Java sources.
+- `mixin-validate` and `project-validate` now check the parameters and callback type of `@Inject` handlers, and whether the selected method contains the call or field access that an `INVOKE`, `INVOKE_ASSIGN` or `FIELD` target names. Previously such mistakes passed as `ok` and showed only when the game applied the mixin. A new `unchecked` field counts the injectors that these checks could not decide, for example because of a `slice`.
 
 ### Fixed
 

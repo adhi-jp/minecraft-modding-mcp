@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 
 import { ERROR_CODES, createError } from "../../errors.js";
+import type { SignatureMember } from "../../minecraft-explorer-service.js";
 import type { ParsedMixin } from "../../mixin-parser.js";
 import type {
   MappingHealthReport,
@@ -76,6 +77,7 @@ export interface MutableMixinPipelineContext {
   degradedReason?: "stage-budget" | "stage-budget-pre-target";
   deferredTargetClasses: Set<string>;
   targetMembers: Map<string, ResolvedTargetMembers & { runtimeName: string }>;
+  runtimeMethods: Map<SignatureMember, SignatureMember>;
   mappingFailedTargets: Set<string>;
   remapFailedMembers: Map<string, Set<string>>;
   wholeRemapFailedTargets: Set<string>;
@@ -145,6 +147,7 @@ export function createMixinPipelineContext(seed: MixinPipelineSeed): MutableMixi
     degradedReason: undefined,
     deferredTargetClasses: new Set(),
     targetMembers: new Map(),
+    runtimeMethods: new Map(),
     mappingFailedTargets: new Set(),
     remapFailedMembers: new Map(),
     wholeRemapFailedTargets: new Set(),

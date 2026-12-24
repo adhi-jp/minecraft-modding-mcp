@@ -16,6 +16,7 @@ export type {
   ResolutionPath,
   ResolvedTargetMembers,
   TargetOutcome,
+  UncheckedInjectors,
   ValidationSummary
 } from "./mixin/types.js";
 
@@ -26,7 +27,8 @@ export {
   extractMethodName,
   levenshteinDistance,
   refreshMixinValidationOutcome,
-  suggestSimilar
+  suggestSimilar,
+  uncheckedCounts
 } from "./mixin/helpers.js";
 
 export { validateParsedMixin } from "./mixin/parsed-validator.js";

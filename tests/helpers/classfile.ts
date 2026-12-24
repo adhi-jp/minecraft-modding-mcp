@@ -17,10 +17,21 @@ export interface ClassMemberSpec {
 
 export interface ClassFilePoolApi {
   addUtf8(value: string): number;
+  member(opcode: number, owner: string, name: string, descriptor: string): number[];
   addInteger(value: number): number;
   addFloat(value: number): number;
   addLong(value: bigint): number;
   addDouble(value: number): number;
+}
+
+export function code(body: (pool: ClassFilePoolApi) => number[]): AttributeSpec {
+  return {
+    name: "Code",
+    info(pool) {
+      const bytes = Buffer.from(body(pool));
+      return Buffer.concat([u2(16), u2(512), u4(bytes.length), bytes, u2(0), u2(0)]);
+    }
+  };
 }
 
 export interface ClassFileSpec {
@@ -111,6 +122,16 @@ export function buildClassFile(spec: ClassFileSpec): Buffer {
     return index;
   };
 
+  const pool: ClassFilePoolApi = {
+    addUtf8, addInteger, addFloat, addLong, addDouble,
+    member(opcode, owner, name, descriptor) {
+      const tag = opcode <= 0xb5 ? 9 : opcode === 0xb9 ? 11 : 10;
+      const pair = addEntry(Buffer.concat([u1(12), u2(addUtf8(name)), u2(addUtf8(descriptor))]));
+      const index = addEntry(Buffer.concat([u1(tag), u2(addClass(owner)), u2(pair)]));
+      return [opcode, ...u2(index), ...(opcode === 0xb9 ? [1, 0] : [])];
+    }
+  };
+
   const superInternalName = Object.prototype.hasOwnProperty.call(spec, "superInternalName")
     ? spec.superInternalName
     : spec.internalName === "java/lang/Object"
@@ -128,7 +149,7 @@ export function buildClassFile(spec: ClassFileSpec): Buffer {
       addUtf8(attribute.name);
       const rawInfo = attribute.info;
       if (typeof rawInfo === "function") {
-        materializedInfo.set(attribute, rawInfo({ addUtf8, addInteger, addFloat, addLong, addDouble }));
+        materializedInfo.set(attribute, rawInfo(pool));
       }
     }
   };
@@ -152,7 +173,7 @@ export function buildClassFile(spec: ClassFileSpec): Buffer {
         const rawInfo = attribute.info;
         const info =
           typeof rawInfo === "function"
-            ? (materializedInfo.get(attribute) ?? rawInfo({ addUtf8, addInteger, addFloat, addLong, addDouble }))
+            ? (materializedInfo.get(attribute) ?? rawInfo(pool))
             : (rawInfo ?? Buffer.alloc(0));
         return Buffer.concat([u2(addUtf8(attribute.name)), u4(info.length), info]);
       })

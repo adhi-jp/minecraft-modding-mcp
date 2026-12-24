@@ -234,3 +234,28 @@ test("validateMixinSchema config mode requires a non-empty configPaths array", (
     })
   );
 });
+
+test("unchecked injectors preserve a full verdict, member totals and confidence", async () => {
+  const { parseMixinSource } = await import("../../src/mixin-parser.ts");
+  const { validateParsedMixin } = await import("../../src/mixin-validator.ts");
+  const parsed = parseMixinSource(`@Mixin(A.class)
+class M {
+  @Redirect(method="run", at={@At("HEAD"),@At("TAIL"),@At("RETURN"),@At("CTOR_HEAD"),@At("INVOKE")})
+  void x() {}
+  @Inject(method="run", at={@At("STORE"),@At("CONSTANT")})
+  void y(CallbackInfo ci) {}
+}`);
+  const result = validateParsedMixin(parsed, new Map([["A", {
+    className: "A", constructors: [], fields: [], methods: [
+      { name: "run", ownerFqn: "A", accessFlags: 1, isSynthetic: false, jvmDescriptor: "()V", javaSignature: "" }
+    ]
+  }]]), [], undefined, "definite", undefined, false, undefined, undefined, undefined, undefined, {
+    jarAvailable: true, jarPath: "game.jar", mojangMappingsAvailable: true, tinyMappingsAvailable: true,
+    memberRemapAvailable: true, overallHealthy: true, degradations: []
+  });
+  assert.deepEqual(result.unchecked, { handlerParameters: 1, injectionPoints: 1 });
+  assert.equal(result.summary.membersSkipped, 0);
+  assert.equal(result.confidenceScore, 100);
+  assert.equal(result.validationStatus, "full");
+  assert.deepEqual(result.issues, []);
+});

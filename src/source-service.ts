@@ -1084,7 +1084,7 @@ export class SourceService {
     gradleUserHome?: string,
     jarPath?: string,
     hierarchy?: lifecycle.SymbolHierarchyCache
-  ): Promise<{ members: SignatureMember[]; failedNames: Set<string> }> {
+  ): ReturnType<typeof lifecycle.remapSignatureMembers> {
     return lifecycle.remapSignatureMembers(
       this, members, kind, version, sourceMapping, targetMapping, sourcePriority, warnings,
       projectPath, gradleUserHome, { minecraftVersion: version, jarPath, hierarchy }

@@ -20,6 +20,7 @@ import { buildEarlyTasksForBlocked, type ValidateProjectDeps } from "../../entry
 import { VerifyMixinTargetService, type VerifyMixinTargetDeps } from "../../entry-tools/verify-mixin-target-service.js";
 import { createError, ERROR_CODES, isAppError, type ErrorCode } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
+import { uncheckedCounts } from "../../mixin-validator.js";
 import type { ValidationIssue } from "../../mixin/types.js";
 import { normalizePathForHost } from "../../path-converter.js";
 import type {
@@ -475,9 +476,9 @@ function mixinItem(
     return failedItem({ source }, failure, call, followUps, () => "error");
   }
   const status = mixinResultStatus(entry.result);
-  // A passing class has no issues (any one would make it partial), so at
-  // summary its name and status say everything; its warnings are in meta.warnings.
-  if (detail === "summary" && status === "ok") return { source, status, className: entry.result.className };
+  if (detail === "summary" && status === "ok") {
+    return defined({ source, status, className: entry.result.className, unchecked: entry.result.unchecked });
+  }
   const { valid: _valid, validationStatus: _validationStatus, warnings, issues, quickSummary, ...rest } = entry.result;
   return {
     source,
@@ -494,10 +495,10 @@ function mixinItem(
 export const mixinValidateSpec: CatalogToolSpec<MixinValidateInput> = {
   name: "mixin-validate",
   description:
-    "Validate Mixin classes against a Minecraft version's bytecode. Pass exactly one of source, paths, configPaths " +
-    "or discover:true (each *.mixins.json under projectPath). Without projectPath, version and mapping are required; " +
-    "with it, an omitted one is read from the project (a 26.1+ build declaring none can mean mojang), " +
-    "else the call is blocked. " +
+    "Validate Mixin classes against a Minecraft version's bytecode: members, @Inject parameters, INVOKE and FIELD " +
+    "targets; unchecked counts injectors not fully checked. Pass exactly one of source, paths, configPaths or " +
+    "discover:true. Without projectPath, version and mapping are required; with it, defaults are read from the " +
+    "project, else the call is blocked. " +
     'Example: {"discover":true,"projectPath":"/p"}',
   annotations: { readOnlyHint: true },
   inputSchema: mixinValidateInput,
@@ -721,6 +722,8 @@ function mixinConfigItem(
   const statuses: CatalogStatus[] = [];
   const errors: string[] = [];
   const issues: Array<Record<string, unknown>> = [];
+  let injectionPoints = 0;
+  let handlerParameters = 0;
   for (const entry of output.results) {
     if (entry.result === undefined) {
       statuses.push("error");
@@ -729,6 +732,8 @@ function mixinConfigItem(
     }
     const result = entry.result;
     statuses.push(mixinResultStatus(result));
+    injectionPoints += result.unchecked?.injectionPoints ?? 0;
+    handlerParameters += result.unchecked?.handlerParameters ?? 0;
     // Only definite failures, as for access files: an uncertain one (a name
     // that could not be mapped) leaves the class partial and stays in `issues`.
     for (const issue of result.issues) {
@@ -742,6 +747,7 @@ function mixinConfigItem(
     path,
     kind: "mixin-config",
     status: overallStatus(statuses),
+    ...uncheckedCounts(injectionPoints, handlerParameters),
     ...(errors.length > 0 ? { errors } : {}),
     ...(detail !== "summary" ? { issues } : {}),
     ...(detail === "full" ? defined({ summary: output.summary, provenance: sharedProvenance(output) }) : {})
@@ -892,9 +898,8 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
   name: "project-validate",
   description:
     "Find and validate a Loom workspace's mixin configs and access wideners (access transformers on request) and " +
-    "report each file's status. version and mapping default to the project's (gradle.properties, build script; " +
-    "a 26.1+ build that declares no mapping can mean mojang); " +
-    "when one is needed and cannot be read, the call is blocked. Long-running. " +
+    "report each file's status; unchecked counts mixin injectors not fully checked. version and mapping default to " +
+    "the project's; when one is needed and cannot be read, the call is blocked. Long-running. " +
     'Example: {"projectPath":"/path/to/project"}',
   annotations: { readOnlyHint: true },
   inputSchema: projectValidateInput,

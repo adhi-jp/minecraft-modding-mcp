@@ -37,6 +37,8 @@ export type ValidationIssue = {
     | "method-not-found"
     | "field-not-found"
     | "descriptor-mismatch"
+    | "handler-parameters-mismatch"
+    | "injection-point-not-found"
     | "access-mismatch"
     | "unknown-annotation";
   annotation: string;
@@ -187,7 +189,15 @@ export type ConfidenceBreakdown = {
   penalties: ConfidencePenalty[];
 };
 
+export type InjectorCheck = "ok" | "unchecked" | { message: string; suggestions?: string[] };
+
+export type UncheckedInjectors = {
+  injectionPoints?: number;
+  handlerParameters?: number;
+};
+
 export type MixinValidationResult = {
+  unchecked?: UncheckedInjectors;
   className: string;
   targets: string[];
   priority?: number;
@@ -220,6 +230,8 @@ export type MissingMixinMember = {
 export type ResolvedTargetMembers = {
   className: string;
   classAccessFlags?: number;
+  uncertainDescriptors?: Set<SignatureMember>;
+  uncertainNames?: Set<SignatureMember>;
   constructors: SignatureMember[];
   methods: SignatureMember[];
   fields: SignatureMember[];

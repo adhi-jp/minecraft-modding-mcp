@@ -40,6 +40,7 @@ import {
   type ValidateMixinStage,
   createMixinPipelineContext
 } from "./validate-mixin/pipeline-context.js";
+import { checkInjectors, createInjectionCaches } from "./validate-mixin/pipeline/injections.js";
 import { runResolveStage } from "./validate-mixin/pipeline/resolve.js";
 import { runMappingHealthStage } from "./validate-mixin/pipeline/mapping-health.js";
 import { runParseStage } from "./validate-mixin/pipeline/parse.js";
@@ -55,7 +56,7 @@ import {
 
 function createMixinCaches() {
   const hierarchy: SymbolHierarchyCache = new Map();
-  return { classMappings: new Map<string, Promise<MappingFindMappingOutput>>(), hierarchy };
+  return { classMappings: new Map<string, Promise<MappingFindMappingOutput>>(), hierarchy, injections: createInjectionCaches() };
 }
 
 export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "version"> & {
@@ -630,7 +631,8 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     ctx.healthReport,
     ctx.symbolExistsButSignatureFailed.size > 0 ? ctx.symbolExistsButSignatureFailed : undefined,
     ctx.skippedForValidator.size > 0 ? ctx.skippedForValidator : undefined,
-    missing
+    missing,
+    await checkInjectors(svc, ctx)
   );
   if (ctx.targetOutcomes.length > 0) {
     // A target looked up and definitely not found completed its lookup ("ok"); the reason says

@@ -11,9 +11,20 @@ import type {
   ResolvedMember,
   ResolvedTargetMembers,
   StructuredWarning,
+  UncheckedInjectors,
   ValidationStatus,
   ValidationSummary
 } from "./types.js";
+
+export function uncheckedCounts(injectionPoints: number, handlerParameters: number): { unchecked?: UncheckedInjectors } {
+  if (!injectionPoints && !handlerParameters) return {};
+  return {
+    unchecked: {
+      ...(injectionPoints ? { injectionPoints } : {}),
+      ...(handlerParameters ? { handlerParameters } : {})
+    }
+  };
+}
 
 export const TOOL_RESOLUTION_PATHS: ResolutionPath[] = [
   "target-mapping-failed",

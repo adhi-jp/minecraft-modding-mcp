@@ -14,7 +14,7 @@ import { isUnobfuscatedIdentityPair } from "../../lifecycle/mapping-helpers.js";
 import type { ValidateMixinSingleInput } from "../../validate-mixin.js";
 import type { MutableMixinPipelineContext } from "../pipeline-context.js";
 
-function findValidateMixinClassMapping(svc: SourceService, input: {
+export function findValidateMixinClassMapping(svc: SourceService, input: {
   version: string;
   className: string;
   sourceMapping: SourceMapping;
@@ -176,6 +176,8 @@ async function processSingleMixinTarget(
     let constructors = sig.constructors;
     let methods = sig.methods;
     let fields = sig.fields;
+    const uncertainNames = new Set<(typeof methods)[number]>();
+    const uncertainDescriptors = new Set<(typeof methods)[number]>();
 
     if (ctx.requestedMapping !== ctx.signatureLookupMapping) {
       const remap = (members: typeof sig.methods, kind: "method" | "field", warnings: string[]) =>
@@ -191,7 +193,16 @@ async function processSingleMixinTarget(
           ctx.input.gradleUserHome,
           ctx.jarPath,
           ctx.input.batchCaches!.hierarchy
-        );
+        ).then(result => {
+          if (kind === "method") {
+            result.members.forEach((method, i) => {
+              ctx.runtimeMethods.set(method, members[i]);
+              if (result.failedNames.has(members[i].name)) uncertainNames.add(method);
+              if (result.uncertainDescriptors?.has(method)) uncertainDescriptors.add(method);
+            });
+          }
+          return result;
+        });
       // Unnamed lambdas routinely have no mapping; a synthetic member that fails to remap
       // stays listed under its source name without degrading the target or the result.
       const syntheticWarnings: string[] = [];
@@ -238,6 +249,9 @@ async function processSingleMixinTarget(
     ctx.targetMembers.set(target.className, {
       className: target.className,
       runtimeName: obfuscatedName,
+      classAccessFlags: sig.classAccessFlags,
+      uncertainDescriptors,
+      uncertainNames,
       constructors,
       methods,
       fields

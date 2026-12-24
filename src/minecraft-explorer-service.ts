@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 
+import { decodeInstructions, type ReadInstructions, type MemberInstruction } from "./class-instructions.js";
 import { withJarEntryReader } from "./call-scope.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { loadConfig } from "./config.js";
@@ -574,6 +575,7 @@ function readOptionalClassName(
 }
 
 type ReadAttributesResult = {
+  code?: Buffer;
   names: string[];
   annotationDefault?: string;
   annotations?: string[];
@@ -662,6 +664,7 @@ function readAttributes(
   count: number
 ): ReadAttributesResult {
   const names: string[] = [];
+  let code: Buffer | undefined;
   let annotationDefault: string | undefined;
   let annotations: string[] | undefined;
   for (let index = 0; index < count; index += 1) {
@@ -672,7 +675,9 @@ function readAttributes(
     const body = reader.readBytes(length);
     // Malformed attribute bodies must never fail the whole class parse; the
     // rendered value is best-effort metadata, not a structural field.
-    if (attributeName === "AnnotationDefault") {
+    if (attributeName === "Code") {
+      code = body;
+    } else if (attributeName === "AnnotationDefault") {
       try {
         annotationDefault = readElementValue(new ByteReader(body), cp);
       } catch {
@@ -694,10 +699,13 @@ function readAttributes(
       }
     }
   }
-  return { names, annotationDefault, annotations };
+  return { names, annotationDefault, annotations, code };
 }
 
-function parseClassFile(buffer: Buffer): ParsedClassFile {
+function parseClassFile(
+  buffer: Buffer,
+  collect?: (name: string, descriptor: string, body: Buffer, cp: Array<ConstantPoolEntry | undefined>) => void
+): ParsedClassFile {
   const reader = new ByteReader(buffer);
   if (reader.readU4() !== CLASSFILE_MAGIC) {
     throw createError({
@@ -778,7 +786,7 @@ function parseClassFile(buffer: Buffer): ParsedClassFile {
     interfaceInternalNames.push(readClassName(cp, reader.readU2()));
   }
 
-  const readMembers = (): ParsedClassMember[] => {
+  const readMembers = (methods: boolean): ParsedClassMember[] => {
     const count = reader.readU2();
     const members: ParsedClassMember[] = [];
     for (let index = 0; index < count; index += 1) {
@@ -787,9 +795,12 @@ function parseClassFile(buffer: Buffer): ParsedClassFile {
       const descriptorIndex = reader.readU2();
       const attributesCount = reader.readU2();
       const attributeResult = readAttributes(reader, cp, attributesCount);
+      const name = readUtf8(cp, nameIndex);
+      const descriptor = readUtf8(cp, descriptorIndex);
+      if (methods && attributeResult.code) collect?.(name, descriptor, attributeResult.code, cp);
       members.push({
-        name: readUtf8(cp, nameIndex),
-        descriptor: readUtf8(cp, descriptorIndex),
+        name,
+        descriptor,
         accessFlags,
         isSynthetic:
           (accessFlags & ACC_SYNTHETIC) !== 0 ||
@@ -803,8 +814,8 @@ function parseClassFile(buffer: Buffer): ParsedClassFile {
     return members;
   };
 
-  const fields = readMembers();
-  const methods = readMembers();
+  const fields = readMembers(false);
+  const methods = readMembers(true);
 
   const attributesCount = reader.readU2();
   readAttributes(reader, cp, attributesCount);
@@ -819,6 +830,39 @@ function parseClassFile(buffer: Buffer): ParsedClassFile {
   };
 }
 
+export function readClassInstructions(bytes: Buffer): ReadInstructions {
+  const bodies = new Map<string, Buffer>();
+  let pool: Array<ConstantPoolEntry | undefined>;
+  parseClassFile(bytes, (name, descriptor, body, cp) => {
+    bodies.set(name + descriptor, body);
+    pool = cp;
+  });
+  const decoded = new Map<string, MemberInstruction[] | undefined>();
+  return (name, descriptor) => {
+    const key = name + descriptor;
+    const body = bodies.get(key);
+    if (!body) return;
+    if (!decoded.has(key)) {
+      decoded.set(key, decodeInstructions(body, (index, opcode) => {
+        const ref = pool[index];
+        if (!ref || (ref.tag !== 9 && ref.tag !== 10 && ref.tag !== 11)) return;
+        if ((opcode <= 0xb5) !== (ref.tag === 9) || (opcode === 0xb9 && ref.tag !== 11) ||
+            (opcode === 0xb6 && ref.tag !== 10)) return;
+        const pair = pool[ref.index2];
+        if (pair?.tag !== 12) return;
+        return {
+          kind: ref.tag === 9 ? "field" : "method",
+          ...(ref.tag === 9 ? { opcode } : {}),
+          owner: readClassName(pool, ref.index1),
+          name: readUtf8(pool, pair.index1),
+          descriptor: readUtf8(pool, pair.index2)
+        };
+      }));
+    }
+    return decoded.get(key);
+  };
+}
+
 export class MinecraftExplorerService {
   private readonly config: Config;
   private readonly signatureCache = new LruList<CachedSignatureOutput>();
@@ -827,6 +871,12 @@ export class MinecraftExplorerService {
   constructor(explicitConfig?: Config) {
     this.config = explicitConfig ?? loadConfig();
     this.maxSignatureCacheEntries = Math.max(1, this.config.maxSignatureCache ?? 2_000);
+  }
+
+  public async getInstructionReader(jarPath: string, fqn: string): Promise<ReadInstructions> {
+    const path = this.normalizeJarPathOrThrow(jarPath);
+    return withJarEntryReader(path, readJarStatStamp(path).cacheIdentity, async reader =>
+      readClassInstructions(await reader.getEntryBuffer(`${toInternalName(fqn)}.class`)));
   }
 
   public async getSignature(input: GetSignatureInput): Promise<GetSignatureOutput> {

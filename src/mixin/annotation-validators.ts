@@ -1,4 +1,5 @@
-import type { ParsedAccessor, ParsedInjection, ParsedShadow } from "../mixin-parser.js";
+import type { SignatureMember } from "../minecraft-explorer-service.js";
+import type { ParsedAccessor, ParsedInjection, ParsedInjector, ParsedMixin, ParsedShadow } from "../mixin-parser.js";
 import type {
   IssueConfidence,
   MappingHealthReport,
@@ -19,7 +20,7 @@ import {
 } from "./helpers.js";
 
 // Mixin regex target selector: "/pattern/" or "owner=/…/ name=/…/ desc=/…/".
-const REGEX_SELECTOR_RE = /^(?:(?:owner|name|desc)\s*=\s*)?\//;
+const DYNAMIC_SELECTOR_RE = /^(?:@(?:[\w$.]+\.)?Desc\b|(?:(?:owner|name|desc)\s*=\s*)?\/)/i;
 // Trailing target-selector quantifier. For the brace form, group 1 is the minimum,
 // group 2 the comma (open or explicit maximum) and group 3 the maximum.
 const QUANTIFIER_RE = /(?:\*|\+|\{(\d*)(?:(,)(\d*))?\})$/;
@@ -96,6 +97,63 @@ export function explainInheritedMember(
   }
 }
 
+function injectionSelector(method: string) {
+  if (DYNAMIC_SELECTOR_RE.test(method.trim())) return;
+  const selector = method.replace(/\s+/g, "");
+  const rawMethodName = extractMethodName(selector);
+  const quantifierMatch = QUANTIFIER_RE.exec(rawMethodName);
+  const quantifier = quantifierMatch?.[0];
+  const methodName = quantifier
+    ? rawMethodName.slice(0, rawMethodName.length - quantifier.length)
+    : rawMethodName;
+  return { selector, rawMethodName, methodName, quantifier, quantifierMatch };
+}
+
+export type InjectorSelection = {
+  injector: ParsedInjector;
+  targets: ResolvedTargetMembers[];
+  methods?: SignatureMember[];
+};
+
+export function selectInjectors(
+  parsed: ParsedMixin,
+  members: Map<string, ResolvedTargetMembers>,
+  failed?: Set<string>,
+  remapFailures?: Map<string, Set<string>>
+): InjectorSelection[] {
+  return (parsed.injectors ?? []).map(injector => {
+    const owner = injector.mixinIndex === undefined ? undefined : parsed.mixins?.[injector.mixinIndex];
+    const names = owner?.targets ?? parsed.targets;
+    const targets: ResolvedTargetMembers[] = [];
+    const unknown = { injector, targets };
+    if (injector.incomplete) return unknown;
+    const selected = new Set<SignatureMember>();
+    for (const { className } of names) {
+      const target = members.get(className);
+      if (!target || failed?.has(className)) return unknown;
+      targets.push(target);
+      for (const method of injector.selectors) {
+        const selector = injectionSelector(method);
+        if (!selector || !selector.methodName) return unknown;
+        const descriptor = extractMethodDescriptor(selector.selector);
+        if (remapFailures?.get(className)?.has(selector.methodName)) return unknown;
+        const candidates = selector.methodName === "<init>" ? target.constructors : target.methods;
+        for (const member of candidates) {
+          const uncertain = target.uncertainDescriptors?.has(member);
+          if (descriptor && descriptor !== member.jvmDescriptor && !uncertain) continue;
+          // A synthetic lambda body is selected only by its own name.
+          if (member.isSynthetic && member.name.startsWith("lambda$") && member.name !== selector.methodName) continue;
+          if (target.uncertainNames?.has(member)) return unknown;
+          if (member.name !== selector.methodName) continue;
+          if (uncertain && descriptor) return unknown;
+          selected.add(member);
+        }
+      }
+    }
+    return selected.size ? { injector, targets, methods: [...selected] } : unknown;
+  });
+}
+
 export function validateInjection(
   inj: ParsedInjection,
   targetMembers: Map<string, ResolvedTargetMembers>,
@@ -114,9 +172,8 @@ export function validateInjection(
     if (!members) continue;
 
     const methodNames = allMethodNames(members);
-    if (REGEX_SELECTOR_RE.test(inj.method.trim())) {
-      // Regex selectors ("/pattern/", "name=/pattern/ desc=/pattern/") match by pattern,
-      // which the name lookup below cannot evaluate; unverifiable.
+    const parsed = injectionSelector(inj.method);
+    if (!parsed) {
       resolvedMembers.push({
         annotation: `@${inj.annotation}`,
         name: inj.method,
@@ -125,18 +182,8 @@ export function validateInjection(
       });
       continue;
     }
-    // Mixin strips all whitespace from a selector before parsing it ("tick{1, 3}").
-    const selector = inj.method.replace(/\s+/g, "");
-    // Strip owner prefix and JVM descriptor from the method reference
-    const rawMethodName = extractMethodName(selector);
-    // Strip a trailing target-selector quantifier (e.g. "tick*", "tick+", "tick{2,3}").
-    // As in Mixin, the quantifier only bounds how many members the EXACT name (and
-    // descriptor, when given) must match; it never turns the name into a prefix glob.
-    const quantifierMatch = QUANTIFIER_RE.exec(rawMethodName);
-    const quantifier = quantifierMatch?.[0];
-    const methodName = quantifier
-      ? rawMethodName.slice(0, rawMethodName.length - quantifier.length)
-      : rawMethodName;
+    // A quantifier bounds the number of exact matches, never a prefix glob.
+    const { selector, rawMethodName, methodName, quantifier, quantifierMatch } = parsed;
     let minMatches = quantifier === "+" ? 1 : 0;
     if (quantifierMatch && quantifier !== "*" && quantifier !== "+") {
       minMatches = quantifierMatch[1] ? Number.parseInt(quantifierMatch[1], 10) : 0;

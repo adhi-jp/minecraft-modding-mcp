@@ -4,6 +4,21 @@ import test from "node:test";
 import { parseMixinSource } from "../../src/mixin-parser.ts";
 import { INJECTION_CASES } from "./mixin-parser-fixtures.ts";
 
+test("an injector on the same line preserves the preceding accessor or invoker", () => {
+  const parsed = parseMixinSource(`@Mixin(Target.class)
+interface M {
+  @Accessor int getCount(); @Inject(method="a", at=@At("HEAD")) void first(CallbackInfo ci);
+  @Invoker("run") void invokeRun(); @Redirect(method="b", at=@At("NEW")) Object second();
+  @Accessor
+  boolean isReady(); @Inject(method="c", at=@At("HEAD")) void third(CallbackInfo ci);
+}`);
+  assert.deepEqual(parsed.accessors.map(a => [a.annotation, a.targetName, a.line]), [
+    ["Accessor", "count", 3], ["Invoker", "run", 4], ["Accessor", "ready", 5]
+  ]);
+  assert.deepEqual(parsed.injections.map(i => [i.method, i.line]), [["a", 3], ["b", 4], ["c", 6]]);
+  assert.deepEqual(parsed.parseWarnings, []);
+});
+
 test("an unfinished annotation leaves later injectors visible with their original lines", () => {
   const lines = ["@Mixin(Target.class)", "class M {", "@Inject(", ...Array(1000).fill("  int field;"),
     '@Inject(method = "tick", at = @At("HEAD"))', "void run() {}", "}"];
@@ -341,4 +356,33 @@ public abstract class PlayerMixin {
 
   assert.deepEqual(result.injections, []);
   assert.deepEqual(result.parseWarnings, ["Line 7: @Inject could not parse method attribute (not a string literal)."]);
+});
+
+test("an injector retains its own points and multiline declaration once for a method array", () => {
+  const result = parseMixinSource(`
+@Mixin(Target.class)
+class M {
+  static final String CALL = "Lpkg/A;run(I)V";
+  @Group(name="g")
+  @Inject(method = {"one", "two"}, slice = @Slice(from = @At("NEW")),
+          at = {@At(value = "INVOKE", target = CALL), @At("RETURN")})
+  @SuppressWarnings(")")
+  private void check(
+      final @Nullable List<Map<String, X>> values, int n[],
+      CallbackInfoReturnable<Boolean> ci, @Local int ignored) {}
+}`);
+  assert.equal(result.injectors?.length, 1);
+  const [injector] = result.injectors!;
+  assert.deepEqual(injector.selectors, ["one", "two"]);
+  assert.deepEqual(injector.parameters, ["List", "int[]"]);
+  assert.deepEqual(injector.points.map(p => [p.value, p.target]), [["INVOKE", "Lpkg/A;run(I)V"], ["RETURN", undefined]]);
+  assert.equal(injector.optionalPoint, true);
+  const grouped = parseMixinSource(`@Mixin(A.class) class B {
+    @Inject(method="x", at=@At("HEAD")) @Group void handle(int x, CallbackInfo ci) {}
+    @Surrogate void handle(CallbackInfo ci) {}
+    @Inject(method="y", at=@At("HEAD")) void other(int x, CallbackInfo ci) {}
+  }`);
+  assert.equal(grouped.injectors?.[0].optionalPoint, true);
+  assert.equal(grouped.injectors?.[0].parameters, undefined);
+  assert.deepEqual(grouped.injectors?.[1].parameters, ["int"]);
 });
