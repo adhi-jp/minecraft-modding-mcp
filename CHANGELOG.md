@@ -37,11 +37,14 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `mod-inspect` now reads single entrypoints, `access_widener` lists and `any`/`all` version ranges in `quilt.mod.json`.
 - `mod-inspect` now says when a JAR holds further mods or metadata files that it does not describe.
 - `mod-remap` no longer takes the Minecraft version from a range that a mod declares as incompatible.
-- In Yarn and intermediary names, methods that a class overrides could keep their obfuscated names or get the name of an unrelated method. `member-list`, `class-diff` and `access-validate` now show the right names.
+- In Yarn and intermediary names, methods that a class overrides could keep their obfuscated names or get the name of an unrelated method. `member-list`, `class-diff` and `access-validate` now show the right names, and `mixin-validate` accepts an injection into such a method, for example `tick` of `ZombieEntity`. It was rejected as not found.
 - `symbol-map` with `exact: true` now finds methods with Java types such as `String` in their signature when mapping from intermediary or Yarn names to Mojang names. Previously it reported them as `unavailable`.
 - `symbol-check` now finds inherited methods and fields, such as `getHealth` on `Zombie`, and names the declaring class in `declaredBy`. Previously it reported them as `not_found`. The first check of an inherited member may download the client JAR. If that fails, a warning says that inherited members were not checked.
 - In Yarn and intermediary names, `symbol-check` now finds constructors, and methods such as `close` and `toString` whose names the mappings leave unchanged.
 - On Minecraft 26.1 and later, `symbol-check` no longer accepts a private method of a superclass as a member of the class you asked about.
+- When it translates names, `mixin-verify-target` now finds constructors, methods that the class overrides, and methods whose names the mappings leave unchanged, such as `close`. Previously the call failed because the name could not be translated. It also no longer reports a match for a method that belongs to an unrelated class.
+- `access-validate` now lists the correct descriptors when an access widener names an existing method, constructor or field with the wrong descriptor. Previously it reported the member as not found.
+- `mixin-verify-target` and `mixin-validate` now name the superclass or interface that declares a member the target class only inherits. Previously the reply only said that the member was not found.
 
 ### Performance
 

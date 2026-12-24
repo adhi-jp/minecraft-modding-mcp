@@ -210,6 +210,13 @@ export type MixinValidationResult = {
   targetOutcomes?: TargetOutcome[];
 };
 
+export type MissingMixinMember = {
+  issue: ValidationIssue;
+  targetName: string;
+  names: string[];
+  descriptor?: string;
+};
+
 export type ResolvedTargetMembers = {
   className: string;
   classAccessFlags?: number;

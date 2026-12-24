@@ -66,6 +66,10 @@ function checkAccessWidenerEntryLegality(
   return undefined;
 }
 
+function methodDescriptorMismatch(name: string | undefined, owner: string, descriptor: string, available: string[]): string {
+  return `Method "${name}" exists in "${owner}" but no overload matches descriptor ${descriptor} (available: ${available.join(", ")}).`;
+}
+
 export function validateParsedAccessWidener(
   parsed: ParsedAccessWidener,
   membersByClass: Map<string, ResolvedTargetMembers>,
@@ -137,58 +141,44 @@ export function validateParsedAccessWidener(
       continue;
     }
 
-    if (entry.targetKind === "method") {
-      const methodNames = allMethodNames(members);
-      const matchedMember = members.methods.find(
-        (m) => m.name === entry.name && (!entry.descriptor || m.jvmDescriptor === entry.descriptor)
-      ) ?? members.constructors.find(
-        (m) => m.name === entry.name && (!entry.descriptor || m.jvmDescriptor === entry.descriptor)
-      );
-
-      if (matchedMember) {
-        validatedEntries.push({
-          ...entry,
-          valid: true,
-          ...runtimeEvidence(options?.includeRuntimeEvidence, matchedMember.accessFlags, matchedMember)
-        });
-        validCount++;
-      } else {
-        const suggestions = entry.name ? suggestSimilar(entry.name, methodNames) : [];
-        validatedEntries.push({
-          ...entry,
-          valid: false,
-          issue: `Method "${entry.name}" not found in class "${ownerFqn}".`,
-          suggestions: suggestions.length > 0 ? suggestions : undefined,
-          ...unresolved
-        });
-        invalidCount++;
-      }
-    } else {
-      // field
-      const fieldNames = allFieldNames(members);
-      const matchedMember = members.fields.find(
-        (m) => m.name === entry.name && (!entry.descriptor || m.jvmDescriptor === entry.descriptor)
-      );
-
-      if (matchedMember) {
-        validatedEntries.push({
-          ...entry,
-          valid: true,
-          ...runtimeEvidence(options?.includeRuntimeEvidence, matchedMember.accessFlags, matchedMember)
-        });
-        validCount++;
-      } else {
-        const suggestions = entry.name ? suggestSimilar(entry.name, fieldNames) : [];
-        validatedEntries.push({
-          ...entry,
-          valid: false,
-          issue: `Field "${entry.name}" not found in class "${ownerFqn}".`,
-          suggestions: suggestions.length > 0 ? suggestions : undefined,
-          ...unresolved
-        });
-        invalidCount++;
-      }
+    const isMethod = entry.targetKind === "method";
+    const pool = isMethod ? [...members.methods, ...members.constructors] : members.fields;
+    const sameName = pool.filter((member) => member.name === entry.name);
+    const matchedMember = sameName.find((member) => !entry.descriptor || member.jvmDescriptor === entry.descriptor);
+    if (matchedMember) {
+      validatedEntries.push({
+        ...entry,
+        valid: true,
+        ...runtimeEvidence(options?.includeRuntimeEvidence, matchedMember.accessFlags, matchedMember)
+      });
+      validCount++;
+      continue;
     }
+
+    invalidCount++;
+    if (entry.descriptor && sameName.length > 0) {
+      const available = [...new Set(sameName.map((member) => member.jvmDescriptor))];
+      validatedEntries.push({
+        ...entry,
+        valid: false,
+        issue: isMethod
+          ? methodDescriptorMismatch(entry.name, ownerFqn, entry.descriptor, available)
+          : `Field "${entry.name}" exists in "${ownerFqn}" but descriptor ${entry.descriptor} does not match its declared descriptor ${available[0]}.`,
+        suggestions: available,
+        ...unresolved
+      });
+      continue;
+    }
+
+    const names = isMethod ? allMethodNames(members) : allFieldNames(members);
+    const suggestions = entry.name ? suggestSimilar(entry.name, names) : [];
+    validatedEntries.push({
+      ...entry,
+      valid: false,
+      issue: `${isMethod ? "Method" : "Field"} "${entry.name}" not found in class "${ownerFqn}".`,
+      suggestions: suggestions.length > 0 ? suggestions : undefined,
+      ...unresolved
+    });
   }
 
   return {
@@ -310,7 +300,7 @@ export function validateParsedAccessTransformer(
         validatedEntries.push({
           ...entry,
           valid: false,
-          issue: `Method "${entry.name}" exists in "${ownerFqn}" but no overload matches descriptor ${entry.descriptor} (available: ${available.join(", ")}).`,
+          issue: methodDescriptorMismatch(entry.name, ownerFqn, entry.descriptor, available),
           suggestions: available,
           ...unresolved
         });

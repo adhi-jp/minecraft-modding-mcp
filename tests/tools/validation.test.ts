@@ -35,6 +35,7 @@ import test, { after, before } from "node:test";
 
 import fastGlob from "fast-glob";
 
+import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { CATALOG_TOOL_SPECS } from "../../src/tools/catalog.ts";
 import {
@@ -100,7 +101,16 @@ globalThis.fetch = (async (input: string | URL | Request) => {
     return new Response(clientJars.get(jar[1]!), { status: 200 });
   }
   if (url === `https://manifest.test/mappings/${MAPPED_VERSION}.txt`) {
-    return new Response(TEST_MOJANG_CLIENT_MAPPINGS, { status: 200 });
+    return new Response([
+      TEST_MOJANG_CLIENT_MAPPINGS,
+      "mob.Entity -> a.b.E:",
+      "    void tick() -> x",
+      "    void tick(int) -> y",
+      "    boolean isBaby() -> b",
+      "mob.Zombie -> a.b.Z:",
+      "mob.Other -> a.b.O:",
+      "    boolean isBaby() -> c"
+    ].join("\n"), { status: 200 });
   }
   return new Response("not found", { status: 404 });
 }) as typeof fetch;
@@ -586,6 +596,10 @@ type Envelope = {
 let session: CatalogSession;
 
 before(async () => {
+  const ticks = [
+    { name: "x", descriptor: "()V", accessFlags: 1 },
+    { name: "y", descriptor: "(I)V", accessFlags: 1 }
+  ];
   for (const version of VERSIONS) {
     const path = join(root, `client-${version}.jar`);
     await createJar(path, {
@@ -598,6 +612,11 @@ before(async () => {
             })
           }
         : {}),
+      "a/b/E.class": buildClassFile({
+        internalName: "a/b/E", methods: [...ticks, { name: "b", descriptor: "()Z", accessFlags: 1 }]
+      }),
+      "a/b/Z.class": buildClassFile({ internalName: "a/b/Z", superInternalName: "a/b/E", methods: ticks }),
+      "a/b/Child.class": buildClassFile({ internalName: "a/b/Child", superInternalName: "a/b/C" }),
       "a/b/C.class": buildClassFile({
         internalName: "a/b/C",
         fields: [{ name: "d", descriptor: "I", accessFlags: 0x0002 }],
@@ -670,6 +689,37 @@ async function catalog(name: string, args: unknown) {
 async function eightX(name: string, args: unknown) {
   return envelopeOf(await session.callTool(name, args));
 }
+
+test("both mixin target tools find overrides mapped only on the parent and report runtime names", async t => {
+  t.mock.method(SourceService.prototype, "resolveArtifact", async () => ({
+    artifactId: "client", mappingApplied: "obfuscated", version: MAPPED_VERSION,
+    binaryJarPath: join(root, `client-${MAPPED_VERSION}.jar`), provenance: {}, warnings: [], qualityFlags: []
+  }));
+  const request = {
+    target: { kind: "version", version: MAPPED_VERSION }, className: "mob.Zombie",
+    kind: "method", memberName: "tick", mapping: "mojang"
+  };
+  const { envelope } = await catalog("mixin-verify-target", request);
+  assert.equal(envelope.error, undefined, JSON.stringify(envelope.error));
+  const { verdict } = envelope.result!;
+  assert.equal(verdict.status, "ambiguous");
+  assert.equal(verdict.memberName, "x");
+  assert.deepEqual(verdict.matches.map(({ name, descriptor }: { name: string; descriptor: string }) =>
+    [name, descriptor]), [["x", "()V"], ["y", "(I)V"]]);
+  const retry = envelope.meta.nextActions![0].params;
+  assert.equal(retry.memberName, "<memberName>");
+  const selected = await catalog("mixin-verify-target", { ...retry, memberName: "y", descriptor: "(I)V" });
+  assert.deepEqual(selected.envelope.result!.verdict.matches, [verdict.matches[1]]);
+  const legacy = await eightX("verify-mixin-target", {
+    target: { kind: "version", value: MAPPED_VERSION }, owner: request.className,
+    member: { kind: "method", name: "tick" }, mapping: "mojang", autoRemap: true
+  });
+  assert.deepEqual(legacy.envelope.result?.matches, verdict.matches);
+  const inherited = await catalog("mixin-verify-target", { ...request, memberName: "isBaby" });
+  assert.equal(inherited.envelope.result!.verdict.status, "not_found");
+  assert.equal(inherited.envelope.result!.verdict.memberName, "b");
+  assert.match(inherited.envelope.result!.verdict.candidates[0].reason, /Inherited from "a\.b\.E"/);
+});
 
 function assertSameFailure(actual: Envelope["error"], expected: Envelope["error"], label: string): void {
   assert.ok(expected, `${label}: the 8.x tool fails`);
@@ -2392,4 +2442,16 @@ test("the validation tools read a project given as a \\\\wsl.localhost or drive 
       "the drive path is read as its /mnt path"
     );
   });
+});
+
+test("mixin-validate keeps the inherited method error and the declaring class from validate-mixin", async () => {
+  const source = GOOD_MIXIN.replace("a.b.C;", "a.b.Child;").replace("C.class", "Child.class").replace("  @Shadow private int d;", "");
+  const args = { version: OBF_VERSION, mapping: "obfuscated" };
+  const reply = await catalog("mixin-validate", { ...args, source });
+  const item = reply.envelope.result!.validation.items[0];
+  assert.equal(item.status, "invalid");
+  assert.equal(item.issues[0].kind, "method-not-found");
+  assert.match(item.issues[0].message, /must target "a\.b\.C"/i);
+  const legacy = await eightX("validate-mixin", { ...args, input: { mode: "inline", source } });
+  assert.equal(item.issues[0].message, legacy.envelope.result!.results[0].result.issues[0].message);
 });

@@ -17,7 +17,7 @@ import {
   handleProjectSummary
 } from "../../entry-tools/validate-project/cases/project-summary.js";
 import { buildEarlyTasksForBlocked, type ValidateProjectDeps } from "../../entry-tools/validate-project/internal.js";
-import { VerifyMixinTargetService } from "../../entry-tools/verify-mixin-target-service.js";
+import { VerifyMixinTargetService, type VerifyMixinTargetDeps } from "../../entry-tools/verify-mixin-target-service.js";
 import { createError, ERROR_CODES, isAppError, type ErrorCode } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
 import type { ValidationIssue } from "../../mixin/types.js";
@@ -1464,7 +1464,7 @@ export const mixinVerifyTargetSpec: CatalogToolSpec<MixinVerifyTargetInput> = {
   statuses: ["ok", "ambiguous", "not_found"],
   primaryKey: "verdict",
   handler: async (input, call) => {
-    const services = call.services;
+    const services: CatalogServices & Pick<VerifyMixinTargetDeps, "remapSignatureMembers"> = call.services;
     // `mapping` is required here, so of a version target's defaults only the scope can apply.
     const { target, defaulted } = withVersionTargetDefaults(input.target as CatalogTarget, input.mapping);
     const request = toResolveArtifactRequest(target);
@@ -1473,6 +1473,7 @@ export const mixinVerifyTargetSpec: CatalogToolSpec<MixinVerifyTargetInput> = {
     let resolved: ResolveArtifactOutput | undefined;
     let translatedMember: { name: string } | undefined;
     const service = new VerifyMixinTargetService({
+      remapSignatureMembers: services.remapSignatureMembers?.bind(services),
       resolveArtifact: async (resolveInput) => {
         resolved = await withCatalogFieldPaths(target, () =>
           services.resolveArtifact({
@@ -1539,6 +1540,9 @@ export const mixinVerifyTargetSpec: CatalogToolSpec<MixinVerifyTargetInput> = {
     }
 
     const described = describeResolvedArtifact(resolved!);
+    if (input.mapping !== resolved!.mappingApplied) {
+      translatedMember ??= output.matches[0] ?? output.candidates[0];
+    }
     const memberName = translatedMember?.name ?? input.memberName;
     const status: CatalogStatus =
       output.matches.length === 1 ? "ok" : output.matches.length > 1 ? "ambiguous" : "not_found";
@@ -1547,18 +1551,21 @@ export const mixinVerifyTargetSpec: CatalogToolSpec<MixinVerifyTargetInput> = {
       // The matches' descriptors are in the artifact's namespace, so a call
       // whose names were translated asks again in that namespace.
       const translated = translatedMember !== undefined;
+      const multipleNames = output.matches.some(match => match.name !== memberName);
       nextActions.push({
         tool: "mixin-verify-target",
         params: {
           target: input.target,
           className: translated ? output.resolvedOwner.className : input.className,
           kind: input.kind,
-          memberName,
+          memberName: multipleNames ? "<memberName>" : memberName,
           descriptor: "<descriptor>",
           mapping: translated ? resolved!.mappingApplied : input.mapping,
           ...defined({ mixinMemberName: input.mixinMemberName })
         },
-        reason: "Verify one overload: put one of verdict.matches[].descriptor in place of <descriptor>.",
+        reason: multipleNames
+          ? "Verify one overload using name and descriptor from the same entry in verdict.matches."
+          : "Verify one overload: put one of verdict.matches[].descriptor in place of <descriptor>.",
         template: true
       });
     }

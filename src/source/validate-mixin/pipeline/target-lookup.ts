@@ -1,12 +1,15 @@
 import { performance } from "node:perf_hooks";
 
 import { ERROR_CODES, isAppError } from "../../../errors.js";
+import { explainInheritedMember } from "../../../mixin/annotation-validators.js";
+import type { MissingMixinMember } from "../../../mixin/types.js";
 import type { ParsedMixinTarget } from "../../../mixin-parser.js";
 import type { FindMappingOutput as MappingFindMappingOutput } from "../../../mapping-service.js";
 import type { TargetOutcome as MixinTargetOutcome } from "../../../mixin-validator.js";
 import { isOutsideMinecraftNamespace, qualifiedTargetName } from "../../../mixin/parsed-validator.js";
 import type { SourceService } from "../../../source-service.js";
 import type { MappingSourcePriority, SourceMapping } from "../../../types.js";
+import { readSymbolHierarchy } from "../../lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "../../lifecycle/mapping-helpers.js";
 import type { ValidateMixinSingleInput } from "../../validate-mixin.js";
 import type { MutableMixinPipelineContext } from "../pipeline-context.js";
@@ -19,22 +22,9 @@ function findValidateMixinClassMapping(svc: SourceService, input: {
   sourcePriority: MappingSourcePriority;
   projectPath?: string;
   gradleUserHome?: string;
-  batchCaches?: ValidateMixinSingleInput["batchCaches"];
+  batchCaches: NonNullable<ValidateMixinSingleInput["batchCaches"]>;
 }): Promise<MappingFindMappingOutput> {
-  const cache = input.batchCaches?.classMappings;
-  if (!cache) {
-    return svc.mappingService.findMapping({
-      version: input.version,
-      kind: "class",
-      name: input.className,
-      sourceMapping: input.sourceMapping,
-      targetMapping: input.targetMapping,
-      sourcePriority: input.sourcePriority,
-      projectPath: input.projectPath,
-      gradleUserHome: input.gradleUserHome
-    });
-  }
-
+  const cache = input.batchCaches.classMappings;
   const cacheKey = [
     input.version,
     input.className,
@@ -64,6 +54,48 @@ function findValidateMixinClassMapping(svc: SourceService, input: {
   });
   cache.set(cacheKey, pending);
   return pending;
+}
+
+export async function explainInheritedMembers(
+  svc: SourceService,
+  ctx: MutableMixinPipelineContext,
+  missing: MissingMixinMember[]
+): Promise<void> {
+  const { version, requestedMapping, signatureLookupMapping, input } = ctx;
+  const read = (fqn: string) => readSymbolHierarchy(svc, input.batchCaches!.hierarchy, version, fqn, ctx.jarPath);
+  const runtimeNames = requestedMapping === signatureLookupMapping ||
+    isUnobfuscatedIdentityPair(version, requestedMapping, signatureLookupMapping);
+  for (const miss of missing) {
+    const fqn = ctx.targetMembers.get(miss.targetName)!.runtimeName;
+    const owner = qualifiedTargetName(miss.targetName, ctx.parsed.imports) ?? miss.targetName;
+    const kind = miss.issue.kind === "field-not-found" ? "field" : "method";
+    for (const name of miss.names) {
+      try {
+        let declaredBy: string | undefined;
+        if (runtimeNames) {
+          const signature = await read(fqn);
+          const members = kind === "field" ? signature.fields : signature.methods;
+          declaredBy = members.find(m => m.name === name &&
+            (!miss.descriptor || m.jvmDescriptor === miss.descriptor))?.ownerFqn;
+          if (declaredBy === fqn) continue;
+        } else {
+          const result = await svc.mappingService.checkSymbolExists({
+            version, kind, owner, name, descriptor: miss.descriptor,
+            signatureMode: miss.descriptor ? "exact" : "name-only",
+            sourceMapping: requestedMapping, sourcePriority: ctx.currentSourcePriority,
+            projectPath: input.projectPath, gradleUserHome: input.gradleUserHome
+          }, read, signatureLookupMapping);
+          declaredBy = result.declaredBy;
+        }
+        if (declaredBy) {
+          explainInheritedMember(miss, name, declaredBy);
+          break;
+        }
+      } catch {
+        // An optional hint leaves the original issue intact on lookup failure.
+      }
+    }
+  }
 }
 
 async function processSingleMixinTarget(
@@ -101,7 +133,7 @@ async function processSingleMixinTarget(
         sourcePriority: ctx.currentSourcePriority,
         projectPath: ctx.input.projectPath,
         gradleUserHome: ctx.input.gradleUserHome,
-        batchCaches: ctx.input.batchCaches
+        batchCaches: ctx.input.batchCaches!
       });
       if (mapped.resolved && mapped.resolvedSymbol) {
         obfuscatedName = mapped.resolvedSymbol.name;
@@ -156,7 +188,9 @@ async function processSingleMixinTarget(
           ctx.currentSourcePriority,
           warnings,
           ctx.input.projectPath,
-          ctx.input.gradleUserHome
+          ctx.input.gradleUserHome,
+          ctx.jarPath,
+          ctx.input.batchCaches!.hierarchy
         );
       // Unnamed lambdas routinely have no mapping; a synthetic member that fails to remap
       // stays listed under its source name without degrading the target or the result.
@@ -203,6 +237,7 @@ async function processSingleMixinTarget(
 
     ctx.targetMembers.set(target.className, {
       className: target.className,
+      runtimeName: obfuscatedName,
       constructors,
       methods,
       fields

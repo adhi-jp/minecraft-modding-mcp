@@ -225,3 +225,29 @@ test("a mapped method inherited through an intermediate override names the overr
   // The mappings have no name for the class between Leaf and Base.
   assert.equal((await check("net.minecraft.Leaf")).declaredBy, "net.minecraft.Base");
 });
+
+test("mixin validation finds the override, explains inheritance and shares one read with synthetic methods", async t => {
+  const { service, root, reads } = await fixture(t);
+  const remaps = t.mock.method(service, "remapSignatureMembers");
+  const validate = async (selector: string) => (await service.validateMixin({
+    version, mapping: "intermediary", projectPath: root, gradleUserHome: root, reportMode: "full",
+    input: { mode: "inline", source: [
+      "import net.minecraft.Player;",
+      "@Mixin(Player.class)",
+      "abstract class ChildMixin {",
+      `  @Inject(method = "${selector}", at = @At("HEAD"))`,
+      "  private void onTick() {}",
+      "}"
+    ].join("\n") }
+  })).results[0].result!;
+  const own = await validate("tick()V");
+  assert.equal(own.validationStatus, "full", JSON.stringify(own.issues));
+  assert.equal(reads().length, 1);
+  const inherited = await validate("getX()D");
+  assert.equal(inherited.validationStatus, "invalid");
+  assert.match(inherited.issues[0].message, /must target "net.minecraft.Base"/);
+  assert.equal(reads().length, 2);
+  assert.equal(remaps.mock.calls.some(c => c.arguments[0].some(m => m.ownerFqn !== "e")), false);
+  const intermediate = await validate("update()V");
+  assert.match(intermediate.issues[0].message, /must target "net.minecraft.Parent"/);
+});

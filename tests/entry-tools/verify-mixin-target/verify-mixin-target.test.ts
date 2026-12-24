@@ -556,6 +556,7 @@ test("C13: explicit input.mapping that differs from resolved.mappingApplied thro
 
 test("C14: autoRemap translates owner+member across namespaces instead of throwing", async () => {
   const findMappingCalls: Array<{ kind: string; name: string }> = [];
+  const reads: boolean[] = [];
   const service = new VerifyMixinTargetService({
     resolveArtifact: async () => ({
       artifactId: "minecraft-1.21.10",
@@ -572,7 +573,9 @@ test("C14: autoRemap translates owner+member across namespaces instead of throwi
       }
       return { resolved: true, resolvedSymbol: { kind: "method", name: "m_obf", owner: "a_obf", descriptor: "()V", symbol: "a_obf.m_obf" } };
     },
+    remapSignatureMembers: async () => assert.fail("a resolved mapping needs no reverse lookup"),
     getSignature: async (input) => {
+      reads.push(input.includeInherited);
       assert.equal(input.fqn, "a_obf", "getSignature must receive the translated (obfuscated) owner");
       return {
         constructors: [],
@@ -601,6 +604,99 @@ test("C14: autoRemap translates owner+member across namespaces instead of throwi
     "expected an autoRemap translation warning"
   );
   assert.deepEqual(findMappingCalls.map((c) => c.kind).sort(), ["class", "method"]);
+  assert.deepEqual(reads, [false]);
+});
+
+const tickRequest = {
+  owner: "mob.Zombie",
+  target: { kind: "version", value: "1.21.10" },
+  member: { kind: "method", name: "tick" },
+  mapping: "yarn",
+  autoRemap: true
+} as const;
+
+function overrideDeps(): VerifyMixinTargetDeps {
+  const method = (name: string, jvmDescriptor: string, isSynthetic = false) => ({
+    ownerFqn: "z", name, jvmDescriptor, javaSignature: name, accessFlags: 1, isSynthetic
+  });
+  return {
+    ...buildDeps({ methods: [method("a", "()V"), method("a", "(I)V"), method("b", "(Lz;)V"), method("c", "()Z", true)] }),
+    findMapping: async ({ kind }) => kind === "class"
+      ? { resolved: true, resolvedSymbol: { name: "z" } }
+      : { resolved: false },
+    remapSignatureMembers: async (members, kind, version, from, to, _priority, _warnings, _project, _home, jar) => {
+      assert.deepEqual([kind, version, from, to, jar], ["method", "1.21.10", "obfuscated", "yarn", "/tmp/fake.jar"]);
+      return {
+        members: members.map(m => ({
+          ...m, name: m.jvmDescriptor === "(I)V" ? "other" : "tick",
+          jvmDescriptor: m.jvmDescriptor.replace("Lz;", "Lmob/Zombie;")
+        })),
+        failedNames: new Set()
+      };
+    }
+  };
+}
+
+test("autoRemap counts only the runtime overloads named tick, even across different runtime names", async () => {
+  const service = new VerifyMixinTargetService(overrideDeps());
+  const result = await service.execute(tickRequest);
+  assert.deepEqual(result.matches.map(m => [m.name, m.descriptor]), [["a", "()V"], ["b", "(Lz;)V"]]);
+  assert.equal(result.accessorAdvice, undefined);
+  const other = await service.execute({ ...tickRequest, member: { kind: "method", name: "other" } });
+  assert.deepEqual(other.matches.map(m => [m.name, m.descriptor]), [["a", "(I)V"]]);
+  for (const [descriptor, name, runtime] of [["(Lmob/Zombie;)V", "b", "(Lz;)V"], ["()Z", "c", "()Z"]]) {
+    const exact = await service.execute({ ...tickRequest, member: { ...tickRequest.member, descriptor } });
+    assert.deepEqual(exact.matches.map(m => [m.name, m.descriptor]), [[name, runtime]]);
+    assert.ok(exact.accessorAdvice?.reasoning.includes(`"${name}"`));
+  }
+});
+
+test("autoRemap finds a method whose name the mappings keep and do not list", async () => {
+  const result = await new VerifyMixinTargetService({
+    ...overrideDeps(),
+    remapSignatureMembers: async (members) => ({ members, failedNames: new Set(["a", "b"]) })
+  }).execute({ ...tickRequest, member: { kind: "method", name: "b" } });
+  assert.deepEqual(result.matches.map(m => [m.name, m.descriptor]), [["b", "(Lz;)V"]]);
+});
+
+test("autoRemap keeps the member translation error on a miss or a failed signature read or remap", async () => {
+  for (const failure of ["miss", "read", "remap"]) {
+    const deps = overrideDeps();
+    const reads: boolean[] = [];
+    const service = new VerifyMixinTargetService({
+      ...deps,
+      getSignature: async input => {
+        reads.push(input.includeInherited);
+        if (failure === "read") throw new Error("unreadable");
+        return deps.getSignature(input);
+      },
+      remapSignatureMembers: async (...args) => {
+        if (failure === "remap") throw new Error("unavailable");
+        return deps.remapSignatureMembers!(...args);
+      }
+    });
+    await assert.rejects(service.execute({ ...tickRequest, member: { ...tickRequest.member, descriptor: "()J" } }), {
+      code: ERROR_CODES.NAMESPACE_MISMATCH,
+      message: 'autoRemap could not translate method "tick" of "mob.Zombie" from yarn to obfuscated.'
+    });
+    assert.deepEqual(reads, failure === "miss" ? [false, true] : [false]);
+  }
+});
+
+test("autoRemap checks a member mapped on another class against the target's own members", async () => {
+  const deps = overrideDeps();
+  const execute = (name: string, overrides: Partial<VerifyMixinTargetDeps> = {}) => new VerifyMixinTargetService({
+    ...deps,
+    findMapping: async ({ kind }) => kind === "class"
+      ? { resolved: true, resolvedSymbol: { name: "z" } }
+      : { resolved: true, resolvedSymbol: { name: "a", owner: "unrelated" } },
+    ...overrides
+  }).execute({ ...tickRequest, member: { kind: "method", name } });
+  // The unrelated class shares the runtime name "a" with two methods of the target.
+  await assert.rejects(execute("foreign"), { code: ERROR_CODES.NAMESPACE_MISMATCH });
+  assert.deepEqual((await execute("other")).matches.map(m => m.descriptor), ["(I)V"]);
+  const unnamed = await execute("tick", { remapSignatureMembers: async () => { throw new Error("unavailable"); } });
+  assert.deepEqual(unnamed.matches.map(m => m.descriptor), ["()V", "(I)V"]);
 });
 
 test("C15: autoRemap surfaces a NAMESPACE_MISMATCH when the owner cannot be translated", async () => {

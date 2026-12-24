@@ -74,3 +74,36 @@ test("validateAccessWidener reports a classTweaker file as an unsupported format
     );
   }
 });
+
+test("a widener suggests declared descriptors for wrong types and names for typos", () => {
+  const className = "example.Target";
+  const member = (name: string, jvmDescriptor: string) => ({
+    name, jvmDescriptor, ownerFqn: className, javaSignature: "", accessFlags: 1, isSynthetic: false
+  });
+  const parsed = parseAccessWidener([
+    "accessWidener v2 named",
+    "accessible method example/Target tick (D)V",
+    "accessible method example/Target <init> ()V",
+    "accessible field example/Target count J",
+    "accessible method example/Target tik ()V",
+    "accessible field example/Target cont I"
+  ].join("\n"));
+  const result = validateParsedAccessWidener(parsed, new Map([[className, {
+    className,
+    constructors: [member("<init>", "(I)V")],
+    methods: [member("tick", "()V"), member("tick", "(I)V")],
+    fields: [member("count", "I")]
+  }]]), [], { includeRuntimeEvidence: true });
+
+  assert.equal(result.valid, false);
+  assert.deepEqual(result.summary, { total: 5, valid: 0, invalid: 5 });
+  assert.ok(result.entries.every(entry => !entry.valid && entry.resolvedInRuntime === false));
+  assert.deepEqual(result.entries.map(entry => entry.suggestions), [["()V", "(I)V"], ["(I)V"], ["I"], ["tick", "tick"], ["count"]]);
+  const [method, ctor, field, typo, fieldTypo] = result.entries;
+  assert.match(method.issue!, /exists in "example.Target" but no overload matches descriptor \(D\)V \(available: \(\)V, \(I\)V\)/);
+  assert.match(ctor.issue!, /<init>.*no overload matches descriptor \(\)V/);
+  assert.match(field.issue!, /Field "count".*example.Target.*descriptor.*J.*I/);
+  assert.doesNotMatch(field.issue!, /overload|not found/);
+  assert.equal(typo.issue, 'Method "tik" not found in class "example.Target".');
+  assert.equal(fieldTypo.issue, 'Field "cont" not found in class "example.Target".');
+});

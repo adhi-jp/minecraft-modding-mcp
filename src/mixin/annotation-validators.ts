@@ -2,6 +2,7 @@ import type { ParsedAccessor, ParsedInjection, ParsedShadow } from "../mixin-par
 import type {
   IssueConfidence,
   MappingHealthReport,
+  MissingMixinMember,
   ResolutionPath,
   ResolvedMember,
   ResolvedTargetMembers,
@@ -55,6 +56,36 @@ function notFoundDegradation(
   };
 }
 
+// Keep the parsed selector alongside the error so a later hierarchy lookup need not
+// reconstruct it from the displayed target (which can include prefixes or quantifiers).
+function reportMissingMember(
+  issues: ValidationIssue[],
+  missing: MissingMixinMember[] | undefined,
+  targetName: string,
+  names: string[],
+  descriptor: string | undefined,
+  issue: ValidationIssue
+): void {
+  issues.push(issue);
+  if (issue.severity === "error" && names.some((name) => name && name !== "<init>" && name !== "<clinit>")) {
+    missing?.push({ issue, targetName, names, descriptor });
+  }
+}
+
+export function explainInheritedMember(miss: MissingMixinMember, name: string, owner: string): void {
+  const { issue, descriptor, targetName } = miss;
+  const field = issue.kind === "field-not-found";
+  const member = `${field ? "field" : "method"} "${name}${descriptor ?? ""}"`;
+  if (issue.annotation === "@Shadow") {
+    issue.message = `Target class "${targetName}" does not declare ${member}. "${owner}" declares it. ` +
+      `Shadow it in a mixin targeting "${owner}" or use the inherited member through a superclass of the mixin.`;
+  } else {
+    const detail = issue.kind === "descriptor-mismatch" ? `${issue.message} ` : "";
+    issue.message = `${detail}Target class "${targetName}" inherits ${member} from "${owner}". ` +
+      `The mixin must target "${owner}", which declares it.`;
+  }
+}
+
 export function validateInjection(
   inj: ParsedInjection,
   targetMembers: Map<string, ResolvedTargetMembers>,
@@ -65,7 +96,8 @@ export function validateInjection(
   confidenceReason?: string,
   remapFailedMembers?: Map<string, Set<string>>,
   signatureFailedTargets?: Set<string>,
-  healthReport?: MappingHealthReport
+  healthReport?: MappingHealthReport,
+  missing?: MissingMixinMember[]
 ): void {
   for (const targetName of targetNames) {
     const members = targetMembers.get(targetName);
@@ -154,7 +186,7 @@ export function validateInjection(
         healthReport
       );
 
-      issues.push({
+      reportMissingMember(issues, missing, targetName, [methodName], descriptor, {
         severity: memberDegraded ? "warning" : "error",
         kind: "method-not-found",
         annotation: `@${inj.annotation}`,
@@ -203,7 +235,7 @@ export function validateInjection(
         const available = anyName
           ? []
           : [...new Set(sameNameMembers.map((member) => member.jvmDescriptor))];
-        issues.push({
+        reportMissingMember(issues, missing, targetName, anyName ? [] : [methodName], refDescriptor, {
           severity: mappingDegraded ? "warning" : "error",
           kind: "descriptor-mismatch",
           annotation: `@${inj.annotation}`,
@@ -272,7 +304,8 @@ export function validateShadow(
   confidenceReason?: string,
   remapFailedMembers?: Map<string, Set<string>>,
   signatureFailedTargets?: Set<string>,
-  healthReport?: MappingHealthReport
+  healthReport?: MappingHealthReport,
+  missing?: MissingMixinMember[]
 ): void {
   // A @Shadow method declared as `<prefix>name` refers to `name` in the target; a
   // @Shadow field's targetName is its declared name unchanged, since fields are not
@@ -302,7 +335,7 @@ export function validateShadow(
         healthReport
       );
       const suggestions = suggestSimilar(effectiveName, memberNames);
-      issues.push({
+      reportMissingMember(issues, missing, targetName, candidateNames, undefined, {
         severity: memberDegraded ? "warning" : "error",
         kind: isField ? "field-not-found" : "method-not-found",
         annotation: "@Shadow",
@@ -332,7 +365,8 @@ export function validateAccessor(
   confidenceReason?: string,
   remapFailedMembers?: Map<string, Set<string>>,
   signatureFailedTargets?: Set<string>,
-  healthReport?: MappingHealthReport
+  healthReport?: MappingHealthReport,
+  missing?: MissingMixinMember[]
 ): void {
   for (const targetName of targetNames) {
     const members = targetMembers.get(targetName);
@@ -357,7 +391,7 @@ export function validateAccessor(
       const inferenceHint = accessor.targetName !== accessor.name
         ? ` (inferred "${accessor.targetName}" from "${accessor.name}" via prefix removal)`
         : "";
-      issues.push({
+      reportMissingMember(issues, missing, targetName, [accessor.targetName], undefined, {
         severity: memberDegraded ? "warning" : "error",
         kind: accessor.annotation === "Invoker" ? "method-not-found" : "field-not-found",
         annotation: `@${accessor.annotation}`,

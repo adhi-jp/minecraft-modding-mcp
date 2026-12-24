@@ -17,6 +17,7 @@ import {
   validateParsedMixin
 } from "../mixin-validator.js";
 import { selectNestedMixin } from "../mixin-parser.js";
+import type { MissingMixinMember } from "../mixin/types.js";
 import { isSkippedForOutsideTarget } from "../mixin/parsed-validator.js";
 import { normalizePathForHost } from "../path-converter.js";
 import type { SourceService } from "../source-service.js";
@@ -32,6 +33,7 @@ import type { ArtifactScope, MappingSourcePriority } from "../types.js";
 import type { FindMappingOutput as MappingFindMappingOutput } from "../mapping-service.js";
 import { reportedNamespace } from "../mapping-pipeline-service.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
+import type { SymbolHierarchyCache } from "./lifecycle/inherited-symbol.js";
 import {
   type MixinPipelineSeed,
   type MutableMixinPipelineContext,
@@ -41,7 +43,7 @@ import {
 import { runResolveStage } from "./validate-mixin/pipeline/resolve.js";
 import { runMappingHealthStage } from "./validate-mixin/pipeline/mapping-health.js";
 import { runParseStage } from "./validate-mixin/pipeline/parse.js";
-import { runTargetLookupStage } from "./validate-mixin/pipeline/target-lookup.js";
+import { explainInheritedMembers, runTargetLookupStage } from "./validate-mixin/pipeline/target-lookup.js";
 import {
   PROJECT_TREE_GLOB_OPTIONS,
   checkContainedProjectFile,
@@ -50,6 +52,11 @@ import {
   readContainedProjectFile
 } from "./shared-utils.js";
 /* remapSignatureMembers reached via svc.remapSignatureMembers so tests can monkey-patch */
+
+function createMixinCaches() {
+  const hierarchy: SymbolHierarchyCache = new Map();
+  return { classMappings: new Map<string, Promise<MappingFindMappingOutput>>(), hierarchy };
+}
 
 export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "version"> & {
   version: string;
@@ -64,9 +71,7 @@ export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "versi
    * down (`["Outer"]` for a config entry `Outer`, `["Outer", "Inner"]` for `Outer$Inner`).
    */
   nestedClassPath?: string[];
-  batchCaches?: {
-    classMappings: Map<string, Promise<MappingFindMappingOutput>>;
-  };
+  batchCaches?: ReturnType<typeof createMixinCaches>;
   retryState?: {
     attempted: boolean;
     initialSourcePriority: MappingSourcePriority;
@@ -519,7 +524,7 @@ export async function validateMixinSingle(svc: SourceService, input: ValidateMix
     }
 
     return await runValidateMixinPipeline(svc, {
-      input,
+      input: input.batchCaches ? input : { ...input, batchCaches: createMixinCaches() },
       version,
       source,
       requestedScope,
@@ -616,6 +621,7 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     resolutionTrace: ctx.resolutionTrace && ctx.resolutionTrace.length > 0 ? ctx.resolutionTrace : undefined
   };
 
+  const missing: MissingMixinMember[] = [];
   const baseResult = validateParsedMixin(
     ctx.parsed, ctx.targetMembers, ctx.warnings, provenance, confidence, ctx.mappingFailedTargets, input.explain,
     ctx.remapFailedMembers, ctx.signatureFailedTargets,
@@ -623,7 +629,8 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     input.warningMode,
     ctx.healthReport,
     ctx.symbolExistsButSignatureFailed.size > 0 ? ctx.symbolExistsButSignatureFailed : undefined,
-    ctx.skippedForValidator.size > 0 ? ctx.skippedForValidator : undefined
+    ctx.skippedForValidator.size > 0 ? ctx.skippedForValidator : undefined,
+    missing
   );
   if (ctx.targetOutcomes.length > 0) {
     // A target looked up and definitely not found completed its lookup ("ok"); the reason says
@@ -805,6 +812,7 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     }
   }
 
+  await explainInheritedMembers(svc, ctx, missing);
   return result;
 }
 
@@ -1108,9 +1116,7 @@ async function validateMixinMany(
   const results: ValidateMixinBatchResult[] = [];
   const batchWarningMode = input.warningMode ?? "aggregated";
   const { input: _discardedInput, ...sharedInput } = input;
-  const batchCaches = {
-    classMappings: new Map<string, Promise<MappingFindMappingOutput>>()
-  };
+  const batchCaches = createMixinCaches();
   const stageEmitter = extras.stageEmitter ?? NOOP_STAGE_EMITTER;
   const sourceProjectRoot = mode === "paths" ? undefined : input.projectPath;
 

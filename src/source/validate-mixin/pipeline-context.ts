@@ -75,7 +75,7 @@ export interface MutableMixinPipelineContext {
   targetOutcomes: MixinTargetOutcome[];
   degradedReason?: "stage-budget" | "stage-budget-pre-target";
   deferredTargetClasses: Set<string>;
-  targetMembers: Map<string, ResolvedTargetMembers>;
+  targetMembers: Map<string, ResolvedTargetMembers & { runtimeName: string }>;
   mappingFailedTargets: Set<string>;
   remapFailedMembers: Map<string, Set<string>>;
   wholeRemapFailedTargets: Set<string>;

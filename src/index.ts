@@ -336,6 +336,7 @@ const validateProjectService = new ValidateProjectService({
 });
 const manageCacheService = new ManageCacheService({ registry: cacheRegistry });
 const verifyMixinTargetService = new VerifyMixinTargetService({
+  remapSignatureMembers: (...args) => sourceService.remapSignatureMembers(...args),
   resolveArtifact: async (input) => {
     const output = await sourceService.resolveArtifact({
       target: input.target,

@@ -170,7 +170,10 @@ before(async () => {
     clientJars.set(version, readFileSync(path));
   }
   mkdirSync(join(root, "lib"), { recursive: true });
-  await createJar(LIBRARY_JAR, { "a/b/C.class": buildClassFile(CLASS_C) });
+  await createJar(LIBRARY_JAR, {
+    "a/b/C.class": buildClassFile(CLASS_C),
+    "a/b/Child.class": buildClassFile({ internalName: "a/b/Child", superInternalName: "a/b/C" })
+  });
   await createJar(join(root, "lib", "library-sources.jar"), {
     "a/b/C.java": "package a.b;\npublic class C { private int d; public void m() {} private void m(int x) {} public void e(int x) {} }\n"
   });
@@ -1099,4 +1102,29 @@ test("catalogServiceText rewrites the access and mixin target sentences that nam
   }
   const other = "Retry with mapping=obfuscated to use the runtime obfuscated namespace.";
   assert.equal(catalogServiceText(other), other, "any other sentence is kept as written");
+});
+
+test("access-validate lists the correct widener descriptors in invalid entries and line errors", async () => {
+  const content = "accessWidener v2 official\naccessible method a/b/C m (J)V\naccessible field a/b/C d J\n";
+  const reply = await catalog("access-validate", {
+    format: "access-widener", version: OBF_VERSION, mapping: "obfuscated", content
+  });
+  const { status, entries, errors } = reply.envelope.result!.validation;
+  assert.equal(status, "invalid");
+  assert.deepEqual(entries[0].suggestions, ["()V", "(I)V"]);
+  assert.deepEqual(entries[1].suggestions, ["I"]);
+  assert.match(errors[0], /line 2: Method "m".*no overload matches descriptor/);
+  assert.match(errors[1], /line 3: Field "d".*descriptor.*J.*I/);
+});
+
+test("mixin-verify-target points to the declaring class without giving advice for a miss", async () => {
+  const reply = await catalog("mixin-verify-target", {
+    target: { kind: "jar", jarPath: LIBRARY_JAR }, className: "a.b.Child", mapping: "obfuscated",
+    kind: "method", memberName: "m", descriptor: "()V"
+  });
+  const { verdict } = reply.envelope.result!;
+  assert.equal(verdict.status, "not_found");
+  assert.deepEqual(verdict.matches, []);
+  assert.equal(verdict.advice, undefined);
+  assert.match(verdict.candidates[0]?.reason ?? "", /inherited.*a\.b\.C.*target/i);
 });

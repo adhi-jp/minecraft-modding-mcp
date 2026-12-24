@@ -2,6 +2,8 @@ import { buildSuggestedCall } from "../build-suggested-call.js";
 import { createError, ERROR_CODES, isAppError } from "../errors.js";
 import type { GetSignatureOutput, SignatureMember } from "../minecraft-explorer-service.js";
 import { suggestSimilar } from "../mixin-validator.js";
+import { isInheritedMember } from "../mixin/helpers.js";
+import type { SourceService } from "../source-service.js";
 import { reportedResolveNamespace } from "../source/artifact-resolver.js";
 import type {
   ArtifactProvenance,
@@ -96,6 +98,7 @@ export type VerifyMixinTargetDeps = {
     includeSynthetic: boolean;
     includeInherited: boolean;
   }) => Promise<Pick<GetSignatureOutput, "classAccessFlags" | "constructors" | "methods" | "fields" | "warnings">>;
+  remapSignatureMembers?: SourceService["remapSignatureMembers"];
   /**
    * Optional mapping translator used by autoRemap to convert owner/member names
    * from the request namespace into the artifact namespace. When absent,
@@ -114,6 +117,17 @@ export type VerifyMixinTargetDeps = {
     resolvedSymbol?: { name: string; owner?: string; descriptor?: string };
   }>;
 };
+
+type Signature = Awaited<ReturnType<VerifyMixinTargetDeps["getSignature"]>>;
+type JarTranslation = {
+  signature: Signature;
+  declared: SignatureMember[];
+  inherited?: SignatureMember;
+};
+
+function membersOf(signature: Signature, kind: "method" | "field"): SignatureMember[] {
+  return kind === "method" ? [...signature.constructors, ...signature.methods] : signature.fields;
+}
 
 const ACCESSOR_NAME_RE = /^(get|set|is)([A-Z]\w*)$/;
 const INVOKER_NAME_RE = /^(invoke|call)([A-Z]\w*)$/;
@@ -312,12 +326,14 @@ export class VerifyMixinTargetService {
       strictVersion: input.strictVersion
     });
     const warnings: string[] = [...(resolved.warnings ?? [])];
+    let translation: JarTranslation | undefined;
     if (input.mapping && input.mapping !== resolved.mappingApplied) {
       if (input.autoRemap) {
         const remapped = await this.applyAutoRemap(input, resolved, owner, member, warnings);
         owner = remapped.owner;
         member = remapped.member;
         memberName = member.name;
+        translation = remapped.translation;
       } else {
         throw createError({
           code: ERROR_CODES.NAMESPACE_MISMATCH,
@@ -364,15 +380,15 @@ export class VerifyMixinTargetService {
         }
       });
     }
-    let signature: Awaited<ReturnType<VerifyMixinTargetDeps["getSignature"]>>;
+    const lookup = {
+      fqn: owner,
+      jarPath: resolved.binaryJarPath,
+      access: "all",
+      includeSynthetic: true
+    } as const;
+    let signature: Signature;
     try {
-      signature = await this.deps.getSignature({
-        fqn: owner,
-        jarPath: resolved.binaryJarPath,
-        access: "all",
-        includeSynthetic: true,
-        includeInherited: false
-      });
+      signature = translation?.signature ?? await this.deps.getSignature({ ...lookup, includeInherited: false });
     } catch (error) {
       if (isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND) {
         throw createError({
@@ -397,13 +413,10 @@ export class VerifyMixinTargetService {
     }
     warnings.push(...(signature.warnings ?? []));
 
-    const memberPool: SignatureMember[] =
-      member.kind === "method"
-        ? [...signature.constructors, ...signature.methods]
-        : [...signature.fields];
+    const memberPool = membersOf(signature, member.kind);
     const nonSyntheticPool = memberPool.filter((m) => !m.isSynthetic);
     const allMemberNames = nonSyntheticPool.map((m) => m.name);
-    const allNameHits = memberPool.filter((m) => m.name === memberName);
+    const allNameHits = translation?.declared ?? memberPool.filter((m) => m.name === memberName);
     // Synthetic members (lambda bodies, bridges, $VALUES, this$0) answer a lookup
     // only when the name is not also carried by a regular member, so a bridge
     // sharing a name never turns an unambiguous lookup into an ambiguous one.
@@ -412,7 +425,7 @@ export class VerifyMixinTargetService {
     let matches: VerifyMixinTargetMatch[];
     let candidates: VerifyMixinTargetCandidate[] = [];
     if (member.descriptor) {
-      const descriptorHits = allNameHits.filter((m) => m.jvmDescriptor === member.descriptor);
+      const descriptorHits = translation?.declared ?? allNameHits.filter((m) => m.jvmDescriptor === member.descriptor);
       if (descriptorHits.length > 0) {
         matches = descriptorHits.map((m) => buildMatch(m, member.kind));
       } else {
@@ -441,6 +454,28 @@ export class VerifyMixinTargetService {
     }
 
     const exists = matches.length > 0;
+    if (!exists && memberName !== "<init>" && memberName !== "<clinit>") {
+      try {
+        let inherited = translation?.inherited;
+        if (!inherited) {
+          const hierarchy = await this.deps.getSignature({ ...lookup, includeInherited: true });
+          const pool = member.kind === "method" ? hierarchy.methods : hierarchy.fields;
+          inherited = pool.find((m) =>
+            m.name === memberName && (!member.descriptor || m.jvmDescriptor === member.descriptor) &&
+            isInheritedMember(m, owner)
+          );
+        }
+        if (inherited) {
+          candidates.unshift({
+            name: inherited.name,
+            descriptor: inherited.jvmDescriptor,
+            reason: `Inherited from "${inherited.ownerFqn}". Target "${inherited.ownerFqn}", which declares this ${member.kind}.`
+          });
+        }
+      } catch {
+        // The declared signature already establishes the verdict.
+      }
+    }
     let accessorAdvice: AccessorAdvice | undefined;
     if (matches.length === 1) {
       accessorAdvice = inferAnnotation(member, matches[0]!, input.mixinMemberName);
@@ -467,6 +502,38 @@ export class VerifyMixinTargetService {
     };
   }
 
+  private async translateFromJar(
+    input: VerifyMixinTargetInput,
+    owner: string,
+    jarPath: string,
+    version: string,
+    mapping: SourceMapping
+  ): Promise<JarTranslation | undefined> {
+    const remapSignatureMembers = this.deps.remapSignatureMembers!;
+    const { member } = input;
+    const lookup = { fqn: owner, jarPath, access: "all", includeSynthetic: true } as const;
+    const matching = async (pool: SignatureMember[]) => {
+      const { members } = await remapSignatureMembers(
+        pool, member.kind, version, mapping, input.mapping!, input.sourcePriority, [],
+        input.projectPath, input.gradleUserHome, jarPath
+      );
+      // Remapping preserves order. Keep the runtime members, since distinct runtime
+      // names can map to one name and unrelated methods can share a runtime name.
+      return pool.filter((_, i) => {
+        const named = members[i]!;
+        return named.name === member.name && (!member.descriptor || named.jvmDescriptor === member.descriptor);
+      });
+    };
+    const signature = await this.deps.getSignature({ ...lookup, includeInherited: false });
+    const declared = await matching(membersOf(signature, member.kind));
+    if (declared.length) return { signature, declared };
+
+    const hierarchy = await this.deps.getSignature({ ...lookup, includeInherited: true });
+    const pool = membersOf(hierarchy, member.kind).filter(m => isInheritedMember(m, owner));
+    const [inherited] = await matching(pool);
+    return inherited ? { signature, declared, inherited } : undefined;
+  }
+
   /**
    * Translate owner + member from the request namespace into the artifact
    * namespace via find-mapping, so a caller looking at yarn/intermediary
@@ -475,11 +542,11 @@ export class VerifyMixinTargetService {
    */
   private async applyAutoRemap(
     input: VerifyMixinTargetInput,
-    resolved: { mappingApplied: SourceMapping; artifactId: string; version?: string },
+    resolved: { mappingApplied: SourceMapping; artifactId: string; version?: string; binaryJarPath?: string },
     owner: string,
     member: VerifyMixinTargetInput["member"],
     warnings: string[]
-  ): Promise<{ owner: string; member: VerifyMixinTargetInput["member"] }> {
+  ): Promise<{ owner: string; member: VerifyMixinTargetInput["member"]; translation?: JarTranslation }> {
     const sourceMapping = input.mapping!;
     const targetMapping = resolved.mappingApplied;
     const mismatchDetails = {
@@ -535,7 +602,22 @@ export class VerifyMixinTargetService {
       sourceMapping,
       targetMapping
     });
-    if (!memberResult.resolved || !memberResult.resolvedSymbol) {
+    let symbol = memberResult.resolved ? memberResult.resolvedSymbol : undefined;
+    let translation: JarTranslation | undefined;
+    // The lookup can answer with a member of another class: the first declaration
+    // of an override, or an unrelated method. Only the target's own jar tells them apart.
+    const elsewhere = symbol?.owner !== undefined && symbol.owner !== translatedOwner;
+    if ((!symbol || elsewhere) && resolved.binaryJarPath && this.deps.remapSignatureMembers) {
+      try {
+        translation = await this.translateFromJar(input, translatedOwner, resolved.binaryJarPath, version, targetMapping);
+        const hit = translation &&
+          (translation.declared.find(m => !m.isSynthetic) ?? translation.declared[0] ?? translation.inherited!);
+        symbol = hit && { name: hit.name, descriptor: member.descriptor ? hit.jvmDescriptor : undefined };
+      } catch {
+        // Without readable members the answer of the mappings stands.
+      }
+    }
+    if (!symbol) {
       throw createError({
         code: ERROR_CODES.NAMESPACE_MISMATCH,
         message: `autoRemap could not translate ${member.kind} "${member.name}" of "${owner}" from ${sourceMapping} to ${targetMapping}.`,
@@ -546,22 +628,20 @@ export class VerifyMixinTargetService {
     // the request descriptor: it is still in the source namespace and would
     // never match the artifact's jvmDescriptor, turning a real member into a
     // false exists=false. When no descriptor could be translated, match by name.
-    const translatedDescriptor = memberResult.resolvedSymbol.descriptor;
+    const translatedDescriptor = symbol.descriptor;
     if (member.descriptor && !translatedDescriptor) {
       warnings.push(
         `autoRemap could not translate the descriptor for ${member.kind} "${member.name}" into ${targetMapping}; matching by name only.`
       );
     }
-    const translatedMember = (
-      member.kind === "method"
-        ? { kind: "method", name: memberResult.resolvedSymbol.name, ...(translatedDescriptor ? { descriptor: translatedDescriptor } : {}) }
-        : { kind: "field", name: memberResult.resolvedSymbol.name, ...(translatedDescriptor ? { descriptor: translatedDescriptor } : {}) }
-    ) as VerifyMixinTargetInput["member"];
+    const translatedMember = {
+      kind: member.kind, name: symbol.name, ...(translatedDescriptor ? { descriptor: translatedDescriptor } : {})
+    };
 
     warnings.push(
       `autoRemap translated the target from ${sourceMapping} to ${targetMapping} (artifact namespace): `
       + `${owner}#${member.name} -> ${translatedOwner}#${translatedMember.name}.`
     );
-    return { owner: translatedOwner, member: translatedMember };
+    return { owner: translatedOwner, member: translatedMember, translation };
   }
 }

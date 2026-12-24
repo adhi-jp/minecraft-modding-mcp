@@ -6,6 +6,7 @@ import type {
   IssueCategory,
   IssueConfidence,
   MappingHealthReport,
+  MissingMixinMember,
   MixinValidationProvenance,
   MixinValidationResult,
   ResolvedMember,
@@ -81,7 +82,8 @@ export function validateParsedMixin(
   warningMode?: "full" | "aggregated",
   healthReport?: MappingHealthReport,
   symbolExistsButSignatureFailed?: Set<string>,
-  deferredBudgetTargets?: Set<string>
+  deferredBudgetTargets?: Set<string>,
+  missing?: MissingMixinMember[]
 ): MixinValidationResult {
   const issues: ValidationIssue[] = [];
   const targetNames = parsed.targets.map((t) => t.className);
@@ -209,15 +211,15 @@ export function validateParsedMixin(
   const resolvedTargetNames = targetNames.filter((t) => targetMembers.has(t));
 
   for (const inj of parsed.injections) {
-    validateInjection(inj, targetMembers, targetsOf(inj, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport);
+    validateInjection(inj, targetMembers, targetsOf(inj, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport, missing);
   }
 
   for (const shadow of parsed.shadows) {
-    validateShadow(shadow, targetMembers, targetsOf(shadow, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport);
+    validateShadow(shadow, targetMembers, targetsOf(shadow, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport, missing);
   }
 
   for (const accessor of parsed.accessors) {
-    validateAccessor(accessor, targetMembers, targetsOf(accessor, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport);
+    validateAccessor(accessor, targetMembers, targetsOf(accessor, resolvedTargetNames), issues, resolvedMembers, confidence, confidenceReason, remapFailedMembers, signatureFailedTargets, healthReport, missing);
   }
 
   // Add parse warnings — escalate @Accessor/@Invoker/@Shadow parse failures, and injectors
