@@ -925,3 +925,66 @@ test("every mod tool validates its examples and rejects unknown, misspelled and 
   const padded = await catalog("mod-search", { jarPath: sourcesJar, query: ` ${"x".repeat(200)} ` });
   assert.equal(padded.isError, false, "the 200-character limit applies to the trimmed query");
 });
+
+test("mod-inspect names other metadata once and reports pooled dependencies and additional mod ids", async () => {
+  const jarPath = join(root, "multi.jar");
+  const toml = [
+    '[[mods]]', 'modId="first"', '[[mods]]', 'modId="second"', '[[mods]]', 'modId="third"',
+    '[[dependencies.first]]', 'modId="a"', '[[dependencies.second]]', 'modId="b"'
+  ].join("\n");
+  const files = { "META-INF/neoforge.mods.toml": toml, "META-INF/mods.toml": toml, "mcmod.info": "[]" };
+  await createJar(jarPath, files);
+  const { envelope } = await catalog("mod-inspect", { jarPath });
+  assert.equal(envelope.result!.mod.modId, "first");
+  assert.deepEqual(envelope.result!.mod.dependencies.map((dep: { modId: string }) => dep.modId), ["a", "b"]);
+  assert.deepEqual(envelope.meta.warnings?.map((w) => w.code), ["additional-metadata", "additional-mods"]);
+  assert.deepEqual(envelope.meta.warnings?.map((w) => w.severity), ["info", "info"]);
+  assert.match(envelope.meta.warnings![0]!.message, /META-INF\/mods.toml.*mcmod.info/);
+  assert.match(envelope.meta.warnings![1]!.message, /second.*third.*dependencies.*pooled/i);
+  await createJar(jarPath, { ...files, "quilt.mod.json": "{}", "fabric.mod.json": '{"id":"chosen"}' });
+  const fabric = (await catalog("mod-inspect", { jarPath })).envelope;
+  assert.equal(fabric.result!.mod.modId, "chosen");
+  assert.equal(fabric.meta.warnings?.length, 1);
+  assert.match(fabric.meta.warnings![0]!.message, /quilt.mod.json.*neoforge.mods.toml.*META-INF\/mods.toml.*mcmod.info/);
+});
+
+test("mod-remap preview keeps the Minecraft version and the same partial metadata warning as mod-inspect", async () => {
+  const jarPath = join(root, "partial-metadata.jar");
+  await createJar(jarPath, {
+    "fabric.mod.json": JSON.stringify({
+      id: "demo", version: "1", depends: { minecraft: "~1.21.1", foo: false }, jars: [{}]
+    })
+  });
+  const inspect = (await catalog("mod-inspect", { jarPath })).envelope;
+  const preview = (await catalog("mod-remap", { jarPath, toMapping: "mojang" })).envelope;
+  assert.equal(preview.result!.remap.version, "1.21.1");
+  assert.equal(preview.result!.remap.modId, "demo");
+  assert.deepEqual(preview.meta.warnings, inspect.meta.warnings);
+  assert.deepEqual(inspect.meta.warnings?.map((w) => [w.code, w.severity]), [["metadata-invalid", "warning"]]);
+  assert.match(inspect.meta.warnings![0]!.message, /^Ignored in "fabric\.mod\.json": depends\.foo .*jars\.0 /);
+  assert.equal("warnings" in inspect.result!.mod, false);
+});
+
+test("mod-remap preview explains an invalid id before requesting a version", async () => {
+  const jarPath = join(root, "bad-metadata.jar");
+  await createJar(jarPath, { "fabric.mod.json": '{"id":12}' });
+  const inspect = (await catalog("mod-inspect", { jarPath })).envelope;
+  assert.deepEqual(inspect.meta.warnings?.map((w) => w.code), ["metadata-invalid"]);
+  assert.equal(inspect.meta.warnings![0]!.severity, "warning");
+  assert.equal("warnings" in inspect.result!.mod, false);
+  const { envelope } = await catalog("mod-remap", { jarPath, toMapping: "mojang" });
+  assert.deepEqual(envelope.meta.warnings?.map((w) => w.code), ["metadata-invalid", "version-unresolved"]);
+  assert.match(envelope.meta.warnings![0]!.message, /fabric.mod.json.*id.*string/i);
+  assert.doesNotMatch(envelope.meta.warnings![1]!.message, /names no Minecraft version/);
+  assert.equal(envelope.meta.nextActions![0]!.template, true);
+});
+
+test("mod-remap preview never selects a Minecraft version from a Fabric conflict or break", async () => {
+  const jarPath = join(root, "conflict.jar");
+  for (const key of ["conflicts", "breaks"]) {
+    await createJar(jarPath, { "fabric.mod.json": JSON.stringify({ id: "demo", [key]: { minecraft: "1.21.3" } }) });
+    const { envelope } = await catalog("mod-remap", { jarPath, toMapping: "mojang" });
+    assert.equal(envelope.result!.remap.version, undefined);
+    assert.equal(envelope.meta.warnings?.[0]?.code, "version-unresolved");
+  }
+});

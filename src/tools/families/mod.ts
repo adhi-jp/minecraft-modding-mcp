@@ -4,7 +4,7 @@ import { isAbsolute, sep } from "node:path";
 import { z } from "zod";
 
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
-import { analyzeModJar, type ModLoader } from "../../mod-analyzer.js";
+import { analyzeModJarWithWarnings, type MetadataWarning, type ModLoader } from "../../mod-analyzer.js";
 import { extractMinecraftVersion, remapModJar, resolveOutputJarPath } from "../../mod-remap-service.js";
 import { normalizePathForHost } from "../../path-converter.js";
 import { defined } from "../items.js";
@@ -38,13 +38,10 @@ export function classNameOfEntry(entry: string): string {
   return entry.replace(/\.class$/, "").replaceAll("/", ".");
 }
 
-/**
- * The analyzer's warnings, each about a metadata entry it refused to read
- * because it exceeds the size limit; the reply's other fields lack what that
- * entry declares.
- */
-function metadataWarnings(warnings: readonly string[] | undefined): CatalogWarning[] {
-  return (warnings ?? []).map((message) => ({ code: "metadata-too-large", severity: "warning", message }));
+function metadataWarnings(warnings: MetadataWarning[]): CatalogWarning[] {
+  return warnings.map(({ code, message }) => ({
+    code, message, severity: code === "additional-metadata" || code === "additional-mods" ? "info" : "warning"
+  }));
 }
 
 export const modInspectSpec: CatalogToolSpec<ModInspectInput> = {
@@ -60,7 +57,7 @@ export const modInspectSpec: CatalogToolSpec<ModInspectInput> = {
   statuses: ["ok"],
   primaryKey: "mod",
   handler: async (input) => {
-    const { classes, warnings, ...analysis } = await analyzeModJar(input.jarPath, {
+    const { analysis: { classes, ...analysis }, warnings } = await analyzeModJarWithWarnings(input.jarPath, {
       includeClasses: input.withClasses
     });
     return {
@@ -253,7 +250,7 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
       });
     }
 
-    const analysis = await analyzeModJar(jarPath);
+    const { analysis, warnings: notices } = await analyzeModJarWithWarnings(jarPath);
     assertRemappableLoader(analysis.loader, jarPath);
     const version = input.version ?? extractMinecraftVersion(analysis.dependencies);
     const outputJar = absoluteFromServerDirectory(
@@ -276,7 +273,7 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
 
     if (!input.apply) {
       const outputExists = existsSync(outputJar);
-      const warnings: CatalogWarning[] = metadataWarnings(analysis.warnings);
+      const warnings: CatalogWarning[] = metadataWarnings(notices);
       const params = {
         jarPath: input.jarPath,
         toMapping: input.toMapping,
@@ -291,7 +288,7 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
         warnings.push({
           code: "version-unresolved",
           severity: "warning",
-          message: "The mod's metadata names no Minecraft version; apply needs version."
+          message: "Could not determine the Minecraft version from metadata. Provide version to apply."
         });
         nextActions.push({
           tool: "mod-remap",
@@ -324,7 +321,7 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
     }
 
     if (version === undefined) {
-      throw invalidField("version", "The mod's metadata names no Minecraft version; pass version.");
+      throw invalidField("version", "Could not determine the Minecraft version from metadata. Pass version.");
     }
     let output: Awaited<ReturnType<typeof remapModJar>>;
     try {
@@ -354,7 +351,7 @@ export const modRemapSpec: CatalogToolSpec<ModRemapInput> = {
           ...(output.warnings.includes(CACHE_HIT_NOTICE) ? { fromCache: true } : {})
         }
       },
-      warnings: [...metadataWarnings(analysis.warnings), ...output.warnings]
+      warnings: [...metadataWarnings(notices), ...output.warnings]
     };
   }
 };

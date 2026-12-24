@@ -598,3 +598,304 @@ test("analyzeModJar reads metadata exactly at the limit and adds no warning", as
   assert.equal(result.modId, "at-limit");
   assert.equal("warnings" in result, false);
 });
+
+test("NeoForge dependency types override mandatory and retain conflict and unknown words", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-types-")), "neo.jar");
+  const types = ["optional", "required", "incompatible", "discouraged", "future"];
+  await createJar(path, {
+    "META-INF/neoforge.mods.toml": [
+      '[[mods]]', 'modId="example"',
+      ...types.map((type) => `[[dependencies.example]]\nmodId="${type}"\ntype="${type}"\nmandatory=${type === "optional"}`),
+      '[[dependencies.example]]', 'modId="default"',
+      '[[dependencies.example]]', 'modId="legacy"', 'mandatory=false'
+    ].join("\n")
+  });
+  const result = await analyzeModJar(path);
+  assert.deepEqual(result.dependencies?.map(({ versionRange: _, ...dep }) => dep), [
+    { modId: "optional", kind: "optional" },
+    { modId: "required", kind: "required" },
+    { modId: "incompatible", kind: "conflicts", declaredType: "incompatible" },
+    { modId: "discouraged", kind: "conflicts", declaredType: "discouraged" },
+    { modId: "future", kind: "required", declaredType: "future" },
+    { modId: "default", kind: "required" },
+    { modId: "legacy", kind: "optional" }
+  ]);
+});
+
+async function inspectMetadata(file: string, content: unknown, entries: Record<string, string> = {}) {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-metadata-")), "demo.jar");
+  await createJar(path, { [file]: typeof content === "string" ? content : JSON.stringify(content), ...entries });
+  return analyzeModJar(path);
+}
+
+test("Quilt single string and object entrypoints each give one class", async () => {
+  const result = await inspectMetadata("quilt.mod.json", {
+    quilt_loader: { id: "demo", entrypoints: { init: "demo.Init", client: { value: "demo.Client" } } }
+  });
+  assert.equal(result.modId, "demo");
+  assert.deepEqual(result.entrypoints, { init: ["demo.Init"], client: ["demo.Client"] });
+  assert.equal(result.warnings, undefined);
+});
+
+test("Quilt access_widener lists give the first file", async () => {
+  const result = await inspectMetadata("quilt.mod.json", {
+    quilt_loader: { id: "demo" }, access_widener: ["one.aw", "two.aw"]
+  });
+  assert.equal(result.modId, "demo");
+  assert.equal(result.accessWidener, "one.aw");
+  assert.equal(result.warnings, undefined);
+});
+
+test("Quilt any and all version ranges join alternatives and constraints", async () => {
+  const result = await inspectMetadata("quilt.mod.json", {
+    quilt_loader: {
+      id: "demo", depends: [{ id: "lib", versions: { any: ["1.0", "2.0"] } }],
+      breaks: [{ id: "old", versions: { all: [">=1", "<2"] } }]
+    }
+  });
+  assert.deepEqual(result.dependencies, [
+    { modId: "lib", versionRange: "1.0 || 2.0", kind: "required" },
+    { modId: "old", versionRange: ">=1 <2", kind: "conflicts", declaredType: "breaks" }
+  ]);
+  assert.equal(result.warnings, undefined);
+});
+
+test("Quilt skips nested ranges and unusable ids but keeps usable dependency fields", async () => {
+  const result = await inspectMetadata("quilt.mod.json", {
+    quilt_loader: { depends: [
+      { versions: "*" }, { id: " " },
+      { id: "lib", versions: { any: ["1", { all: ["2"] }, "3"] }, optional: true },
+      { id: "other", versions: 42 }
+    ] }
+  });
+  assert.deepEqual(result.dependencies, [
+    { modId: "lib", versionRange: "1 || 3", kind: "optional" },
+    { modId: "other", kind: "required" }
+  ]);
+  assert.equal(result.warnings?.length, 1);
+  assert.match(result.warnings[0], /depends\.0.*depends\.1.*depends\.2\.versions\.any\.1.*depends\.3\.versions/);
+});
+
+test("Fabric ignores a bad dependency range and keeps the mod and other ranges", async () => {
+  const result = await inspectMetadata("fabric.mod.json", {
+    id: "demo", version: "1", depends: { foo: 42, lib: ["1", false, "3"] }
+  });
+  assert.equal(result.modId, "demo");
+  assert.equal(result.modVersion, "1");
+  assert.deepEqual(result.dependencies, [{ modId: "lib", versionRange: "1 || 3", kind: "required" }]);
+  assert.equal(result.warnings?.length, 1);
+  assert.match(result.warnings[0], /^Ignored in "fabric\.mod\.json": depends\.foo \(expected string.*depends\.lib\.1/);
+});
+
+test("Fabric skips a jars entry missing file and keeps the other declared jar", async () => {
+  const result = await inspectMetadata("fabric.mod.json", {
+    id: "demo", jars: [{ file: "lib.jar" }, {}]
+  }, { "lib.jar": "jar" });
+  assert.equal(result.modId, "demo");
+  assert.deepEqual(result.nestedJars, ["lib.jar"]);
+  assert.match(result.warnings?.[0] ?? "", /jars\.1 \(.*file/);
+});
+
+test("Forge skips a mixin missing config", async () => {
+  const result = await inspectMetadata("META-INF/mods.toml", [
+    '[[mods]]', 'modId="demo"', '[[mixins]]', '[[mixins]]', 'config="demo.mixins.json"'
+  ].join("\n"));
+  assert.equal(result.modId, "demo");
+  assert.deepEqual(result.mixinConfigs, ["demo.mixins.json"]);
+  assert.match(result.warnings?.[0] ?? "", /mixins\.0 \(.*config/);
+});
+
+test("Forge reads a numeric version as text", async () => {
+  const result = await inspectMetadata("META-INF/mods.toml", '[[mods]]\nmodId="demo"\nversion=1.0');
+  assert.equal(result.modId, "demo");
+  assert.equal(result.modVersion, "1");
+  assert.equal(result.warnings, undefined);
+});
+
+test("NeoForge ignores a dependency table and keeps arrays for other mods", async () => {
+  const result = await inspectMetadata("META-INF/neoforge.mods.toml", [
+    '[[mods]]', 'modId="demo"', '[dependencies.demo]', 'modId="bad"', '[[dependencies.other]]', 'modId="good"'
+  ].join("\n"));
+  assert.equal(result.modId, "demo");
+  assert.deepEqual(result.dependencies?.map((dep) => dep.modId), ["good"]);
+  assert.match(result.warnings?.[0] ?? "", /dependencies\.demo \(expected array/);
+});
+
+test("legacy Forge ignores only the invalid field", async () => {
+  const result = await inspectMetadata("mcmod.info", [[{ modid: "demo", name: false }]]);
+  assert.equal(result.modId, "demo");
+  assert.match(result.warnings?.[0] ?? "", /0\.name \(expected string/);
+});
+
+test("20 removals keep the file and name five original positions, 21 reject it", async () => {
+  const jars = Array.from({ length: 20 }, () => ({}));
+  const result = await inspectMetadata("fabric.mod.json", { id: "demo", jars });
+  assert.equal(result.modId, "demo");
+  assert.equal(result.warnings?.length, 1);
+  assert.match(result.warnings[0], /jars\.0.*jars\.1.*jars\.2.*jars\.3.*jars\.4.*15 more/);
+  assert.doesNotMatch(result.warnings[0], /jars\.5/);
+  const rejected = await inspectMetadata("fabric.mod.json", { id: "demo", jars: [...jars, {}] });
+  assert.equal(rejected.modId, undefined);
+  assert.equal(rejected.warnings?.length, 1);
+  assert.match(rejected.warnings[0], /^Could not parse "fabric\.mod\.json".*fields.*missing/);
+});
+
+test("an unusable required id costs one removal per dependency", async () => {
+  const depends = Array.from({ length: 20 }, () => ({ id: 42 }));
+  const result = await inspectMetadata("quilt.mod.json", {
+    quilt_loader: { id: "demo", depends: [...depends, "lib"] }
+  });
+  assert.deepEqual(result.dependencies, [{ modId: "lib", kind: "required" }]);
+  assert.match(result.warnings?.[0] ?? "", /depends\.0 \(.*id.*15 more/);
+});
+
+test("odd Forge dependency fields leave usable fields and the rest of the mod intact", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-lenient-")), "forge.jar");
+  await createJar(path, {
+    "META-INF/mods.toml": [
+      '[[mods]]', 'modId="demo"', 'version="1.0"',
+      '[dependencies]', 'other=["lib"]',
+      '[[dependencies.demo]]', 'mandatory=false',
+      '[[dependencies.demo]]', 'modId=42',
+      '[[dependencies.demo]]', 'modId="  "',
+      '[[dependencies.demo]]', 'modId="first"', 'mandatory="true"', 'versionRange="[1,)"',
+      '[[dependencies.demo]]', 'modId="second"', 'mandatory=false', 'type=42', 'versionRange=false',
+      '[[dependencies.demo]]', 'modId="last"', 'mandatory=true'
+    ].join("\n")
+  });
+  const result = await analyzeModJar(path);
+  assert.equal(result.modId, "demo");
+  assert.equal(result.modVersion, "1.0");
+  assert.equal(result.warnings?.length, 1);
+  assert.match(result.warnings[0], /dependencies\.other\.0.*demo\.0.*demo\.1.*demo\.2.*demo\.3\.mandatory.*2 more/);
+  assert.deepEqual(result.dependencies?.map((d) => [d.modId, d.kind, d.versionRange, d.declaredType]), [
+    ["first", "required", "[1,)", undefined],
+    ["second", "optional", undefined, undefined],
+    ["last", "required", undefined, undefined]
+  ]);
+});
+
+test("NeoForge compares types case insensitively and preserves spelling only for extra information", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-case-")), "neo.jar");
+  const types = ["INCOMPATIBLE", "Discouraged", "OPTIONAL", "Required", "Future"];
+  await createJar(path, {
+    "META-INF/neoforge.mods.toml": [
+      '[[mods]]', 'modId="demo"',
+      ...types.map((type) => `[[dependencies.demo]]\nmodId="dep"\ntype="${type}"`)
+    ].join("\n")
+  });
+  assert.deepEqual((await analyzeModJar(path)).dependencies?.map((d) => [d.kind, d.declaredType]), [
+    ["conflicts", "INCOMPATIBLE"], ["conflicts", "Discouraged"],
+    ["optional", undefined], ["required", undefined], ["required", "Future"]
+  ]);
+});
+
+test("invalid Fabric breaks do not hide other declarations", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-breaks-")), "fabric.jar");
+  for (const breaks of [false, { bad: 42, valid: "*" }]) {
+    await createJar(path, {
+      "fabric.mod.json": JSON.stringify({ id: "demo", depends: { lib: "1" }, breaks })
+    });
+    const result = await analyzeModJar(path);
+    assert.equal(result.modId, "demo");
+    assert.equal(result.warnings?.length, 1);
+    assert.match(result.warnings[0], breaks ? /breaks\.bad / : /breaks /);
+    assert.deepEqual(result.dependencies?.map((dep) => dep.modId), breaks ? ["lib", "valid"] : ["lib"]);
+  }
+});
+
+test("Quilt breaks report string and object conflicts alongside depends", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "quilt-breaks-")), "quilt.jar");
+  await createJar(path, {
+    "quilt.mod.json": JSON.stringify({ quilt_loader: {
+      id: "demo", depends: ["lib"], breaks: ["a", { id: "b", versions: "<2" }, { id: "c", versions: ["1", "2"] }]
+    } })
+  });
+  assert.deepEqual((await analyzeModJar(path)).dependencies, [
+    { modId: "lib", kind: "required" },
+    { modId: "a", kind: "conflicts", declaredType: "breaks" },
+    { modId: "b", versionRange: "<2", kind: "conflicts", declaredType: "breaks" },
+    { modId: "c", versionRange: "1 || 2", kind: "conflicts", declaredType: "breaks" }
+  ]);
+});
+
+test("Fabric breaks keep their ranges and remain distinguishable from conflicts", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-breaks-")), "fabric.jar");
+  await createJar(path, {
+    "fabric.mod.json": JSON.stringify({ id: "demo", conflicts: { soft: "*" }, breaks: { hard: ["1", "2"] } })
+  });
+  assert.deepEqual((await analyzeModJar(path)).dependencies, [
+    { modId: "soft", kind: "conflicts", versionRange: "*" },
+    { modId: "hard", kind: "conflicts", declaredType: "breaks", versionRange: "1 || 2" }
+  ]);
+});
+
+test("inspection lists only safe bundled jars from jarjar alongside Fabric entries", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "mod-jarjar-")), "mixed.jar");
+  await createJar(path, {
+    "META-INF/jarjar/metadata.json": "{}",
+    "META-INF/jarjar/lib.jar": "jar",
+    "META-INF/jarjar/sub/other.jar": "jar",
+    "META-INF/jarjar/./bad.jar": "jar",
+    "META-INF/jars/old.jar": "jar",
+    "fabric.mod.json": JSON.stringify({ id: "demo", jars: [{ file: "META-INF/jarjar/lib.jar" }] })
+  });
+  assert.deepEqual((await analyzeModJar(path)).nestedJars, [
+    "META-INF/jarjar/lib.jar", "META-INF/jarjar/sub/other.jar", "META-INF/jars/old.jar"
+  ]);
+});
+
+for (const file of ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"]) {
+  test(`${file} resolves only the jarVersion placeholder from the bounded main manifest section`, async () => {
+    const path = join(await mkdtemp(join(tmpdir(), "mod-version-")), "version.jar");
+    const placeholder = "${file.jarVersion}";
+    const inspect = async (manifest?: string, version = placeholder) => {
+      await createJar(path, {
+        [file]: `[[mods]]\nmodId="demo"\nversion="${version}"`,
+        ...(manifest !== undefined ? { "META-INF/MANIFEST.MF": manifest } : {})
+      });
+      return analyzeModJar(path);
+    };
+    const main = "Manifest-Version: 1.0\r\niMplementation-VERSION: 1.\r\n 2.\r\n 3\r\n";
+    const section = "\r\nName: demo/\r\nImplementation-Version: wrong\r\n";
+    assert.equal((await inspect(main + section)).modVersion, "1.2.3");
+    assert.equal((await inspect("Manifest-Version: 1.0\r\n" + section)).modVersion, placeholder);
+    assert.equal((await inspect()).modVersion, placeholder);
+    const oversized = await inspect(padded(main));
+    assert.equal(oversized.modVersion, placeholder);
+    assert.match(oversized.warnings?.[0] ?? "", /MANIFEST.MF.*1048576-byte limit/);
+    const literal = await inspect(padded(main), "original");
+    assert.equal(literal.modVersion, "original");
+    assert.equal(literal.warnings, undefined);
+  });
+}
+
+for (const [file, content, reason] of [
+  ["quilt.mod.json", '{"quilt_loader":{"id":42}}', /quilt_loader\.id.*string/i],
+  ["META-INF/neoforge.mods.toml", "mods=42", /mods.*array/i]
+] as const) {
+  test(`invalid field in ${file} names the ignored value and its expected type`, async () => {
+    const result = await inspectMetadata(file, content, { "own/Api.class": "class" });
+    const message = result.warnings?.[0] ?? "";
+    assert.ok(message.startsWith(`Ignored in "${file}":`), message);
+    assert.match(message, reason);
+    assert.equal(result.classCount, 1);
+  });
+}
+
+for (const [file, content, reason] of [
+  ["fabric.mod.json", "{", /JSON|property name/i],
+  ["META-INF/mods.toml", "[[mods", /toml|bracket|header/i],
+  ["mcmod.info", "{}", /array/i]
+] as const) {
+  test(`invalid ${file} names the missing fields and gives the parsing reason`, async () => {
+    const path = join(await mkdtemp(join(tmpdir(), "invalid-mod-")), "bad.jar");
+    await createJar(path, { [file]: content, "own/Api.class": "class" });
+    const result = await analyzeModJar(path);
+    const message = result.warnings?.[0] ?? "";
+    assert.ok(message.includes(file), message);
+    assert.match(message, reason);
+    assert.match(message, /fields.*missing/i);
+    assert.equal(result.classCount, 1);
+  });
+}

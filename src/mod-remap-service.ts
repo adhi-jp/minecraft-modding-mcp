@@ -66,13 +66,13 @@ interface RemapModJarDeps {
 const REMAP_PIPELINE_VERSION = "v3";
 
 export function extractMinecraftVersion(
-  dependencies: Array<{ modId: string; versionRange?: string }> | undefined
+  dependencies: Array<{ modId: string; versionRange?: string; kind?: string }> | undefined
 ): string | undefined {
   if (!dependencies) {
     return undefined;
   }
 
-  const mcDep = dependencies.find((dep) => dep.modId === "minecraft");
+  const mcDep = dependencies.find((dep) => dep.modId === "minecraft" && dep.kind !== "conflicts");
   if (!mcDep?.versionRange) {
     return undefined;
   }
