@@ -46,6 +46,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `access-validate` now lists the correct descriptors when an access widener names an existing method, constructor or field with the wrong descriptor. Previously it reported the member as not found.
 - `mixin-verify-target` and `mixin-validate` now name the superclass or interface that declares a member the target class only inherits. Previously the reply only said that the member was not found.
 - A mod with up to eight classes of its own that bundles other JARs was treated as an empty container, so its own classes could not be found or read. `class-find` now lists them before the bundled classes. `source-read`, `source-search`, `file-list` and `artifact-index` decompile and index them on first use.
+- `class-mappings` could show the intermediary or Yarn name of a different method for one that these mappings do not list for the class, such as an override. It now leaves the name out. In Mojang and intermediary names, a method that several mapping files list no longer appears twice.
+- In intermediary names, `symbol-check` could report a single method as `ambiguous`, even with its full descriptor, when two mapping files list it. Each method now counts once.
 
 ### Performance
 
@@ -57,6 +59,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it. Using both tools could run Java twice and keep two copies of the generated source.
 - `mod-search` reduces the cost of scanning decompiled files. `nbt-patch` avoids rechecking every sibling after each edit to a large list, array or compound.
 - For versions before 26.1, `mixin-validate`, `member-list`, `class-diff` and `access-validate` translate method names in a fraction of the time. Validating a mixin for a large class such as `ServerPlayer` could take several seconds.
+- `class-mappings` lists a class much faster on versions before 26.1. A page of a large class such as `Zombie` could take more than ten seconds.
 
 ## [9.0.0] - 2026-12-19
 

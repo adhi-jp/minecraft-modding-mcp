@@ -585,7 +585,7 @@ export class MappingService {
       descriptorProjection.descriptor
     );
     const storedCandidates = this
-      .mapCandidatesAlongPath(graph, path, queryRecord, qualifiedOnly ? "none" : "last")
+      .mapCandidatesAlongPath(graph, path, queryRecord, qualifiedOnly ? "none" : "last", acceptedDescriptors)
       .filter((candidate) => candidate.kind === "method");
     const projection = {
       source: descriptor,
@@ -950,7 +950,7 @@ export class MappingService {
         baseRecords.push(record);
       }
     }
-    for (const record of lookupExactMembersByOwner(exactIndex, baseClass.symbol)) {
+    for (const record of this.distinctMethods(graph, baseMapping, lookupExactMembersByOwner(exactIndex, baseClass.symbol))) {
       if (record.kind === "field" ? includeKinds.has("field") : includeKinds.has("method")) {
         baseRecords.push(record);
       }
@@ -1279,7 +1279,8 @@ export class MappingService {
     const matchesDescriptor = (record: MappingSymbolRecord) =>
       !descriptors || (record.descriptor != null && descriptors.has(record.descriptor));
     const matchMembers = (records: MappingSymbolRecord[], declaringClass: string): SymbolExistenceOutput => {
-      const matched = descriptors ? records.filter(matchesDescriptor) : records;
+      const accepted = descriptors ? records.filter(matchesDescriptor) : records;
+      const matched = this.distinctMethods(graph, sourceMapping, accepted);
       if (descriptors && !matched.length && records.some((record) => record.descriptor == null)) {
         warnings.push("Descriptor-level existence checks are unavailable for descriptorless mapping entries.");
         return buildOutput(querySymbol, records, "mapping_unavailable");
@@ -1383,6 +1384,31 @@ export class MappingService {
     return direct;
   }
 
+  /**
+   * Mapping files can list one method several times, with obfuscated, intermediary or
+   * Mojang class names in its descriptor. Prefers a row with other than obfuscated names.
+   */
+  private distinctMethods(graph: LoadedGraph, source: SourceMapping, records: MappingSymbolRecord[]): MappingSymbolRecord[] {
+    if (records.length < 2) return records;
+    const distinct = new Map<string, MappingSymbolRecord>();
+    for (const record of records) {
+      const descriptor = record.descriptor && this.toObfuscatedDescriptor(graph, source, record.descriptor);
+      const key = buildSymbolKey({ ...record, descriptor });
+      if (!distinct.has(key) || descriptor !== record.descriptor) distinct.set(key, record);
+    }
+    return [...distinct.values()];
+  }
+
+  private toObfuscatedDescriptor(graph: LoadedGraph, source: SourceMapping, stored: string): string {
+    return this.descriptorBetween(graph, "intermediary", "obfuscated",
+      this.descriptorBetween(graph, source, "obfuscated", stored));
+  }
+
+  private descriptorBetween(graph: LoadedGraph, from: SourceMapping, to: SourceMapping, descriptor: string): string {
+    const path = from === to ? undefined : namespacePath(graph, from, to);
+    return path ? this.projectMethodDescriptorToTarget(graph, path, descriptor).descriptor : descriptor;
+  }
+
   private hierarchyClassName(graph: LoadedGraph, path: SourceMapping[], fqn: string): string | undefined {
     // A short runtime name like "a" can share a simple-name bucket with thousands
     // of unrelated members. Only the exact class key can identify a supertype.
@@ -1452,27 +1478,22 @@ export class MappingService {
       return [];
     }
 
-    let mapped = this
-      .mapCandidatesAlongPath(graph, path, record)
-      .filter((candidate) => candidate.kind === record.kind)
-      .map((candidate) => ({
-        kind: candidate.kind,
-        symbol: candidate.symbol,
-        owner: candidate.owner,
-        name: candidate.name,
-        descriptor: candidate.descriptor
-      }));
-
-    if (record.kind === "method" && record.descriptor) {
-      const descriptorMatched = mapped.filter((candidate) => candidate.descriptor === record.descriptor);
-      if (descriptorMatched.length > 0) {
-        mapped = descriptorMatched;
-      }
+    // Members match by their qualified name, and a method also by its descriptor: many
+    // unrelated members share a short obfuscated name.
+    const accepted = record.kind === "method" && record.descriptor
+      ? this.storedDescriptorForms(graph, path, record.descriptor)
+      : undefined;
+    let mapped = this.mapCandidatesAlongPath(graph, path, record, "none", accepted);
+    if (record.kind === "class" && mapped.length === 0) mapped = this.mapCandidatesAlongPath(graph, path, record);
+    mapped = mapped.filter((candidate) => candidate.kind === record.kind);
+    if (accepted) {
+      mapped = mapped.filter((candidate) => candidate.descriptor !== undefined && accepted.has(candidate.descriptor));
     }
 
     const deduped = new Map<string, MappingSymbolRecord>();
-    for (const candidate of mapped) {
-      deduped.set(buildSymbolKey(candidate), candidate);
+    for (const { kind, symbol, owner, name, descriptor } of mapped) {
+      const mappedRecord = { kind, symbol, owner, name, descriptor };
+      deduped.set(buildSymbolKey(mappedRecord), mappedRecord);
     }
     return [...deduped.values()];
   }
@@ -1481,7 +1502,8 @@ export class MappingService {
     graph: LoadedGraph,
     path: SourceMapping[],
     query: MappingSymbolRecord,
-    simpleNames: "all" | "last" | "none" = "all"
+    simpleNames: "all" | "last" | "none" = "all",
+    descriptors?: Set<string>
   ): MappingLookupCandidate[] {
     const queryKey = buildSymbolKey(query);
     let current = new Map<string, CandidateAccumulator>([
@@ -1509,7 +1531,12 @@ export class MappingService {
       const next = new Map<string, CandidateAccumulator>();
       for (const candidate of current.values()) {
         const mapped = lookupCandidates(record.index, candidate.record, qualifiedOnly);
-        for (const item of mapped) {
+        // An overload can have another name in the next namespace, where the wanted
+        // descriptor belongs to an unrelated method. Callers check the last hop.
+        const wanted = descriptors && index < path.length - 2
+          ? mapped.filter((item) => item.descriptor && descriptors.has(item.descriptor))
+          : [];
+        for (const item of wanted.length ? wanted : mapped) {
           const mappedRecord: MappingSymbolRecord = {
             kind: item.kind,
             symbol: item.symbol,
@@ -1631,6 +1658,18 @@ export class MappingService {
       );
     }
     return accepted;
+  }
+
+  /** The forms in which mapping files can store a row's descriptor: Tiny rows use obfuscated or intermediary names. */
+  private storedDescriptorForms(graph: LoadedGraph, path: SourceMapping[], stored: string): Set<string> {
+    const forms = new Set([stored]);
+    for (const from of [path[0]!, "obfuscated", "intermediary"] as const) {
+      for (const to of ["obfuscated", "intermediary", path.at(-1)!] as const) {
+        const projection = from === to ? undefined : namespacePath(graph, from, to);
+        if (projection) forms.add(this.projectMethodDescriptorToTarget(graph, projection, stored).descriptor);
+      }
+    }
+    return forms;
   }
 
   private projectMethodDescriptorToTarget(

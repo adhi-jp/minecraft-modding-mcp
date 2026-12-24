@@ -7,44 +7,66 @@ import test, { type TestContext } from "node:test";
 import { MappingService } from "../../src/mapping-service.ts";
 import { SourceService, type CheckSymbolExistsInput } from "../../src/source-service.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
-import { createVersionServiceStub } from "../helpers/mapping-service-fixtures.ts";
+import { createVersionServiceStub, writeFabricLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
 const version = "1.21.10";
 const mappings = `example.Child -> a:
     int own -> z
+    void tick() -> t
+    void act() -> t2
+    void act(int) -> u
+    void play(int) -> k
+    void play(example.Child) -> l
 example.Parent -> b:
     double getX() -> x
+    void tick() -> t
+    void act() -> t2
     void move(int) -> m
     void move(example.Child) -> n
     void move(long) -> p
     void secret() -> s
+    void make() -> q
     void <init>() -> <init>
     int value -> f
     int hidden -> h
 example.Base -> c:
     int value -> g
+example.Other -> e:
+    void tick() -> t
+    double getX() -> x
+    void unrelated() -> j
 example.Face -> d:
     void run() -> r`;
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, layered = false) {
   const root = await mkdtemp(join(tmpdir(), "symbol-inherited-"));
   const jarPath = join(root, "client.jar");
   await createJar(jarPath, {
     "a.class": buildClassFile({
       internalName: "a", superInternalName: "b", interfaceInternalNames: ["d"],
+      methods: [
+        { name: "t", descriptor: "()V", accessFlags: 1 },
+        { name: "t2", descriptor: "()V", accessFlags: 1 },
+        { name: "k", descriptor: "(I)V", accessFlags: 1 },
+        { name: "l", descriptor: "(La;)V", accessFlags: 1 },
+        { name: "u", descriptor: "(I)V", accessFlags: 1 }
+      ],
       fields: [{ name: "z", descriptor: "I", accessFlags: 1 }]
     }),
     "b.class": buildClassFile({
       internalName: "b", superInternalName: "c",
-      fields: [{ name: "f", descriptor: "I", accessFlags: 1 }, { name: "h", descriptor: "I", accessFlags: 2 }],
+      fields: [{ name: "f", descriptor: "I", accessFlags: 9 }, { name: "h", descriptor: "I", accessFlags: 2 }],
       methods: [
+        { name: "t", descriptor: "()V", accessFlags: 1 },
+        { name: "t2", descriptor: "()V", accessFlags: 1 },
         { name: "x", descriptor: "()D", accessFlags: 1 },
         { name: "m", descriptor: "(I)V", accessFlags: 1 },
         { name: "n", descriptor: "(La;)V", accessFlags: 1 },
         { name: "p", descriptor: "(J)V", accessFlags: 2 },
         { name: "s", descriptor: "()V", accessFlags: 2 },
+        { name: "q", descriptor: "()V", accessFlags: 9 },
         { name: "<init>", descriptor: "()V", accessFlags: 1 }
       ]
     }),
@@ -56,19 +78,38 @@ async function fixture(t: TestContext) {
   await writeFile(join(loom, "mappings.tiny"), [
     "tiny\t2\t0\tofficial\tintermediary",
     "c\ta\tinter/A",
+    "\tm\t(I)V\tu\tmethod_5",
+    "\tm\t(I)V\tk\tmethod_6",
+    "\tm\t(La;)V\tl\tmethod_7",
+    "c\te\tinter/E",
+    "\tm\t()V\tt\totherTick",
     "c\tb\tinter/B",
+    "\tm\t()V\tt\tmethod_3",
+    "\tm\t()V\tt2\tmethod_4",
     "\tm\t()D\tx\tmethod_1",
     "\tm\t(La;)V\tn\tmethod_2",
+    "\tm\t()V\tq\tmethod_8",
     "\tf\tI\tf\tfield_1"
   ].join("\n"));
   await writeFile(join(loom, "yarn-mappings.tiny"), [
     "tiny\t2\t0\tintermediary\tnamed",
     "c\tinter/A\tyarn/Kid",
+    "\tm\t(I)V\tmethod_6\tplay",
+    "\tm\t(Linter/A;)V\tmethod_7\tplay",
     "c\tinter/B\tyarn/Adult",
+    "\tm\t()V\tmethod_3\ttick",
     "\tm\t()D\tmethod_1\tposition",
     "\tm\t(Linter/A;)V\tmethod_2\tmove",
     "\tf\tI\tfield_1\tcount"
   ].join("\n"));
+  if (layered) await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tofficial\tmojang\tintermediary\tnamed",
+    "c\ta\texample/Child\tinter/A\tyarn/Kid",
+    "\tm\t(I)V\tk\tplay\tmethod_6\tplay",
+    "\tm\t(La;)V\tl\tplay\tmethod_7\tplay",
+    "c\tb\texample/Parent\tinter/B\tyarn/Adult",
+    "\tm\t(La;)V\tn\tmove\tmethod_2\tmove"
+  ].join("\n"), version, "mappings-mojang.tiny");
   const config = buildTestConfig(root, { sourceRepos: [] });
   const service = new SourceService(config);
   t.after(() => service.db.close());
@@ -131,10 +172,12 @@ test("the declaring class follows the requested obfuscated, intermediary or Yarn
   for (const [sourceMapping, owner, name, declaredBy] of [
     ["obfuscated", "a", "x", "b"],
     ["intermediary", "inter.A", "method_1", "inter.B"],
+    ["intermediary", "inter.A", "method_2", "inter.B"],
     ["yarn", "yarn.Kid", "position", "yarn.Adult"]
   ] as const) {
     const result = await service.checkSymbolExists({ ...query, sourceMapping, owner, name }, new Map());
     assert.equal(result.declaredBy, declaredBy);
+    assert.equal(result.candidateCount, 1);
     assert.equal(result.resolvedSymbol?.owner, owner);
   }
   const move = await service.checkSymbolExists({
@@ -163,4 +206,13 @@ test("an unreadable unobfuscated jar prevents checking all members", async t => 
   jar.mock.mockImplementationOnce(async () => { throw new Error("broken jar"); });
   const result = await service.checkSymbolExists({ ...query, version: "26.1" }, new Map());
   assert.ok(result.warnings.includes('Members of "example.Child" could not be checked: broken jar'), JSON.stringify(result.warnings));
+});
+
+test("a method listed with obfuscated and Mojang class names counts once", async t => {
+  const { service, query, jar } = await fixture(t, true);
+  const listed = { ...query, owner: "example.Child", name: "play" };
+  assert.equal((await service.checkSymbolExists(listed)).candidateCount, 2);
+  const table = await service.getClassApiMatrix({ ...query, className: "example.Child", classNameMapping: "mojang", includeKinds: ["method"] });
+  assert.deepEqual(table.rows.filter(row => row.mojang?.name === "play").map(row => row.yarn?.name), ["play", "play"]);
+  assert.equal(jar.mock.callCount(), 0);
 });

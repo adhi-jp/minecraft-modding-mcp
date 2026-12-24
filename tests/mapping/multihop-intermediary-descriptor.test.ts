@@ -42,6 +42,7 @@ const SPLIT_MOJANG_CLIENT_MAPPINGS = [
   "    5:5:boolean rename(java.lang.String,net.minecraft.core.BlockPos) -> f",
   "    6:6:boolean faces(net.minecraft.core.Direction) -> e",
   "    7:7:java.nio.file.Path getFile(java.lang.String) -> h",
+  "    9:9:boolean unlisted(int) -> c",
   "net.minecraft.Other -> i:",
   "    8:8:boolean other(net.minecraft.core.BlockPos) -> c"
 ].join("\n");
@@ -158,9 +159,76 @@ test("an exact lookup into Mojang names keeps JDK types that no mapping lists", 
   }
 });
 
+test("a symbol check counts a method listed by two Tiny files once, whichever loads first", async () => {
+  for (const reversed of [false, true]) {
+    const { service, root } = await createSplitMappingService("two-file-symbol-");
+    try {
+      if (reversed) {
+        const loomDir = join(root, ".gradle", "loom-cache", "1.21.10");
+        await writeFile(join(loomDir, "mappings.tiny"), SPLIT_INTERMEDIARY_NAMED_TINY);
+        await writeFile(join(loomDir, "yarn-mappings.tiny"), SPLIT_OFFICIAL_INTERMEDIARY_TINY);
+      }
+      const query = {
+        version: "1.21.10", sourceMapping: "intermediary", projectPath: root,
+        kind: "method", owner: "net.minecraft.class_1937", name: "method_1725"
+      } as const;
+      for (const signature of [
+        { signatureMode: "name-only" },
+        { signatureMode: "exact", descriptor: "(Lnet/minecraft/class_2338;)Z" }
+      ] as const) {
+        const checked = await service.checkSymbolExists({ ...query, ...signature });
+        assert.equal(checked.status, "resolved", JSON.stringify(checked.candidates));
+        assert.equal(checked.candidateCount, 1);
+        assert.equal(checked.resolvedSymbol?.descriptor, "(Lnet/minecraft/class_2338;)Z");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("class member tables list each method once and never borrow the name of an overload", async () => {
+  const names = {
+    obfuscated: "b", mojang: "net.minecraft.world.level.Level",
+    intermediary: "net.minecraft.class_1937", yarn: "net.minecraft.world.World"
+  } as const;
+  const listed = [
+    ["e", "faces", "method_1727", "faces"],
+    ["h", "getFile", "method_1728", "getFile"],
+    ["f", "rename", "method_1726", "renameAt"],
+    ["c", "setBlock", "method_1725", "setBlockState"]
+  ];
+  const { service, root } = await createSplitMappingService("member-table-");
+  const gradleUserHome = join(root, "user-home");
+  try {
+    await writeFabricLoomTinyCache(gradleUserHome, SPLIT_OFFICIAL_INTERMEDIARY_TINY);
+    await writeFabricLoomTinyCache(gradleUserHome, SPLIT_INTERMEDIARY_NAMED_TINY, "1.21.10", "yarn-mappings.tiny");
+    for (const classNameMapping of ["obfuscated", "mojang", "intermediary", "yarn"] as const) {
+      const table = await service.getClassApiMatrix({
+        version: "1.21.10", className: names[classNameMapping], classNameMapping, includeKinds: ["method"], gradleUserHome
+      });
+      const inTiny = classNameMapping === "intermediary" || classNameMapping === "yarn";
+      assert.deepEqual(
+        table.rows.map((row) => [row.obfuscated?.name, row.mojang?.name, row.intermediary?.name, row.yarn?.name])
+          .sort((left, right) => String(left[1]).localeCompare(String(right[1]))),
+        inTiny ? listed : [...listed, ["c", "unlisted", undefined, undefined]],
+        classNameMapping
+      );
+      assert.equal(table.ambiguousRowCount, undefined);
+    }
+    const short = await service.getClassApiMatrix({
+      version: "1.21.10", className: "Level", classNameMapping: "mojang", gradleUserHome
+    });
+    assert.equal(short.classIdentity.obfuscated, "b");
+    assert.equal(short.rowCount, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const MOJANG_DESCRIPTOR = "(Lnet/minecraft/core/BlockPos;)Z";
 
-async function createSplitMappingService(prefix: string) {
+async function createSplitMappingService(prefix: string, clientMappings = SPLIT_MOJANG_CLIENT_MAPPINGS) {
   const { MappingService } = await import("../../src/mapping-service.ts");
   const root = await mkdtemp(join(tmpdir(), prefix));
   const config = buildTestConfig(root, { sourceRepos: [] });
@@ -172,7 +240,7 @@ async function createSplitMappingService(prefix: string) {
   const fetchStub = (async (input: string | URL | Request) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url === MAPPINGS_URL) {
-      return new Response(SPLIT_MOJANG_CLIENT_MAPPINGS, { status: 200 });
+      return new Response(clientMappings, { status: 200 });
     }
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
@@ -379,3 +447,54 @@ for (const expected of GET_FILE_TARGETS) {
     });
   }
 }
+
+test("a method keeps its overload on every hop", async () => {
+  const { service, root } = await createSplitMappingService("overload-hops-", [
+    "net.minecraft.Gui -> b:",
+    "    1:1:void draw(int) -> k",
+    "    2:2:void draw(long) -> l",
+    "    3:3:void center(int) -> l",
+    "    4:4:void start(int) -> m",
+    "    5:5:void start(long) -> n",
+    "    6:6:void stop(int) -> n",
+    "    7:7:void use(net.minecraft.Tool) -> x",
+    "net.minecraft.Tool -> t:"
+  ].join("\n"));
+  const gradleUserHome = join(root, "user-home");
+  try {
+    // start(int) has no row, but shares its descriptor with a row that its overload's name leads to.
+    // Two classes share the name class_2, so its descriptor has no obfuscated form.
+    await writeFabricLoomTinyCache(gradleUserHome, [
+      "tiny\t2\t0\tofficial\tintermediary",
+      "c\tb\tnet/minecraft/class_1",
+      "\tm\t(I)V\tk\tmethod_1",
+      "\tm\t(I)V\tl\tmethod_2",
+      "\tm\t(I)V\tn\tmethod_3",
+      "\tm\t(Lt;)V\tx\tmethod_4",
+      "c\tt\tnet/minecraft/class_2",
+      "c\tu\tnet/minecraft/class_2"
+    ].join("\n"));
+    const query = {
+      version: "1.21.10", sourceMapping: "mojang", targetMapping: "intermediary",
+      owner: "net.minecraft.Gui", descriptor: "(I)V", gradleUserHome
+    } as const;
+    for (const [name, expected] of [["draw", "method_1"], ["center", "method_2"], ["stop", "method_3"], ["start", undefined]] as const) {
+      assert.equal((await service.resolveMethodMappingExact({ ...query, name })).resolvedSymbol?.name, expected, name);
+    }
+    const shared = await service.resolveMethodMappingExact({
+      ...query, sourceMapping: "intermediary", targetMapping: "mojang",
+      owner: "net.minecraft.class_1", name: "method_4", descriptor: "(Lnet/minecraft/class_2;)V"
+    });
+    assert.equal(shared.resolvedSymbol?.name, "use");
+    const table = await service.getClassApiMatrix({
+      version: "1.21.10", className: "net.minecraft.Gui", classNameMapping: "mojang", includeKinds: ["method"], gradleUserHome
+    });
+    assert.deepEqual(
+      table.rows.map((row) => [row.mojang?.name, row.mojang?.descriptor, row.intermediary?.name])
+        .filter(([, descriptor]) => descriptor === "(I)V").sort(),
+      [["center", "(I)V", "method_2"], ["draw", "(I)V", "method_1"], ["start", "(I)V", undefined], ["stop", "(I)V", "method_3"]]
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
