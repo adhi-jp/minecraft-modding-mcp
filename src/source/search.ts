@@ -23,7 +23,7 @@ import { clampLimit, normalizePathStyle, rememberCachedRegex } from "./shared-ut
 import { declarationClassNames, isProvenUnobfuscatedArtifact, type DeclarationClassName } from "./class-source.js";
 import { enclosingSymbolFinder, findEnclosingSymbol, type EnclosingSymbol } from "./declaration-ranges.js";
 import { TYPE_SYMBOL_KINDS } from "./did-you-mean.js";
-import { getIndexedArtifact } from "./indexer.js";
+import { getBrowsableArtifact, hasIndexedFiles } from "./indexer.js";
 
 type SearchIntent = "symbol" | "text" | "path";
 type SearchMatch = "exact" | "prefix" | "contains" | "regex";
@@ -771,7 +771,7 @@ function nameDeclaringClasses(svc: SourceService, artifactId: string, page: Sear
 export async function searchClassSource(svc: SourceService, input: SearchClassSourceRequest): Promise<SearchClassSourceOutput> {
   const startedAt = performance.now();
   try {
-    const artifact = await getIndexedArtifact(svc, input.artifactId);
+    const artifact = await getBrowsableArtifact(svc, input.artifactId);
     const originalQuery = input.query.trim();
     if (!originalQuery) {
       const reportedMapping = svc.reportedArtifactNamespace(artifact);
@@ -795,8 +795,10 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     const reportedNamespace = svc.reportedArtifactNamespace(artifact);
     const searchWarnings: string[] = [];
     const isShellJar = artifact.qualityFlags.includes("shell-jar");
+    const emptyShell = isShellJar && !hasIndexedFiles(svc, artifact.artifactId);
     if (isShellJar) {
-      searchWarnings.push(shellJarWarning(artifact));
+      const warning = shellJarWarning(artifact);
+      searchWarnings.push(emptyShell ? warning : `This search covers the shell's own indexed source. ${warning}`);
     }
     let translatedInfo: SearchClassSourceOutput["translatedQuery"];
     let query = originalQuery;
@@ -953,8 +955,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
           fileGlobTest: scopeReading.fileGlobTest ?? literalGlobReading(normalizePathStyle(scope.fileGlob), globBudget)
         }
       : scope;
-    if (pathScope && scopeMatchesNoPath && !isShellJar) {
-      // A shell's index is empty, and its own warning already says why.
+    if (pathScope && scopeMatchesNoPath && !emptyShell) {
       searchWarnings.push(unmatchedScopeWarning(pathScope, Boolean(artifact.binaryJarPath)));
     }
     let accumulator = createSearchHitAccumulator(limit, cursor);
@@ -992,7 +993,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
       searchTextIntent(svc, artifact.artifactId, query, match, searchScope, regex, recordHit, recordWarning);
     } else if (!indexedSearchEnabled) {
       svc.metrics.recordIndexedDisabled();
-      if (tokenOnlyTextIntent && !isShellJar) searchWarnings.push(TOKEN_INDEX_DISABLED);
+      if (tokenOnlyTextIntent && !emptyShell) searchWarnings.push(TOKEN_INDEX_DISABLED);
       if (!tokenOnlyTextIntent) {
         svc.metrics.recordSearchFallback();
         runFullScan();
@@ -1009,8 +1010,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
           }
         } else {
           const outcome = searchTextIntentIndexed(svc, artifact.artifactId, query, match, searchScope, recordHit);
-          // A shell's index is empty, and its own warning already says why.
-          if (outcome.noCandidateInScope && queryMode === "auto" && !isShellJar) {
+          if (outcome.noCandidateInScope && queryMode === "auto" && !emptyShell) {
             searchWarnings.push(noTokenMatchWarning(query));
           }
         }
@@ -1030,7 +1030,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
         // A later read can fail after earlier batches have already produced hits.
         accumulator = createSearchHitAccumulator(limit, cursor);
         if (tokenOnlyTextIntent) {
-          if (!isShellJar) searchWarnings.push(TOKEN_INDEX_FAILED);
+          if (!emptyShell) searchWarnings.push(TOKEN_INDEX_FAILED);
         } else {
           svc.metrics.recordSearchFallback();
         }

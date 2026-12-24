@@ -2574,3 +2574,96 @@ test("a member outline is cut at 40,000 characters unless maxChars says otherwis
   await injected("source-read", { target, classes: ["a.Big"], mode: "full" }, services);
   assert.equal(received.at(-1), undefined, "the whole source has no default cut");
 });
+
+for (const tool of ["source-read", "source-export"]) {
+  test(`${tool} builds a shell once per batch, including failures and nested names`, async () => {
+    const dir = mkdtempSync(join(root, "batch-shell-"));
+    const outer = join(dir, "shell.jar");
+    const nested = await buildInnerJarBytes({
+      "own/Main.class": buildClassFile({ internalName: "own/Main" }),
+      "own/Main.java": "package own;\npublic class Main { int shadow; }",
+      "lib/Api.class": buildClassFile({ internalName: "lib/Api" }),
+      "lib/Api.java": "package lib;\npublic class Api { int bundled; }"
+    });
+    const names = ["Main", "Main$Part", "A", "B", "C", "D"];
+    await createShellJar(outer, { "META-INF/jars/lib.jar": nested }, {
+      extraEntries: Object.fromEntries(names.map((name) => [
+        `own/${name}.class`, buildClassFile({ internalName: `own/${name}` })
+      ]))
+    });
+    const service = new SourceService(buildTestConfig(dir, { vineflowerJarPath }));
+    let failing = true;
+    const runs = mockJavaRunner(async ({ args }) => {
+      if (failing) throw createError({ code: ERROR_CODES.JAVA_PROCESS_FAILED, message: "Java process timed out." });
+      const out = join(args.at(-1)!, "own");
+      mkdirSync(out, { recursive: true });
+      for (const name of names.filter((name) => !name.includes("$"))) {
+        writeFileSync(join(out, name + ".java"), `package own;\npublic class ${name} {\n  class Part {}\n}`);
+      }
+      return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+    });
+    const target = { kind: "jar", jarPath: outer };
+    const classes = [...names.map((name) => "own." + name), "own.Main.Part", "lib.Api", "own.Unknown"];
+    const request = { target, classes, mode: "full", ...(tool === "source-export" ? { outputDir: join(dir, "out") } : {}) };
+    const declined = await injected(tool, { ...request, allowDecompile: false }, service);
+    assert.equal(runs.calls.length, 0);
+    for (const item of declined.result!.items!.slice(0, -2)) {
+      assert.equal(item.status, "unavailable", JSON.stringify(item));
+      assert.equal(item.error.code, "ERR_DECOMPILE_DISABLED");
+    }
+    const failed = await injected(tool, request, service);
+    assert.equal(runs.calls.length, 1);
+    for (const item of failed.result!.items!.slice(0, -2)) assert.equal(item.error.code, "ERR_JAVA_PROCESS_FAILED");
+    for (const reply of [declined, failed]) {
+      assert.equal(reply.result!.items!.at(-2)!.status, "ok");
+      assert.equal(reply.result!.items!.at(-1)!.error.code, "ERR_CLASS_NOT_FOUND");
+    }
+    failing = false;
+    const retry = await injected(tool, request, service);
+    assert.equal(runs.calls.length, 2);
+    for (const item of retry.result!.items!.slice(0, -1)) {
+      assert.equal(item.status, "ok", JSON.stringify(item));
+      const text = tool === "source-read" ? item.sourceText : readFileSync(item.path, "utf8");
+      assert.match(text, item.className === "lib.Api" ? /bundled/ : /class Part/);
+    }
+  });
+}
+
+test("an incomplete sources jar falls back to the shell before a bundled copy", async () => {
+  const dir = mkdtempSync(join(root, "partial-shell-"));
+  const outer = join(dir, "shell.jar");
+  const main = buildClassFile({ internalName: "own/Main" });
+  await createShellJar(outer, { "META-INF/jars/lib.jar": await buildInnerJarBytes({
+    "own/Main.class": main,
+    "own/Main.java": "package own;\npublic class Main { int shadow; }",
+    "lib/Api.class": buildClassFile({ internalName: "lib/Api" }),
+    "lib/Api.java": "package lib;\npublic class Api { int bundled; }"
+  }) }, { extraEntries: { "own/Main.class": main } });
+  await createJar(join(dir, "shell-sources.jar"), { "own/Other.java": "package own;\npublic class Other {}" });
+  const service = new SourceService(buildTestConfig(dir, { vineflowerJarPath }));
+  let failing = true;
+  const runs = mockJavaRunner(async ({ args }) => {
+    if (failing) throw createError({ code: ERROR_CODES.JAVA_PROCESS_FAILED, message: "timeout" });
+    const out = join(args.at(-1)!, "own");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "Main.java"), "package own;\npublic class Main { int original; }");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const read = (allowDecompile: boolean) => injected("source-read", {
+    target: { kind: "jar", jarPath: outer }, classes: ["own.Other", "own.Main", "lib.Api"], mode: "full", allowDecompile
+  }, service);
+  const declined = await read(false);
+  assert.equal(declined.result!.items![1]!.error.code, "ERR_DECOMPILE_DISABLED");
+  assert.equal(runs.calls.length, 0);
+  const failed = await read(true);
+  assert.equal(failed.result!.items![1]!.error.code, "ERR_JAVA_PROCESS_FAILED");
+  assert.equal(runs.calls.length, 1);
+  failing = false;
+  const retry = await read(true);
+  assert.match(retry.result!.items![1]!.sourceText, /original/);
+  for (const reply of [declined, failed, retry]) {
+    assert.match(reply.result!.items![0]!.sourceText, /class Other/);
+    assert.match(reply.result!.items![2]!.sourceText, /bundled/);
+  }
+  assert.equal(runs.calls.length, 2);
+});

@@ -3,12 +3,13 @@ import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
-import { readJarEntryWithinCall } from "../call-scope.js";
+import { readJarEntryWithinCall, shareWithinCall } from "../call-scope.js";
 import { ERROR_CODES, createError } from "../errors.js";
 import { LruList } from "../lru-list.js";
 import { log } from "../logger.js";
 import { collectNestedJars, readModMetadataEntry } from "../mod-analyzer.js";
 import { isSecureJarEntryPath } from "../path-resolver.js";
+import type { ArtifactRow } from "../types.js";
 import { EntryTooLargeError, listJarEntries } from "../source-jar-reader.js";
 
 /**
@@ -180,16 +181,39 @@ function nestedClassMatch(entry: string): NestedClassMatch | undefined {
   };
 }
 
+export function binaryClassEntries(jarPath: string): Promise<Set<string> | undefined> {
+  return shareWithinCall(`binary-class-entries\u0000${jarPath}`, async () => {
+    try {
+      const entries = await listJarEntries(jarPath);
+      return new Set(entries.filter((entry) => entry.endsWith(".class") && isSecureJarEntryPath(entry)));
+    } catch {
+      return undefined;
+    }
+  });
+}
+
+/** Only classes that can be named in a shell lookup need source. */
+export async function shellClassEntries({ binaryJarPath: jarPath, qualityFlags }: ArtifactRow): Promise<Set<string>> {
+  if (!jarPath || qualityFlags.includes("binary-jar-no-classes")) return new Set();
+  const entries = await binaryClassEntries(jarPath);
+  if (!entries) {
+    throw createError({
+      code: ERROR_CODES.JAR_NOT_FOUND,
+      message: `The jar "${jarPath}" is missing or cannot be read.`,
+      details: { jarPath }
+    });
+  }
+  return new Set([...entries].filter(nestedClassMatch).sort((a, b) => a.localeCompare(b)));
+}
+
 /**
- * Finds exact class-name matches across a shell's nested bytecode inventory.
+ * Finds exact class-name matches across the shell and its bundled jars.
  * Results use the same binary-backed class representation as entry-tool search:
  * an inferred outer Java path, line 1, and the broad class symbol kind.
  */
 export async function findNestedJarClasses(args: {
   cacheDir: string;
-  outerJarPath: string;
-  outerSignature: string;
-  inventory: string[];
+  artifact: ArtifactRow;
   className: string;
   limit: number;
 }): Promise<NestedClassMatch[]> {
@@ -198,17 +222,8 @@ export async function findNestedJarClasses(args: {
   const suffix = normalizedQuery.slice(normalizedQuery.lastIndexOf(".") + 1) + ".class";
   const matches = new Map<string, NestedClassMatch>();
 
-  inventory: for (const entryName of args.inventory) {
-    const loaded = await loadNestedJarClassSet({
-      cacheDir: args.cacheDir,
-      outerJarPath: args.outerJarPath,
-      outerSignature: args.outerSignature,
-      entryName
-    });
-    if (!loaded) {
-      continue;
-    }
-    for (const classEntry of loaded.classSet) {
+  const collect = (entries: Set<string>): boolean => {
+    for (const classEntry of entries) {
       if (!classEntry.endsWith(suffix)) continue;
       const match = nestedClassMatch(classEntry);
       if (!match) {
@@ -223,11 +238,29 @@ export async function findNestedJarClasses(args: {
       }
       matches.set(match.qualifiedName, match);
       if (isQualified || matches.size >= args.limit) {
-        break inventory;
+        return true;
       }
     }
-  }
+    return false;
+  };
 
+  // Bundled jars that were extracted before stay readable when the outer jar is gone.
+  let unreadable: unknown;
+  const own = await shellClassEntries(args.artifact).catch((error) => {
+    unreadable = error;
+    return new Set<string>();
+  });
+  if (collect(own)) return [...matches.values()];
+  const outerJarPath = args.artifact.binaryJarPath;
+  if (outerJarPath) {
+    for (const entryName of args.artifact.provenance?.nestedJars ?? []) {
+      const loaded = await loadNestedJarClassSet({
+        cacheDir: args.cacheDir, outerJarPath, outerSignature: args.artifact.artifactId, entryName
+      });
+      if (loaded && collect(loaded.classSet)) break;
+    }
+  }
+  if (unreadable && matches.size === 0) throw unreadable;
   return [...matches.values()];
 }
 

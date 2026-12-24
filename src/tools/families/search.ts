@@ -148,8 +148,8 @@ const SAME_NAMESPACE_NOISE: ReadonlySet<string> = new Set(["search-query-not-qua
 const GENERIC_SHELL_SENTENCE =
   /^This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them\.(?: It bundles [\s\S]*?\.)? Use find-class on this artifact to search the bundled class inventories; get-class-source and get-class-members read a found class from its nested jar, and the artifactId that get-class-source then returns covers that one nested jar only\.$/;
 
-/** Whether `warning` is the service's Jar-in-Jar shell warning, in either form. */
-function isShellJarWarning(warning: string): boolean {
+/** Whether `warning` is the service's empty shell warning, in either form. */
+function isEmptyShellWarning(warning: string): boolean {
   return warning.startsWith(FABRIC_UMBRELLA_WARNING_OPENING) || GENERIC_SHELL_SENTENCE.test(warning);
 }
 
@@ -178,7 +178,7 @@ function isTokenIndexUnavailable(warning: string): boolean {
  * `partial` when the service reports an incomplete search; otherwise `ok`
  * with hits. A search without hits is `unavailable` when it could not have
  * found a hit. The token index may be unavailable, the artifact may be a
- * Jar-in-Jar shell, or a symbol query in
+ * shell without indexed source, or a symbol query in
  * another namespace than the artifact's could not be translated from
  * `mapping`. Any other search without hits is `not_found`.
  */
@@ -191,7 +191,7 @@ function searchStatus(
   if (truncation.length > 0) return "partial";
   if (output.hits.length > 0) return "ok";
   const warnings = output.warnings ?? [];
-  if (warnings.some(isTokenIndexUnavailable) || warnings.some((warning) => isShellJarWarning(warning))) return "unavailable";
+  if (warnings.some(isTokenIndexUnavailable) || warnings.some((warning) => isEmptyShellWarning(warning))) return "unavailable";
   const untranslated =
     input.intent === "symbol" &&
     !sameNamespace &&
@@ -386,10 +386,9 @@ function followUp(
     };
   }
   // A scope that matches no indexed path searches no file in any mode, and a
-  // shell's own index holds none of its bundled classes, so neither retry below
-  // can find a hit.
+  // shell without indexed source has no files to retry either.
   if (output.hits.length > 0 || (output.warnings ?? []).some(
-    (warning) => UNMATCHED_SCOPE_SENTENCE.test(warning) || isShellJarWarning(warning)
+    (warning) => UNMATCHED_SCOPE_SENTENCE.test(warning) || isEmptyShellWarning(warning)
   )) return undefined;
   const pipeRetry = pipeSearchedLiterally(input) && !hasQualifiedSymbolAlternative(input);
   const groupedQuery = pipeRetry ? groupedPipeQueryAsRegex(input.query, input.intent) : undefined;
@@ -438,7 +437,7 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
   description:
     "Search one artifact's indexed source: declarations by name (intent symbol, default), file text (text) or " +
     "file paths (path). status: ok, not_found, partial (incomplete) or unavailable (untranslated query, " +
-    "unavailable token index or Jar-in-Jar shell). Pages with cursor.",
+    "unavailable token index or unindexed shell). Pages with cursor.",
   annotations: { readOnlyHint: true },
   inputSchema: sourceSearchInput,
   examples: [

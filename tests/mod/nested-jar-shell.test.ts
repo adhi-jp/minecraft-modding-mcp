@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { __getZipOpenCount, __resetZipOpenCount } from "../../src/source-jar-reader.ts";
 import { SourceService } from "../../src/source-service.ts";
+import { createError, ERROR_CODES } from "../../src/errors.ts";
+import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
@@ -460,4 +462,268 @@ test("shell detection does not read a fabric.mod.json above the metadata limit",
     "custom/lib.jar": await buildInnerJarBytes({ "com/example/Lib.class": buildClassFile({ internalName: "com/example/Lib" }) })
   });
   assert.deepEqual(await detectShellJarInventory(withinLimit), ["custom/lib.jar"], "positive control");
+});
+
+async function smallMod(count = 1) {
+  const root = await mkdtemp(join(tmpdir(), "small-shell-"));
+  const value = join(root, "small.jar");
+  const vineflowerJarPath = join(root, "vineflower.jar");
+  const own = Object.fromEntries(Array.from({ length: count }, (_, i) => [
+    `own/Api${i}.class`, buildClassFile({ internalName: `own/Api${i}` })
+  ]));
+  const nested = await buildInnerJarBytes({
+    "own/Api0.class": own["own/Api0.class"]!,
+    "own/Api0.java": "package own;\npublic class Api0 { int shadow; }",
+    "lib/Api0.class": buildClassFile({ internalName: "lib/Api0" }),
+    "lib/Api0.java": "package lib;\npublic class Api0 { int bundled; }"
+  });
+  await createShellJar(value, { "META-INF/jars/lib.jar": nested }, { extraEntries: own });
+  const service = new SourceService(buildTestConfig(root, { vineflowerJarPath }));
+  const request = { target: { kind: "jar" as const, value }, mapping: "obfuscated" as const };
+  const install = () => writeFile(vineflowerJarPath, "PK");
+  let failure = "";
+  const runs = mockJavaRunner(async ({ args }) => {
+    if (failure === "timeout") throw createError({ code: ERROR_CODES.JAVA_PROCESS_FAILED, message: "Java process timed out." });
+    if (failure === "process") return { exitCode: 1, stdoutTail: "", stderrTail: "failed" };
+    const directory = join(args.at(-1)!, "own");
+    await mkdir(directory, { recursive: true });
+    for (let i = failure === "partial" ? 1 : 0; i < count; i++) {
+      await writeFile(join(directory, `Api${i}.java`), `package own;\npublic class Api${i} { int outerMarker; }`);
+    }
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  }, async () => {
+    if (failure === "java") throw createError({ code: ERROR_CODES.JAVA_UNAVAILABLE, message: "No Java" });
+  });
+  return { root, service, request, install, runs, fail: (mode: string) => { failure = mode; } };
+}
+
+test("a shell indexes its own source, prefers it to duplicates and still searches and redirects to libraries", async () => {
+  const { service, request, install, runs } = await smallMod();
+  await install();
+  const resolved = await service.resolveArtifact(request);
+  const { artifactId } = resolved;
+  assert.equal(resolved.isDecompiled, false);
+  assert.ok(resolved.qualityFlags.includes("shell-jar"));
+  assert.deepEqual(resolved.provenance.nestedJars, ["META-INF/jars/lib.jar"]);
+  const lookup = { artifactId, className: "Api0" };
+  const before = await service.findClassIncludingNested(lookup);
+  assert.equal(runs.calls.length, 0);
+  const read = { artifactId, className: "own.Api0", mode: "full" as const };
+  const own = await service.getClassSource(read);
+  assert.ok(own.qualityFlags.includes("decompiled-source-signatures-unverified"));
+  assert.equal((await service.getClassSource({ ...read, allowDecompile: false })).sourceText, own.sourceText);
+  assert.match(own.sourceText, /outerMarker/);
+  assert.equal(own.artifactId, artifactId);
+  assert.equal(own.provenance?.nestedJar, undefined);
+  const found = await service.findClassIncludingNested(lookup);
+  assert.deepEqual(found, before);
+  assert.deepEqual(found.matches.map((m) => m.qualifiedName), ["own.Api0", "lib.Api0"]);
+  assert.equal(found.total, 2);
+  assert.equal((await service.findClassIncludingNested({ artifactId, className: "Api0", limit: 1 })).total, 1);
+  const bundled = await service.getClassSource({ artifactId, className: "lib.Api0", mode: "full" });
+  assert.match(bundled.sourceText, /bundled/);
+  assert.equal(bundled.provenance?.nestedJar?.shellArtifactId, artifactId);
+  const search = await service.searchClassSource({ artifactId, query: "outerMarker", intent: "text" });
+  assert.equal(search.hits.length, 1);
+  assert.equal((await service.searchClassSource({ artifactId, query: "bundled", intent: "text" })).hits.length, 0);
+  assert.equal((await service.resolveArtifact(request)).isDecompiled, true);
+  assert.equal(runs.calls.length, 1);
+});
+
+for (const [failure, code] of [
+  ["missing", "ERR_DECOMPILER_UNAVAILABLE"],
+  ["process", "ERR_DECOMPILER_FAILED"],
+  ["java", "ERR_JAVA_UNAVAILABLE"],
+  ["timeout", "ERR_JAVA_PROCESS_FAILED"],
+  ["declined", "ERR_DECOMPILE_DISABLED"]
+] as const) {
+  test(`a shell survives ${failure} decompilation and retries on a later own-class read`, async () => {
+    const { service, request, install, fail, runs } = await smallMod();
+    fail(failure);
+    if (failure !== "missing") await install();
+    const allowDecompile = failure !== "declined";
+    const resolved = await service.resolveArtifact({ ...request, allowDecompile });
+    const { artifactId } = resolved;
+    assert.ok(resolved.qualityFlags.includes("shell-jar"));
+    assert.equal(resolved.isDecompiled, false);
+    assert.equal(service.indexMetaRepo.get(artifactId)?.filesCount, 0);
+    const read = { artifactId, mode: "full" as const, allowDecompile };
+    await assert.rejects(service.getClassSource({ ...read, className: "own.Api0" }), { code });
+    await assert.rejects(service.getClassSource({ ...request, allowDecompile, className: "own.Api0" }), { code });
+    assert.match((await service.getClassSource({ ...read, className: "lib.Api0" })).sourceText, /bundled/);
+    await assert.rejects(service.getClassSource({ ...read, className: "absent.Other" }), { code: "ERR_CLASS_NOT_FOUND" });
+    if (!allowDecompile) assert.equal(runs.calls.length, 0);
+    fail("");
+    if (failure === "missing") await install();
+    const own = await service.getClassSource({ artifactId, className: "own.Api0", mode: "full" });
+    assert.match(own.sourceText, /outerMarker/);
+  });
+}
+
+test("a bundled copy never stands in for a shell's own class that the decompiler left out", async () => {
+  const { service, request, install, fail, runs } = await smallMod(2);
+  await install();
+  fail("partial");
+  const { artifactId } = await service.resolveArtifact(request);
+  const read = (className: string) => service.getClassSource({ artifactId, className, mode: "full" });
+  assert.match((await read("own.Api1")).sourceText, /outerMarker/);
+  await assert.rejects(read("own.Api0"), { code: "ERR_CLASS_NOT_FOUND" });
+  await assert.rejects(service.getClassSource({ artifactId, className: "own.Api0", allowDecompile: false }), {
+    code: "ERR_CLASS_NOT_FOUND"
+  });
+  assert.equal(runs.calls.length, 1);
+});
+
+for (const route of ["target", "artifactId"]) {
+  test(`an old empty shell index recovers once by ${route} at the eight-class ceiling`, async (t) => {
+    const { root, service, request, install, runs } = await smallMod(8);
+    const { resolveArtifact } = await import("../../src/source/artifact-resolver.ts");
+    const { artifactId } = route === "target" ? await service.resolveArtifact(request)
+      : await resolveArtifact(service, request, "members");
+    const old = service.indexMetaRepo.get(artifactId)!;
+    assert.equal(old.filesCount, 0);
+    assert.equal(old.indexSchemaVersion, 3);
+    await install();
+    const other = join(root, "other-sources.jar");
+    await createJar(other, { "plain/Other.java": "package plain;\npublic class Other {}" });
+    const regular = { target: { kind: "jar" as const, value: other } };
+    const regularId = (await service.resolveArtifact(regular)).artifactId;
+    const rebuild = t.mock.method(service.metrics, "recordReindex");
+    const read = () => service.getClassSource({
+      ...(route === "target" ? request : { artifactId }), className: "own.Api7", mode: "full"
+    });
+    assert.match((await read()).sourceText, /outerMarker/);
+    assert.equal(service.indexMetaRepo.get(artifactId)?.filesCount, 8);
+    await read();
+    assert.equal(runs.calls.length, 1);
+    assert.equal((await service.indexArtifact({ artifactId })).reindexed, false);
+    await service.resolveArtifact(regular);
+    assert.equal((await service.findClassIncludingNested({ artifactId: regularId, className: "Other" })).total, 1);
+    assert.equal(rebuild.mock.callCount(), 1);
+  });
+}
+
+test("jarjar alone never makes a shell and a classless shell never invokes Java", async () => {
+  const { detectShellJarInventory } = await import("../../src/source/nested-jars.ts");
+  const root = await mkdtemp(join(tmpdir(), "shell-zero-"));
+  const path = join(root, "zero.jar");
+  const inner = await buildInnerJarBytes({ "lib/Api.class": buildClassFile({ internalName: "lib/Api" }) });
+  await createJar(path, { "META-INF/jarjar/lib.jar": inner });
+  assert.equal(await detectShellJarInventory(path), undefined);
+  await createShellJar(path, { "META-INF/jars/lib.jar": inner });
+  const vineflowerJarPath = join(root, "vineflower.jar");
+  await writeFile(vineflowerJarPath, "PK");
+  let checks = 0;
+  const runs = mockJavaRunner(async () => {
+    throw createError({ code: ERROR_CODES.JAVA_PROCESS_FAILED, message: "test failure" });
+  }, async () => { checks++; });
+  const service = new SourceService(buildTestConfig(root, { vineflowerJarPath }));
+  const target = { kind: "jar" as const, value: path };
+  const { artifactId, isDecompiled } = await service.resolveArtifact({ target });
+  assert.equal(isDecompiled, false);
+  assert.equal((await service.resolveArtifact({ target, allowDecompile: false })).artifactId, artifactId);
+  assert.equal((await service.findClassIncludingNested({ artifactId, className: "Api" })).total, 1);
+  assert.equal(runs.calls.length, 0);
+  for (const entry of ["META-INF/versions/9/module-info", "module-info", "own/package-info", "META-INF/versions/9/own/Api"]) {
+    const value = join(root, entry.replaceAll("/", "-") + ".jar");
+    await createShellJar(value, { "META-INF/jars/lib.jar": inner }, {
+      extraEntries: { [entry + ".class"]: buildClassFile({ internalName: entry }) }
+    });
+    const { artifactId } = await service.resolveArtifact({ target: { ...target, value } });
+    assert.equal((await service.findClassIncludingNested({ artifactId, className: entry })).total, 0);
+    assert.deepEqual((await service.listArtifactFiles({ artifactId })).items, []);
+    assert.equal((await service.searchClassSource({ artifactId, query: "Api" })).hits.length, 0);
+    assert.equal((await service.indexArtifact({ artifactId })).reindexed, false);
+    assert.equal((await service.indexArtifact({ artifactId, force: true })).counts.files, 0);
+  }
+  assert.equal(checks, 0);
+  assert.equal(runs.calls.length, 0);
+  const value = join(root, "own.jar");
+  await createShellJar(value, { "META-INF/jars/lib.jar": inner }, {
+    extraEntries: { "own/Api.class": buildClassFile({ internalName: "own/Api" }) }
+  });
+  const control = await service.resolveArtifact({ target: { ...target, value } });
+  await assert.rejects(service.indexArtifact({ artifactId: control.artifactId }), { code: "ERR_JAVA_PROCESS_FAILED" });
+  assert.equal(checks, 1);
+  assert.equal(runs.calls.length, 1);
+});
+
+test("concurrent shell source reads share a build, and a failed forced rebuild preserves it", async () => {
+  const { service, request, install, runs, fail } = await smallMod(2);
+  await install();
+  const { artifactId } = await service.resolveArtifact(request);
+  const sources = await Promise.all(["own.Api0", "own.Api1"].map((className) =>
+    service.getClassSource({ artifactId, className, mode: "full" })));
+  for (const source of sources) assert.match(source.sourceText, /outerMarker/);
+  assert.equal(runs.calls.length, 1);
+  const good = service.indexMetaRepo.get(artifactId);
+  fail("timeout");
+  await assert.rejects(service.indexArtifact({ artifactId, force: true }), { code: "ERR_JAVA_PROCESS_FAILED" });
+  assert.equal(runs.calls.length, 2);
+  assert.deepEqual(service.indexMetaRepo.get(artifactId), good);
+  assert.match((await service.getClassSource({ ...request, className: "own.Api0", mode: "full" })).sourceText, /outerMarker/);
+  assert.equal(runs.calls.length, 2);
+  fail("");
+  const rebuilt = await service.indexArtifact({ artifactId, force: true });
+  assert.equal(rebuilt.counts.files, 2);
+  assert.equal(rebuilt.reason, "force");
+  assert.equal(runs.calls.length, 3);
+  assert.deepEqual((await readdir(service.config.cacheDir)).filter((name) => name.startsWith("shell-")), []);
+});
+
+test("an unavailable shell jar leaves its index alone, whether empty or built", async () => {
+  const { service, request, install, runs } = await smallMod();
+  await install();
+  const { artifactId } = await service.resolveArtifact(request);
+  const path = request.target.value;
+  const missing = { code: "ERR_JAR_NOT_FOUND" };
+  const read = () => service.getClassSource({ artifactId, className: "own.Api0", mode: "full" });
+  await rename(path, path + ".away");
+  assert.deepEqual((await service.listArtifactFiles({ artifactId })).items, []);
+  await assert.rejects(service.findClassIncludingNested({ artifactId, className: "own.Api0" }), missing);
+  await assert.rejects(read(), missing);
+  await assert.rejects(service.indexArtifact({ artifactId, force: true }), missing);
+  assert.equal(service.indexMetaRepo.get(artifactId)?.filesCount, 0);
+  assert.equal(runs.calls.length, 0);
+  await rename(path + ".away", path);
+  assert.equal((await service.indexArtifact({ artifactId })).counts.files, 1);
+  assert.equal(runs.calls.length, 1);
+  await rename(path, path + ".away");
+  await assert.rejects(service.indexArtifact({ artifactId, force: true }), missing);
+  assert.match((await read()).sourceText, /outerMarker/);
+  assert.equal(runs.calls.length, 1);
+});
+
+test("a shell inside a shell reads its own classes from the inner jar", async () => {
+  const { service, request, install, runs } = await smallMod();
+  await install();
+  const outer = join(request.target.value, "..", "outer.jar");
+  await createShellJar(outer, { "META-INF/jars/small.jar": await readFile(request.target.value) });
+  const { artifactId } = await service.resolveArtifact({ target: { ...request.target, value: outer } });
+  const read = (allowDecompile: boolean) =>
+    service.getClassSource({ artifactId, className: "own.Api0", mode: "full", allowDecompile });
+  await assert.rejects(read(false), { code: "ERR_DECOMPILE_DISABLED" });
+  assert.equal(runs.calls.length, 0);
+  const source = await read(true);
+  assert.match(source.sourceText, /outerMarker/);
+  assert.equal(source.provenance?.nestedJar?.entryName, "META-INF/jars/small.jar");
+  assert.equal(runs.calls.length, 1);
+  assert.equal((await read(false)).sourceText, source.sourceText);
+});
+
+test("source reads waiting for a shell's registration build its index once, also in a missing cache folder", async () => {
+  const { buildShellIndex } = await import("../../src/source/indexer.ts");
+  const { service, request, install, runs } = await smallMod(2);
+  await install();
+  const { artifactId } = await service.resolveArtifact(request);
+  await rm(service.config.cacheDir, { recursive: true, force: true });
+  const ingests = service.state.inflightArtifactIngests;
+  let register!: () => void;
+  ingests.set(artifactId, new Promise<void>((resolve) => { register = resolve; }).then(() => { ingests.delete(artifactId); }));
+  const builds = [1, 2].map(() => buildShellIndex(service, service.getArtifact(artifactId)));
+  assert.equal(runs.calls.length, 0);
+  register();
+  await Promise.all(builds);
+  assert.equal(service.indexMetaRepo.get(artifactId)?.filesCount, 2);
+  assert.equal(runs.calls.length, 1);
 });

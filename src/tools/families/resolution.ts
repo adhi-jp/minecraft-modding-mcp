@@ -610,14 +610,12 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
       serviceSuggestedCalls = serviceSuggestedCalls.filter((suggestion) => !readsArtifact(suggestion, target.artifactId));
     }
 
-    // A shell's own index holds none of its bundled classes, so a miss after
-    // searching the bundled jars shows only that those jars lack the class.
     if (library === undefined && classes.length === 0 && candidateCount === 0 && searchedBundledInventories(target)) {
       warnings.push({
         code: "bundled-modules-only",
         severity: "info",
         message:
-          "This artifact is a Jar-in-Jar shell: the search covered the class inventories of the bundled jars it could read " +
+          "This artifact is a Jar-in-Jar shell: the search covered its own classes and the class inventories of the bundled jars it could read " +
           `and found no class named "${input.className}". ` +
           "A class of a module that ships outside this artifact has to be searched through that module's own target."
       });

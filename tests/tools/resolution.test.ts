@@ -1169,7 +1169,7 @@ test("class-find keeps qualified loader matches in partial Loom indexes and skip
   assert.equal(binaryLookups, 1, "a dotted nested name alone does not establish a library package");
 });
 
-test("class-find on a Jar-in-Jar shell that finds nothing says only the bundled modules were searched and offers the module's own target", async () => {
+test("class-find on a Jar-in-Jar shell that finds nothing describes the own and bundled classes searched and offers the module's own target", async () => {
   const dir = mkdtempSync(join(root, "class-find-shell-"));
   const nestedPath = "META-INF/jars/fabric-api-base-2.0.6.jar";
   const inner = await buildInnerJarBytes({
@@ -1209,9 +1209,10 @@ test("class-find on a Jar-in-Jar shell that finds nothing says only the bundled 
   const umbrella = await find("find-shell-umbrella", missing, 7);
   assert.equal(umbrella.result!.status, "not_found", JSON.stringify(umbrella));
   assert.equal(shellWarning(umbrella)?.severity, "info");
+  assert.ok(!umbrella.meta.warnings?.some((w) => w.code === "shell-index-failed"));
   assert.equal(
     shellWarning(umbrella)?.message,
-    "This artifact is a Jar-in-Jar shell: the search covered the class inventories of the bundled jars it could read " +
+    "This artifact is a Jar-in-Jar shell: the search covered its own classes and the class inventories of the bundled jars it could read " +
       `and found no class named "${missing}". ` +
       "A class of a module that ships outside this artifact has to be searched through that module's own target."
   );
@@ -1678,4 +1679,217 @@ test("file-read distinguishes a server cap from the caller's maxBytes and keeps 
     assert.equal(envelope.meta.truncation, undefined);
     assert.equal(envelope.meta.warnings?.some((w) => /512 KiB/.test(w.message)) ?? false, false);
   }
+});
+
+test("class-find includes a shell's own class entries alongside its bundled classes and describes both on a miss", async () => {
+  const dir = mkdtempSync(join(root, "class-find-own-"));
+  const binaryJarPath = join(dir, "shell.jar");
+  const entry = "META-INF/jars/lib.jar";
+  await createShellJar(binaryJarPath, { [entry]: await buildInnerJarBytes({
+    "lib/Api.class": buildClassFile({ internalName: "lib/Api" }),
+    "own/Api.class": buildClassFile({ internalName: "own/Api" })
+  }) }, { extraEntries: { "own/Api.class": buildClassFile({ internalName: "own/Api" }) } });
+  const service = new SourceService(buildTestConfig(dir));
+  const artifactId = "find-own";
+  seedIndexedArtifact(service, {
+    artifactId, origin: "local-jar", requestedMapping: "obfuscated", mappingApplied: "obfuscated",
+    binaryJarPath, qualityFlags: ["shell-jar"], isDecompiled: true,
+    provenance: {
+      target: { kind: "jar", value: binaryJarPath }, resolvedAt: new Date().toISOString(),
+      resolvedFrom: { origin: "local-jar", binaryJarPath }, transformChain: [], nestedJars: [entry]
+    },
+    files: [{ filePath: "own/Api.java", content: "package own;\npublic class Api {}" }],
+    symbols: [{ filePath: "own/Api.java", symbolKind: "class", symbolName: "Api", qualifiedName: "own.Api", line: 2 }]
+  });
+  const find = async (className: string) => (await runCatalogTool(specOf("class-find"), {
+    target: { kind: "artifact", artifactId }, className
+  }, injectedRuntime(service))).structuredContent as Envelope;
+  const found = await find("Api");
+  assert.equal(found.result!.status, "ambiguous");
+  assert.equal(found.result!.classes[0].line, 1);
+  assert.deepEqual(found.result!.classes.map((item: { className: string }) => item.className), ["own.Api", "lib.Api"]);
+  const missing = await find("Missing");
+  assert.equal(missing.result?.status, "not_found", JSON.stringify(missing));
+  assert.match(missing.meta.warnings!.find((w) => w.code === "bundled-modules-only")!.message, /own.*bundled/);
+});
+
+async function shellTools(decompiler: "local" | "missing" | "download" = "local") {
+  const dir = mkdtempSync(join(root, "shell-index-"));
+  const jarPath = join(dir, "shell.jar");
+  const vineflowerJarPath = join(dir, "vineflower.jar");
+  if (decompiler === "local") writeFileSync(vineflowerJarPath, "PK");
+  const nested = await buildInnerJarBytes({
+    "lib/Main.class": buildClassFile({ internalName: "lib/Main" }),
+    "lib/Main.java": "package lib;\npublic class Main { int bundled; }"
+  });
+  await createShellJar(jarPath, { "META-INF/jars/lib.jar": nested }, {
+    extraEntries: { "own/Main.class": buildClassFile({ internalName: "own/Main" }) }
+  });
+  const service = new SourceService(buildTestConfig(dir, { vineflowerJarPath: decompiler === "download" ? undefined : vineflowerJarPath }));
+  const runtime = { ...injectedRuntime(service), config: service.config };
+  const target = { kind: "jar", jarPath };
+  const call = async (tool: string, params: Record<string, unknown>) => {
+    const spec = CATALOG_TOOL_SPECS.find((entry) => entry.name === tool)!;
+    const reply = (await runCatalogTool(spec, { target, ...params }, runtime)).structuredContent as Envelope;
+    return reply;
+  };
+  const resolve = async () => ({ jarPath, artifactId: (await service.resolveArtifact({ target: { kind: "jar", value: jarPath } })).artifactId });
+  return Object.assign(call, { resolve });
+}
+
+test("class-find lists both simple-name matches even if Java fails, and only source reads retry", async () => {
+  const call = await shellTools();
+  const runs = mockJavaRunner(async () => ({ exitCode: 1, stdoutTail: "", stderrTail: "failed" }));
+  const find = async () => {
+    const reply = await call("class-find", { className: "Main" });
+    assert.equal(reply.result!.status, "ambiguous");
+    assert.deepEqual(reply.result!.classes.map((c: { className: string }) => c.className), ["own.Main", "lib.Main"]);
+    assert.ok(!reply.meta.warnings?.some((w) => w.code === "shell-index-failed"));
+  };
+  await find();
+  const declined = await call("source-read", { classes: ["own.Main"], allowDecompile: false });
+  assert.equal(declined.result!.items[0].error.code, "ERR_DECOMPILE_DISABLED");
+  assert.ok(!declined.meta.warnings?.some((w) => w.code === "shell-index-failed"));
+  assert.equal(runs.calls.length, 0);
+  for (const attempts of [1, 2]) {
+    const read = await call("source-read", { classes: ["own.Main"] });
+    assert.equal(read.result!.items[0].error.code, "ERR_DECOMPILER_FAILED");
+    assert.doesNotMatch(JSON.stringify(read), /no artifact was created/);
+    await find();
+    assert.equal(runs.calls.filter(({ args }) => args.includes("-rbr=1")).length, attempts);
+  }
+});
+
+test("bundled classes that were read once stay readable after the outer jar moved", async () => {
+  const call = await shellTools();
+  const { artifactId, jarPath } = await call.resolve();
+  const target = { kind: "artifact", artifactId };
+  const read = async (name: string) => {
+    const found = await call("class-find", { target, className: name });
+    const source = await call("source-read", { target, classes: [name] });
+    return [found.error?.code ?? found.result!.status, source.result!.items[0].error?.code ?? source.result!.items[0].status];
+  };
+  assert.deepEqual(await read("lib.Main"), ["ok", "ok"]);
+  renameSync(jarPath, `${jarPath}.moved`);
+  assert.deepEqual(await read("lib.Main"), ["ok", "ok"]);
+  assert.deepEqual(await read("own.Main"), ["ERR_JAR_NOT_FOUND", "ERR_JAR_NOT_FOUND"]);
+});
+
+test("reading bytecode and files of a shell leaves its source index to the first call that needs it", async () => {
+  const call = await shellTools();
+  const runs = mockJavaRunner(async ({ args }) => {
+    const dir = join(args.at(-1)!, "own");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "Main.java"), "package own;\npublic class Main {}");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  for (let round = 0; round < 2; round++) {
+    assert.equal((await call("member-list", { classes: ["own.Main"] })).result!.items[0].status, "ok");
+    assert.equal((await call("member-list", { classes: ["own.Wrong"] })).result!.items[0].status, "not_found");
+    assert.equal((await call("file-read", { filePath: "fabric.mod.json" })).result!.deliveryMode, "jar-read-through");
+    assert.equal((await call("file-read", { filePath: "lib/Main.java" })).error?.code, "ERR_FILE_NOT_FOUND");
+    assert.deepEqual((await call("file-list", { entries: "jar", prefix: "own/" })).result!.files, ["own/Main.class"]);
+  }
+  assert.equal(runs.calls.length, 0);
+  assert.equal((await call("source-read", { classes: ["own.Main"] })).result!.items[0].status, "ok");
+  assert.equal(runs.calls.length, 1);
+});
+
+test("class-find searches both inventories by stored artifact ID without indexing", async () => {
+  const call = await shellTools();
+  const resolved = await call("artifact-resolve", { allowDecompile: false });
+  const target = { kind: "artifact", artifactId: resolved.result!.artifact.artifactId };
+  const runs = mockJavaRunner(async ({ args }) => {
+    const dir = join(args.at(-1)!, "own");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "Main.java"), "package own;\npublic class Main {}");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const missing = await call("class-find", { target, className: "Missing" });
+  assert.match(missing.meta.warnings!.find((w) => w.code === "bundled-modules-only")!.message, /own.*bundled/);
+  assert.equal((await call("class-find", { target, className: "own.Main" })).result!.status, "ok");
+  assert.equal(runs.calls.length, 0);
+  assert.equal((await call("artifact-index", { target })).result!.artifact.counts.files, 1);
+  assert.equal(runs.calls.length, 1);
+});
+
+for (const [tool, params, cause] of [
+  ["file-list", {}, /Decompilation failed/i],
+  ["source-search", { query: "Main" }, /No Java/]
+] as const) {
+  test(`${tool} reports why a shell's own classes could not be indexed and when it retries`, async () => {
+    const call = await shellTools();
+    let failing = true;
+    const runs = mockJavaRunner(async ({ args }) => {
+      if (failing) return { exitCode: 1, stdoutTail: "", stderrTail: "failed" };
+      const dir = join(args.at(-1)!, "own");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "Main.java"), "package own;\npublic class Main {}");
+      return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+    }, async () => {
+      if (failing && tool === "source-search") throw createError({ code: ERROR_CODES.JAVA_UNAVAILABLE, message: "No Java" });
+    });
+    const reply = await call(tool, params);
+    const warnings = reply.meta.warnings?.filter((w) => w.code === "shell-index-failed") ?? [];
+    assert.equal(warnings.length, 1, JSON.stringify(reply.meta.warnings));
+    assert.equal(warnings[0].severity, "warning");
+    assert.match(warnings[0].message, /own classes/i);
+    assert.match(warnings[0].message, cause);
+    assert.match(warnings[0].message, /later call.*(retry|try again)/i);
+    if (tool === "source-search") assert.equal(reply.result!.status, "unavailable");
+    else assert.deepEqual(reply.result!.files, []);
+    const attempts = runs.calls.length;
+    failing = false;
+    const retry = await call(tool, { ...params, target: { kind: "artifact", artifactId: reply.result!.artifact.artifactId } });
+    assert.ok(!retry.meta.warnings?.some((w) => w.code === "shell-index-failed"));
+    if (tool === "source-search") assert.equal(retry.result!.status, "ok");
+    else assert.deepEqual(retry.result!.files, ["own/Main.java"]);
+    assert.equal(runs.calls.length, attempts + 1);
+  });
+}
+
+test("artifact-index returns a missing decompiler error for a shell by path or ID", async () => {
+  const call = await shellTools("missing");
+  const resolved = await call("artifact-resolve", {});
+  const target = { kind: "artifact", artifactId: resolved.result!.artifact.artifactId };
+  for (const args of [{}, { target }]) {
+    const reply = await call("artifact-index", args);
+    assert.equal(reply.error?.code, "ERR_DECOMPILER_UNAVAILABLE");
+    assert.match(reply.error!.detail, /Vineflower jar is not available/i);
+  }
+});
+
+test("file-read propagates a shell build failure and reads the indexed Java path on retry", async () => {
+  const call = await shellTools();
+  const runs = mockJavaRunner(async ({ args }) => {
+    if (runs.calls.length === 1) throw createError({ code: ERROR_CODES.JAVA_PROCESS_FAILED, message: "timeout" });
+    const dir = join(args.at(-1)!, "own");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "Main.java"), "package own;\npublic class Main {}");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const params = { filePath: "own/Main.java" };
+  assert.equal((await call("file-read", params)).error?.code, "ERR_JAVA_PROCESS_FAILED");
+  assert.match((await call("file-read", params)).result!.content, /class Main/);
+  assert.equal(runs.calls.length, 2);
+});
+
+test("a refused Vineflower download affects only calls for the shell's own source", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new TypeError("download refused"); });
+  const call = await shellTools("download");
+  const check = async () => {
+    assert.equal((await call("artifact-resolve", {})).result!.artifact.isDecompiled, false);
+    assert.equal((await call("class-find", { className: "Main" })).result!.status, "ambiguous");
+    assert.deepEqual((await call("file-list", { entries: "jar", prefix: "own/" })).result!.files, ["own/Main.class"]);
+    const read = await call("source-read", { classes: ["lib.Main"], mode: "full" });
+    assert.match(read.result!.items[0].sourceText, /bundled/);
+  };
+  await check();
+  assert.equal(fetch.mock.callCount(), 0);
+  const own = await call("source-read", { classes: ["own.Main"] });
+  assert.equal(own.result!.items[0].error.code, "ERR_REPO_FETCH_FAILED");
+  const requests = fetch.mock.callCount();
+  assert.ok(requests > 0);
+  await check();
+  assert.equal(fetch.mock.callCount(), requests);
 });

@@ -1246,7 +1246,16 @@ test("the Jar-in-Jar shell warning names the catalog tools", async () => {
   assert.equal(found.envelope.result!.status, "ok", "a shell's own class is found");
   assert.ok(messages(found.envelope)[0]!.includes("It bundles 5 jars"), "positive control: the shell warning stays");
   const missing = await search({ ...ownClass, query: "Missing" });
-  assert.equal(missing.envelope.result!.status, "unavailable");
+  assert.equal(missing.envelope.result!.status, "not_found");
+  assert.match(messages(missing.envelope)[0]!, /class-find.*bundled/);
+  assert.match(messages(missing.envelope)[0]!, /own indexed source/);
+  const scoped = await search({ ...ownClass, query: "Level", packagePrefix: "absent" });
+  assert.equal(scoped.envelope.result!.status, "not_found");
+  assert.ok(scoped.envelope.meta.warnings?.some((warning) => warning.code === "filter_matched_nothing"));
+  const text = await search({ ...ownClass, query: "Missing.token", intent: "text" });
+  assert.equal(text.envelope.result!.status, "not_found");
+  assert.ok(messages(text.envelope).some((message) => message.includes("index tokens matching")));
+  assert.equal(text.envelope.meta.nextActions?.[0]?.params.queryMode, "literal");
   const plain = await search({ target: artifactTarget(OBFUSCATED_ARTIFACT.artifactId), query: "Missing" });
   assert.equal(plain.envelope.result!.status, "not_found", "an artifact that is no shell stays not_found");
 });

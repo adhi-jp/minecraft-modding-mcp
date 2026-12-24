@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import { recordCallWarnings, shareWithinCall } from "../call-scope.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { decompileBinaryJar } from "../decompiler/vineflower.js";
 import { ERROR_CODES, createError, isAppError } from "../errors.js";
 import { log } from "../logger.js";
 import { resolveMojangTinyFile } from "../mojang-tiny-mapping-service.js";
-import { detectShellJarInventory } from "./nested-jars.js";
+import { detectShellJarInventory, shellClassEntries } from "./nested-jars.js";
 import { binarySnapshotPath, DEFERRED_SOURCE_INDEX, withBinarySnapshot } from "./binary-snapshot.js";
 import { iterateJavaEntriesAsUtf8 } from "../source-jar-reader.js";
 import type { SourceService } from "../source-service.js";
@@ -110,11 +111,9 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
   const artifact = svc.getArtifact(artifactId);
   const force = input.force ?? false;
   let meta = svc.indexMetaRepo.get(artifact.artifactId);
-  // Shell jars legitimately index zero files; without force they count as
-  // current instead of re-running shell detection on every reindex call.
-  const hasFiles = meta
-    ? meta.filesCount > 0 || artifact.qualityFlags.includes("shell-jar")
-    : false;
+  const shell = artifact.qualityFlags.includes("shell-jar");
+  const own = shell && (force || !meta?.filesCount) ? await shellClassEntries(artifact) : undefined;
+  const hasFiles = !!meta?.filesCount || (shell && !own?.size);
   const expectedSignature = artifact.artifactSignature ?? fallbackArtifactSignature(artifact.artifactId);
   const reason = resolveIndexRebuildReason({
     force,
@@ -124,9 +123,13 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
   });
 
   const deferred = artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX);
-  if (deferred || reason === "already_current") {
+  const buildShell = own?.size && reason !== "already_current";
+  if (deferred || buildShell || reason === "already_current") {
     if (deferred) {
       await getIndexedArtifact(svc, artifact.artifactId);
+      meta = svc.indexMetaRepo.get(artifact.artifactId);
+    } else if (buildShell) {
+      await buildShellIndex(svc, artifact, reason);
       meta = svc.indexMetaRepo.get(artifact.artifactId);
     } else {
       svc.metrics.recordReindexSkip();
@@ -134,7 +137,7 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
     const currentMeta = meta as ArtifactIndexMetaRow;
     return {
       artifactId: artifact.artifactId,
-      reindexed: deferred,
+      reindexed: deferred || !!buildShell,
       reason,
       counts: {
         files: currentMeta.filesCount,
@@ -142,7 +145,7 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
         ftsRows: currentMeta.ftsRowsCount
       },
       indexedAt: currentMeta.indexedAt,
-      durationMs: deferred ? currentMeta.indexDurationMs : 0,
+      durationMs: deferred || buildShell ? currentMeta.indexDurationMs : 0,
       mappingApplied: svc.reportedArtifactNamespace(artifact)
     };
   }
@@ -295,23 +298,9 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
       files.push(...extra.filter((file) => !seenPaths.has(file.filePath)));
     }
   } else if (resolved.binaryJarPath) {
-    // Jar-in-Jar shells (near-zero own classes, all content in nested jars)
-    // would decompile to zero Java files and dead-end in
-    // ERR_DECOMPILER_FAILED. Detect them before remap/decompile: the artifact
-    // is created with an empty file index, the nested-jar inventory persisted
-    // in provenance, and class-family lookups redirect into the nested jars.
-    const shellInventory = await detectShellJarInventory(resolved.binaryJarPath);
-    if (shellInventory) {
-      const qualityFlags = resolved.qualityFlags ?? [];
-      resolved.qualityFlags = qualityFlags.includes("shell-jar")
-        ? qualityFlags
-        : [...qualityFlags, "shell-jar"];
-      if (resolved.provenance) {
-        // Mutate in place: resolveArtifact holds a reference to this object
-        // for its response, mirroring the binaryJarPath swap below.
-        resolved.provenance.nestedJars = shellInventory;
-      }
-      resolved.isDecompiled = false;
+    // Resolution records the inventory. Only a source request indexes a known shell.
+    const shell = resolved.qualityFlags?.includes("shell-jar");
+    if (shell ? !resolved.isDecompiled : await registerShell(resolved)) {
       return {
         files: [],
         symbols: [],
@@ -332,9 +321,12 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
       svc.config.cacheDir,
       svc.config.vineflowerJarPath
     );
+    // A shell rebuild must run Vineflower even if a previous run left completed output.
+    if (shell) await mkdir(svc.config.cacheDir, { recursive: true });
+    const scratch = shell ? await mkdtemp(join(svc.config.cacheDir, "shell-")) : undefined;
     const decompileStartedAt = performance.now();
     try {
-      const decompileResult = await decompileBinaryJar(decompileInputJarPath, svc.config.cacheDir, {
+      const decompileResult = await decompileBinaryJar(decompileInputJarPath, scratch ?? svc.config.cacheDir, {
         vineflowerJarPath: vineflowerPath,
         artifactIdCandidate: resolved.artifactId,
         timeoutMs: 120_000,
@@ -348,7 +340,7 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
         contentHash: createHash("sha256").update(entry.content).digest("hex")
       }));
     } catch (caughtError) {
-      if (isAppError(caughtError) && caughtError.code === ERROR_CODES.DECOMPILER_FAILED) {
+      if (!shell && isAppError(caughtError) && caughtError.code === ERROR_CODES.DECOMPILER_FAILED) {
         // Initial resolution has no queryable ID on failure. A bytecode listing
         // has already published an ID that remains usable if its source index fails.
         const hasBytecode = svc.artifactsRepo.getArtifact(resolved.artifactId)?.qualityFlags.includes(DEFERRED_SOURCE_INDEX);
@@ -372,6 +364,7 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
       }
       throw caughtError;
     } finally {
+      if (scratch) await rm(scratch, { recursive: true, force: true });
       svc.metrics.recordDuration("decompile_duration_ms", Math.round(performance.now() - decompileStartedAt));
     }
   } else {
@@ -437,6 +430,16 @@ export function getArtifact(svc: SourceService, artifactId: string): ArtifactRow
   return artifact;
 }
 
+async function registerShell(resolved: ResolvedSourceArtifact): Promise<boolean> {
+  if (!resolved.binaryJarPath) return false;
+  const inventory = await detectShellJarInventory(resolved.binaryJarPath);
+  if (!inventory) return false;
+  resolved.qualityFlags = [...(resolved.qualityFlags ?? []), "shell-jar"];
+  if (resolved.provenance) resolved.provenance.nestedJars = inventory;
+  resolved.isDecompiled = false;
+  return true;
+}
+
 /** Reflect the indexed shell state in this caller's resolver result. */
 function reconcileShellState(resolved: ResolvedSourceArtifact, stored: ArtifactRow): void {
   if (!stored.qualityFlags.includes("shell-jar")) return;
@@ -449,7 +452,7 @@ function reconcileShellState(resolved: ResolvedSourceArtifact, stored: ArtifactR
   if (resolved.provenance && persistedInventory && !resolved.provenance.nestedJars) {
     resolved.provenance.nestedJars = persistedInventory;
   }
-  resolved.isDecompiled = false;
+  resolved.isDecompiled = stored.isDecompiled;
 }
 
 export async function ingestIfNeeded(
@@ -513,9 +516,8 @@ export async function ingestIfNeeded(
     return;
   }
 
-  // An earlier cache check cannot authorize a rebuild: another process can
-  // evict the index. A call that declined decompilation requires a current index.
-  if (decompileDeclined) {
+  // A cold shell can be registered without decompiling anything.
+  if (decompileDeclined && !await registerShell(resolved)) {
     throw decompileDeclined();
   }
 
@@ -547,18 +549,22 @@ export async function ingestIfNeeded(
   const ingestPromise = !existing && deferSourceIndex && resolved.binaryJarPath
     ? registerBinaryMembers(svc, resolved, resolved.binaryJarPath)
     : rebuildMissingArtifactIndex(svc, resolved, reason);
-  svc.state.inflightArtifactIngests.set(resolved.artifactId, ingestPromise);
+  await trackIngest(svc, resolved.artifactId, ingestPromise);
+}
+
+async function trackIngest(svc: SourceService, artifactId: string, ingestPromise: Promise<void>): Promise<void> {
+  svc.state.inflightArtifactIngests.set(artifactId, ingestPromise);
   try {
     await ingestPromise;
   } finally {
-    if (svc.state.inflightArtifactIngests.get(resolved.artifactId) === ingestPromise) {
-      svc.state.inflightArtifactIngests.delete(resolved.artifactId);
+    if (svc.state.inflightArtifactIngests.get(artifactId) === ingestPromise) {
+      svc.state.inflightArtifactIngests.delete(artifactId);
     }
   }
 }
 
 async function registerBinaryMembers(svc: SourceService, resolved: ResolvedSourceArtifact, binaryJarPath: string): Promise<void> {
-  if (await detectShellJarInventory(binaryJarPath)) {
+  if (await registerShell(resolved)) {
     return rebuildMissingArtifactIndex(svc, resolved, "missing_meta");
   }
   const timestamp = new Date().toISOString();
@@ -597,6 +603,45 @@ export async function getIndexedArtifact(svc: SourceService, artifactId: string,
   if (!artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX)) return artifact;
   await ingestIfNeeded(svc, toResolvedArtifact(artifact), decompileDeclined);
   return svc.getArtifact(artifact.artifactId);
+}
+
+export function hasIndexedFiles(svc: SourceService, artifactId: string): boolean {
+  return (svc.indexMetaRepo.get(artifactId)?.filesCount ?? svc.filesRepo.listFiles(artifactId, { limit: 1 }).items.length) > 0;
+}
+
+/** Callers check the jar directory for eligible classes before requesting source. */
+export async function buildShellIndex(
+  svc: SourceService, artifact: ArtifactRow, reason: IndexRebuildReason = "missing_meta"
+): Promise<ArtifactRow> {
+  const { artifactId } = artifact;
+  await shareWithinCall(`shell-index\u0000${artifactId}`, async () => {
+    // A pending ingest can be another build or only the registration of the shell.
+    for (let pending; (pending = svc.state.inflightArtifactIngests.get(artifactId)) !== undefined;) {
+      await pending;
+      if (hasIndexedFiles(svc, artifactId)) return;
+    }
+    if (reason === "missing_meta" && hasIndexedFiles(svc, artifactId)) return;
+    const resolved = toResolvedArtifact(svc.getArtifact(artifactId));
+    resolved.isDecompiled = true;
+    await trackIngest(svc, artifactId, rebuildMissingArtifactIndex(svc, resolved, reason));
+  });
+  return svc.getArtifact(artifactId);
+}
+
+/** Searches and source listings can still explain the bundled jars after a failed build. */
+export async function getBrowsableArtifact(svc: SourceService, artifactId: string): Promise<ArtifactRow> {
+  const artifact = await getIndexedArtifact(svc, artifactId);
+  if (!artifact.qualityFlags.includes("shell-jar") || hasIndexedFiles(svc, artifact.artifactId)) return artifact;
+  try {
+    return (await shellClassEntries(artifact)).size ? await buildShellIndex(svc, artifact) : artifact;
+  } catch (error) {
+    recordCallWarnings([{
+      code: "shell-index-failed",
+      severity: "warning",
+      message: `Could not index the shell's own classes. ${error instanceof Error ? error.message : String(error)} A later call will try again.`
+    }]);
+    return artifact;
+  }
 }
 
 /**

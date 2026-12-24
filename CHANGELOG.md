@@ -45,6 +45,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - When it translates names, `mixin-verify-target` now finds constructors, methods that the class overrides, and methods whose names the mappings leave unchanged, such as `close`. Previously the call failed because the name could not be translated. It also no longer reports a match for a method that belongs to an unrelated class.
 - `access-validate` now lists the correct descriptors when an access widener names an existing method, constructor or field with the wrong descriptor. Previously it reported the member as not found.
 - `mixin-verify-target` and `mixin-validate` now name the superclass or interface that declares a member the target class only inherits. Previously the reply only said that the member was not found.
+- A mod with up to eight classes of its own that bundles other JARs was treated as an empty container, so its own classes could not be found or read. `class-find` now lists them before the bundled classes. `source-read`, `source-search`, `file-list` and `artifact-index` decompile and index them on first use.
 
 ### Performance
 

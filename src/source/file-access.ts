@@ -19,7 +19,8 @@ import type {
   ListArtifactFilesOutput
 } from "../source-service.js";
 import { normalizeOptionalString, normalizePathStyle } from "./shared-utils.js";
-import { getIndexedArtifact } from "./indexer.js";
+import { buildShellIndex, getBrowsableArtifact, getIndexedArtifact } from "./indexer.js";
+import { shellClassEntries } from "./nested-jars.js";
 
 // Read-through delivery for non-indexed jar resources: any entry of the
 // backing jar is served directly when the source index has no row for it.
@@ -203,11 +204,16 @@ export async function getArtifactFile(svc: SourceService, input: GetArtifactFile
         }
       });
     }
-    const artifact = input.filePath.toLowerCase().endsWith(".java")
+    let artifact = input.filePath.toLowerCase().endsWith(".java")
       ? await getIndexedArtifact(svc, input.artifactId)
       : svc.getArtifact(input.artifactId);
     const normalizedPath = normalizePathStyle(input.filePath);
-    const row = svc.filesRepo.getFileContent(artifact.artifactId, normalizedPath);
+    let row = svc.filesRepo.getFileContent(artifact.artifactId, normalizedPath);
+    if (!row && normalizedPath.endsWith(".java") && artifact.qualityFlags.includes("shell-jar")
+      && (await shellClassEntries(artifact)).has(normalizedPath.slice(0, -5) + ".class")) {
+      artifact = await buildShellIndex(svc, artifact);
+      row = svc.filesRepo.getFileContent(artifact.artifactId, normalizedPath);
+    }
     if (!row && artifact.binaryJarPath) {
       return await readFileThroughJar(svc, {
         artifact,
@@ -405,7 +411,7 @@ export async function listArtifactFiles(svc: SourceService, input: ListArtifactF
       };
     }
 
-    const artifact = await getIndexedArtifact(svc, input.artifactId);
+    const artifact = await getBrowsableArtifact(svc, input.artifactId);
     const page = svc.filesRepo.listFiles(artifact.artifactId, { limit, cursor: input.cursor, prefix });
     const normalizedPrefix = normalizeOptionalString(prefix);
     let jarPrefixMatch = false;

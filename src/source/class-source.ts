@@ -21,7 +21,6 @@ import type {
   SourceMode
 } from "../source-service.js";
 import { reportedNamespace } from "../mapping-pipeline-service.js";
-import { isSecureJarEntryPath } from "../path-resolver.js";
 import type {
   ArtifactProvenance,
   ArtifactRow,
@@ -40,8 +39,8 @@ import { remapAndCountMembers, sliceMembersWithLimit, projectMembersForWire, pro
 import { collectDidYouMeanCandidates, fqnOfRow, TYPE_SYMBOL_KINDS, type DidYouMeanCandidate } from "./did-you-mean.js";
 import { matchesMemberPattern } from "./member-pattern.js";
 import { binarySnapshotPath, DEFERRED_SOURCE_INDEX } from "./binary-snapshot.js";
-import { getIndexedArtifact } from "./indexer.js";
-import { findNestedJarClasses, resolveUniqueNestedJarForClass } from "./nested-jars.js";
+import { buildShellIndex, getIndexedArtifact } from "./indexer.js";
+import { binaryClassEntries, findNestedJarClasses, resolveUniqueNestedJarForClass, shellClassEntries } from "./nested-jars.js";
 import { stripJavaNoise } from "../symbols/java-lexer.js";
 import { extractSymbolsFromCode, extractSymbolsFromSource } from "../symbols/symbol-extractor.js";
 import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "../page-cursor.js";
@@ -53,7 +52,6 @@ import {
   normalizeOptionalString,
   normalizePathStyle
 } from "./shared-utils.js";
-import { listJarEntries } from "../source-jar-reader.js";
 import { writeSourceToOutputFile } from "../text-truncate.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
 
@@ -181,7 +179,7 @@ function unobfuscatedRuntimeNamesNote(version: string): string {
  *  - a native dependency artifact, where the resolver SUBSTITUTES "obfuscated"
  *    after the mapping pipeline declines (its class names are already the
  *    library's own, so no mapping exists to ask for), and
- *  - a shell jar, which holds no classes at all — its content lives in the
+ *  - a shell jar, which bundles classes from other modules in the
  *    nested jars, and no mapping choice can change that.
  *
  * `looksLikeDeobfuscatedClassName` matches any capitalized simple name, so
@@ -1335,49 +1333,31 @@ export async function findClassIncludingNested(
   svc: SourceService,
   input: FindClassRequest
 ): Promise<FindClassOutput> {
-  await getIndexedArtifact(svc, input.artifactId.trim());
-  const indexed = findClass(svc, input);
-  if (indexed.total > 0) {
-    return indexed;
+  const artifact = await getIndexedArtifact(svc, input.artifactId.trim());
+  if (!artifact.qualityFlags.includes("shell-jar")) return findClass(svc, input);
+  const className = input.className.trim();
+  if (!className) {
+    throw createError({ code: ERROR_CODES.INVALID_INPUT, message: "className must be non-empty." });
   }
-
-  const artifact = svc.getArtifact(input.artifactId.trim());
-  const inventory = artifact.provenance?.nestedJars;
-  if (
-    !artifact.qualityFlags.includes("shell-jar") ||
-    !artifact.binaryJarPath ||
-    !inventory ||
-    inventory.length === 0
-  ) {
-    return indexed;
-  }
-
-  const limit = Math.max(1, Math.min(input.limit ?? 20, 200));
   const matches = await findNestedJarClasses({
     cacheDir: svc.config.cacheDir,
-    outerJarPath: artifact.binaryJarPath,
-    outerSignature: artifact.artifactId,
-    inventory,
-    className: input.className,
-    limit
+    artifact,
+    className,
+    limit: Math.max(1, Math.min(input.limit ?? 20, 200))
   });
+  if (!matches.length) {
+    return finishFindClass(svc, { artifact, artifactId: artifact.artifactId, className, matches, warnings: [] });
+  }
   return {
     matches: input.classNameForm === "binary" ? matches.map(nestedJarMatchBinaryName) : matches,
     total: matches.length,
-    warnings: indexed.warnings
+    warnings: []
   };
 }
 
 /** Attribute a shared binary fallback failure only to a class that jar actually contains. */
-async function binaryContainsClass(binaryJarPath: string, lookupName: string): Promise<boolean> {
-  let entries: Set<string>;
-  try {
-    entries = await shareWithinCall(`fallback-class-entries\u0000${binaryJarPath}`, async () =>
-      new Set((await listJarEntries(binaryJarPath)).filter((entry) => entry.endsWith(".class") && isSecureJarEntryPath(entry)))
-    );
-  } catch {
-    return false;
-  }
+function binaryContainsClass(entries: Set<string> | undefined, lookupName: string): boolean {
+  if (!entries) return false;
   let binaryName = lookupName.replaceAll(".", "/");
   while (!entries.has(`${binaryName}.class`)) {
     // A dotted nested name can have several inner parts. Try moving each
@@ -1530,7 +1510,7 @@ export async function getClassSource(
       `binary-fallback\u0000${JSON.stringify(fallbackInput)}`,
       () => svc.resolveBinaryFallbackArtifact(fallbackInput)
     ).catch(async (caught: unknown) => {
-      if (await binaryContainsClass(normalizedBinaryJarPath, activeLookupClassName)) throw caught;
+      if (binaryContainsClass(await binaryClassEntries(normalizedBinaryJarPath), activeLookupClassName)) throw caught;
       return undefined;
     });
     if (!fallbackResolved && input.allowDecompile === false) {
@@ -1559,17 +1539,12 @@ export async function getClassSource(
     return true;
   };
 
-  let attemptedNestedJarRedirect = false;
   const tryNestedJarRedirect = async (lookupClassName: string): Promise<boolean> => {
-    if (attemptedNestedJarRedirect) {
-      return false;
-    }
     const inventory = activeProvenance?.nestedJars;
     const outerJarPath = normalizeOptionalString(binaryJarPath);
     if (!inventory || inventory.length === 0 || !outerJarPath) {
       return false;
     }
-    attemptedNestedJarRedirect = true;
     const shellArtifactId = activeArtifactId;
     const match = await resolveUniqueNestedJarForClass({
       cacheDir: svc.config.cacheDir,
@@ -1605,8 +1580,7 @@ export async function getClassSource(
     });
     activeArtifactId = redirectResolved.artifactId;
     activeOrigin = redirectResolved.origin;
-    // The INNER jar's derivation: the shell that bundled it holds no source of
-    // its own, so its flag says nothing about the text being returned here.
+    // Only the inner jar describes the derivation of the redirected source.
     activeIsDecompiled = redirectResolved.isDecompiled;
     activeMappingApplied = redirectResolved.mappingApplied ?? activeMappingApplied;
     activeProvenance = redirectResolved.provenance
@@ -1638,12 +1612,7 @@ export async function getClassSource(
     context: "source lookup"
   });
   let { filePath: matchedPath, row } = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
-  if (!row && (await tryNestedJarRedirect(activeLookupClassName))) {
-    const redirected = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
-    matchedPath = redirected.filePath ?? matchedPath;
-    row = redirected.row;
-  }
-  if (!row && (await tryBinaryFallback())) {
+  if (!row && !activeQualityFlags.includes("shell-jar") && await tryBinaryFallback()) {
     activeLookupClassName = await resolveArtifactClassNameForLookup(svc, {
       className,
       version,
@@ -1661,8 +1630,36 @@ export async function getClassSource(
       : fallback.row;
     matchedPath = fallback.filePath ?? matchedPath;
   }
+  const indexShellClass = async (): Promise<boolean> => {
+    const shell = svc.getArtifact(activeArtifactId);
+    if (!binaryContainsClass(await shellClassEntries(shell), activeLookupClassName)) return false;
+    if (input.allowDecompile === false && !shell.isDecompiled) {
+      throw buildClassDecompileDeclinedError({
+        artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping,
+        nestedJarEntry: activeProvenance?.nestedJar?.entryName
+      });
+    }
+    activeIsDecompiled = (await buildShellIndex(svc, shell)).isDecompiled;
+    return true;
+  };
+  if (!row && activeQualityFlags.includes("shell-jar")) {
+    // Bundled jars that were extracted before stay readable when the outer jar is gone.
+    let unreadable: unknown;
+    const own = await indexShellClass().catch((error) => {
+      if (!isAppError(error) || error.code !== ERROR_CODES.JAR_NOT_FOUND) throw error;
+      unreadable = error;
+    });
+    if (!own) {
+      const redirected = await tryNestedJarRedirect(activeLookupClassName);
+      if (!redirected && unreadable) throw unreadable;
+      if (redirected && activeQualityFlags.includes("shell-jar")) await indexShellClass();
+    }
+    const source = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
+    matchedPath = source.filePath ?? matchedPath;
+    row = source.row;
+  }
   if (!row) {
-    if (fallbackDeclined && await binaryContainsClass(fallbackDeclined, activeLookupClassName)) {
+    if (fallbackDeclined && binaryContainsClass(await binaryClassEntries(fallbackDeclined), activeLookupClassName)) {
       throw buildClassDecompileDeclinedError({
         artifactId, className, lookupClassName: activeLookupClassName, mode, mapping: input.mapping
       });
