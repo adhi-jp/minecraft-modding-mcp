@@ -19,6 +19,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - A `dependency` lookup now picks up changes to the project's `gradle.properties`, the available Gradle module versions and the umbrella POM used to select a version. Previously it could keep using an outdated version for up to five minutes.
 - The deprecated `manage-cache` now rejects a `jarPath` or `projectPath` that becomes empty after normalization, such as `/`. A cleanup with such a selector could otherwise delete unrelated entries.
 - NBT errors now identify the failing operation, node or byte offset in `error.fieldErrors` when available. JSON Pointers escape `/` and `~` in key names, including in a failed `nbt-patch` test.
+- When you add the first entry to an empty NBT list, `nbt-patch` now shows the exact operation that sets the element type. Previously it suggested reading the unchanged document again.
 
 ### Performance
 

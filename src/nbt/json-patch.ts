@@ -5,6 +5,7 @@ import { createError, ERROR_CODES } from "../errors.js";
 import {
   assertValidTypedNbtDocument,
   escapePointerToken,
+  isNbtNodeType,
   validateTypedNbtDocument,
   validateTypedNbtEntry,
   validateTypedNbtNode,
@@ -321,7 +322,22 @@ function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, operati
       ? validateTypedNbtDocument(subtree.root)
       : validateTypedNbtNode(subtree.node, subtree.pointer, subtree.elementType);
   if (!validation.ok) {
+    let nextAction = PATCH_CONFLICT_NEXT_ACTION;
+    if (
+      operation.op === "add" && "payloadOf" in subtree &&
+      subtree.payloadOf.type === "list" && subtree.payloadOf.elementType === "end"
+    ) {
+      const type = isRecord(operation.value) ? operation.value.type : undefined;
+      const replace = {
+        op: "replace",
+        path: subtree.pointer.replace(/\/value$/, "/elementType"),
+        value: isNbtNodeType(type) ? type : "<type of the added node>"
+      };
+      nextAction = `This empty list has elementType "end". In one patch, first apply ${JSON.stringify(replace)}, ` +
+        "then repeat the same add.";
+    }
     patchConflict("JSON Patch operation produced invalid typed NBT JSON.", {
+      nextAction,
       opIndex,
       jsonPointer: validation.issue.jsonPointer,
       expectedType: validation.issue.expectedType,

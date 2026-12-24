@@ -375,6 +375,31 @@ test("nbt-patch fails like nbt-apply-json-patch on a failing test operation and 
   ]);
 });
 
+test("nbt-patch gives a reusable elementType repair only for adds to an end list", async () => {
+  const list = { type: "list", elementType: "end", value: [] };
+  const typedJson = { rootName: "R", root: { type: "compound", value: { "a/~b": list } } };
+  const add = { op: "add", path: "/root/value/a~1~0b/value/-", value: { type: "string", value: "first" } };
+  const { envelope } = await catalog("nbt-patch", { typedJson, patch: [add] });
+  assert.equal(envelope.error?.code, "ERR_JSON_PATCH_CONFLICT");
+  const hint = envelope.error?.hints?.[0] ?? "";
+  assert.match(hint, /one patch.*then.*same add/i);
+  const replace = JSON.parse(hint.match(/\{.*\}/)[0]);
+  assert.deepEqual(replace, { op: "replace", path: "/root/value/a~1~0b/elementType", value: "string" });
+  const retry = await catalog("nbt-patch", { typedJson, patch: [replace, add] });
+  assert.equal(retry.isError, false);
+  assert.equal(retry.envelope.result!.appliedOps, 2);
+  assert.deepEqual(retry.envelope.result!.typedJson.root.value["a/~b"], {
+    type: "list", elementType: "string", value: [add.value]
+  });
+
+  list.elementType = "int";
+  const mismatch = await catalog("nbt-patch", { typedJson, patch: [add] });
+  assert.equal(mismatch.envelope.error?.code, "ERR_JSON_PATCH_CONFLICT");
+  assert.deepEqual(mismatch.envelope.error?.hints, [
+    "The document did not hold what the patch expected at that path. Re-read the current document with nbt-decode and rebuild the patch against it."
+  ]);
+});
+
 test("nbt-patch reports a malformed input document with an nbt-decode template naming nbt-patch", async () => {
   const { envelope } = await catalog("nbt-patch", {
     typedJson: { rootName: "R", root: { type: "int", value: 1.5 } },

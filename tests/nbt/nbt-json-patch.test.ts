@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ERROR_CODES } from "../../src/errors.ts";
+import { ERROR_CODES, isAppError } from "../../src/errors.ts";
 import { applyJsonPatch } from "../../src/nbt/json-patch.ts";
 import type { TypedNbtDocument } from "../../src/nbt/typed-json.ts";
 
@@ -430,4 +430,26 @@ test("compound entry conflicts preserve escaped JSON pointers for writes and rea
       })
     );
   }
+});
+
+test("an end list needs an explicit element type before the first add in the same patch", () => {
+  const source: TypedNbtDocument = { rootName: "", root: { type: "list", elementType: "end", value: [] } };
+  const original = structuredClone(source);
+  const add = { op: "add", path: "/root/value/0", value: { type: "int", value: 42 } };
+  const replace = { op: "replace", path: "/root/elementType", value: "int" };
+  for (const value of [add.value, { type: "end" }, { type: "unknown" }, 42]) {
+    assert.throws(() => applyJsonPatch(source, [{ ...add, value }]), (error) => {
+      assert.ok(isAppError(error));
+      assert.equal(error.code, ERROR_CODES.JSON_PATCH_CONFLICT);
+      const hint = String(error.details?.nextAction);
+      assert.ok(hint.includes(JSON.stringify({
+        ...replace, value: value === add.value ? "int" : "<type of the added node>"
+      })), hint);
+      return true;
+    });
+    assert.deepEqual(source, original);
+  }
+  const result = applyJsonPatch(source, [replace, add]);
+  assert.equal(result.meta.appliedOps, 2);
+  assert.deepEqual(result.typedJson.root, { type: "list", elementType: "int", value: [add.value] });
 });

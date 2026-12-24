@@ -75,6 +75,10 @@ export function escapePointerToken(token: string): string {
   return token.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 
+export function isNbtNodeType(value: unknown): value is NbtNodeType {
+  return typeof value === "string" && NODE_TYPE_SET.has(value);
+}
+
 function validateIntegerInRange(
   value: unknown,
   min: number,
@@ -158,12 +162,11 @@ function validateNode(value: unknown, pointer: string): ValidationResult {
     return fail(`${pointer}/type`, "nbt-node-type", undefined);
   }
 
-  const nodeTypeRaw = value.type;
-  if (typeof nodeTypeRaw !== "string" || !NODE_TYPE_SET.has(nodeTypeRaw)) {
-    return fail(`${pointer}/type`, "nbt-node-type", nodeTypeRaw);
+  const nodeType = value.type;
+  if (!isNbtNodeType(nodeType)) {
+    return fail(`${pointer}/type`, "nbt-node-type", nodeType);
   }
 
-  const nodeType = nodeTypeRaw as NbtNodeType;
   const node = value as Record<string, unknown>;
 
   switch (nodeType) {
