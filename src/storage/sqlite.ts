@@ -25,6 +25,7 @@ function normalizeParameters(args: unknown[]): { positional?: unknown[]; named?:
   return { positional: args };
 }
 
+const SQLITE_BUSY_ERRCODE = 5;
 const SQLITE_CORRUPT_ERRCODE = 11;
 const SQLITE_NOTADB_ERRCODE = 26;
 
@@ -48,6 +49,11 @@ export function isRawSqliteCorruptionError(error: unknown): boolean {
   }
   const primaryErrcode = sqliteError.errcode & 0xff;
   return primaryErrcode === SQLITE_CORRUPT_ERRCODE || primaryErrcode === SQLITE_NOTADB_ERRCODE;
+}
+
+export function isSqliteBusyError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | undefined)?.errcode;
+  return typeof errcode === "number" && (errcode & 0xff) === SQLITE_BUSY_ERRCODE;
 }
 
 /**

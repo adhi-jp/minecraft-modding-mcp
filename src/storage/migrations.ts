@@ -17,7 +17,7 @@ type MigrationRunner = {
     get: (...params: unknown[]) => unknown;
     all: (...params: unknown[]) => unknown[];
   };
-  transaction<T>(fn: () => T): () => T;
+  transaction<T>(fn: () => T, mode?: "immediate"): () => T;
 };
 
 export const LATEST_SCHEMA_VERSION = 4;
@@ -95,6 +95,13 @@ function setSchemaVersion(tx: MigrationRunner, version: number): void {
 }
 
 export function runMigrations(db: MigrationRunner): number {
+  // Read without the write lock, so that an up-to-date or unsupported cache is answered while another
+  // server writes to it.
+  const storedVersion = selectSchemaVersion(db);
+  assertSchemaVersionSupported(storedVersion);
+  if (storedVersion === LATEST_SCHEMA_VERSION) return storedVersion;
+
+  // SQLite waits for another writer at the start of a transaction, but not when a read turns into a write.
   const txn = db.transaction(() => {
     const initialVersion = selectSchemaVersion(db);
     assertSchemaVersionSupported(initialVersion);
@@ -114,7 +121,7 @@ export function runMigrations(db: MigrationRunner): number {
     }
 
     return currentVersion;
-  });
+  }, "immediate");
 
   return txn();
 }

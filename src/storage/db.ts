@@ -3,7 +3,7 @@ import { basename, dirname, join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import Database, { isRawSqliteCorruptionError } from "./sqlite.js";
+import Database, { isRawSqliteCorruptionError, isSqliteBusyError } from "./sqlite.js";
 import type { Config } from "../types.js";
 import { runMigrations } from "./migrations.js";
 import { createError, ERROR_CODES, isAppError } from "../errors.js";
@@ -168,10 +168,17 @@ function applyPragmas(db: SqliteDatabase, config: DatabaseConfig): void {
   const sqliteCacheKb = config.sqliteCacheKb ?? DEFAULT_SQLITE_CACHE_KB;
   const sqliteMmapSize = config.sqliteMmapSize ?? DEFAULT_SQLITE_MMAP_SIZE;
 
-  db.pragma("foreign_keys = ON");
-  db.pragma("journal_mode = WAL");
-  db.pragma("synchronous = NORMAL");
+  // Set first: every later statement can meet the lock of another server that shares this cache.
   db.pragma("busy_timeout = 5000");
+  db.pragma("foreign_keys = ON");
+  try {
+    db.pragma("journal_mode = WAL");
+  } catch (error) {
+    // SQLite can refuse this switch without waiting while another server sets up the same cache.
+    // The file stores the mode, so that server's switch, or a later one, applies here too.
+    if (!isSqliteBusyError(error)) throw error;
+  }
+  db.pragma("synchronous = NORMAL");
   db.pragma(`cache_size = -${sqliteCacheKb}`);
   db.pragma(`mmap_size = ${sqliteMmapSize}`);
   db.pragma("temp_store = MEMORY");

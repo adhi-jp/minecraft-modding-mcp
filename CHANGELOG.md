@@ -60,6 +60,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `symbol-map` now answers a member given with its class with that member alone, and gives its descriptor in the destination names. Previously, members of the same name in other classes made the result `ambiguous` with up to 200 candidates. It also finds inherited and overridden members and names the class that the destination mapping lists them on. The first such lookup may download the client JAR.
 - With `autoRemap`, the deprecated `verify-mixin-target` now translates the overload that the given descriptor names. Previously an overloaded method could fail to translate.
 - `symbol-map`, `symbol-check` and `class-mappings` now know the intermediary and Yarn names of classes that Minecraft ships without obfuscation, such as `RenderSystem`, and of their members. Previously they could report them as not found.
+- When several servers that share a cache start at the same moment, the first call of one of them no longer fails with `database is locked`.
 
 ### Performance
 
