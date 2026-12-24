@@ -1,4 +1,4 @@
-import { levenshteinDistance, suggestSimilar } from "../mixin/helpers.js";
+import { levenshteinDistance, suggestByEditDistance } from "../mixin/helpers.js";
 import type { SourceService } from "../source-service.js";
 import { sourcePathToFqcn } from "./shared-utils.js";
 
@@ -86,7 +86,7 @@ export function collectDidYouMeanCandidates(
       push(fqnOfRow(row), "case-insensitive");
     }
     const poolNames = [...new Set(prefixPool.items.map((row) => row.symbolName))];
-    for (const suggestion of suggestSimilar(simpleName, poolNames)) {
+    for (const suggestion of suggestByEditDistance(simpleName, poolNames)) {
       const distance = levenshteinDistance(simpleName.toLowerCase(), suggestion.toLowerCase());
       for (const row of prefixPool.items) {
         if (row.symbolName !== suggestion) continue;

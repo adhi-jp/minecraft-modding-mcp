@@ -660,6 +660,26 @@ test("false reads a Minecraft version's cached decompiled source and refuses an 
   );
 });
 
+test("source-read suggests class spellings without distant word extensions", async () => {
+  const service = new SourceService(buildTestConfig(mkdtempSync(join(root, "class-spellings-"))));
+  const names = ["ServerWorldEvents", "ServerWorlds"];
+  seedIndexedArtifact(service, {
+    artifactId: "class-spellings", origin: "local-jar", requestedMapping: "mojang", mappingApplied: "mojang",
+    qualityFlags: [], files: names.map(name => ({
+      filePath: `example/${name}.java`, content: `package example; public class ${name} {}`
+    })),
+    symbols: names.map(name => ({
+      filePath: `example/${name}.java`, symbolKind: "class", symbolName: name, qualifiedName: `example.${name}`, line: 1
+    }))
+  });
+  const reply = await injected("source-read", {
+    target: { kind: "artifact", artifactId: "class-spellings" }, classes: ["example.ServerWorld"]
+  }, service);
+  assert.deepEqual(reply.result!.items![0]!.error.didYouMean, [
+    { className: "example.ServerWorlds", matchReason: "edit-distance:1" }
+  ]);
+});
+
 test("a class missing from a version target offers the vanilla scope, which holds the client-only classes", async () => {
   const fixtureRoot = mkdtempSync(join(root, "vanilla-retry-"));
   const service = new SourceService(buildTestConfig(fixtureRoot));
@@ -1527,6 +1547,14 @@ test("member-list summary members equal the 8.x signatures projection", async ()
   const members = summary.envelope.result!.items![0]!.members;
   assert.ok(members.methods.length > 0, "positive control: the summary lists methods");
   assert.deepEqual(members, legacy.members);
+});
+
+test("member-list adds hidden counts without changing get-class-members counts", async () => {
+  const catalogReply = await catalog("member-list", { target: jarTarget(), classes: ["com.example.Widget"] });
+  const legacy = await eightX("get-class-members", { target: legacyJarTarget(), className: "com.example.Widget" });
+  const visible = { constructors: 1, fields: 1, methods: 1, total: 3 };
+  assert.deepEqual(legacy.envelope.result!.counts, visible);
+  assert.deepEqual(catalogReply.envelope.result!.items![0]!.counts, { ...visible, hiddenByAccess: 2 });
 });
 
 test("member-list matches get-class-members for one class and batch-class-members for several", async () => {

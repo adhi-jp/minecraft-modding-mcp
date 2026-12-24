@@ -1479,6 +1479,23 @@ test("class-find takes the namespace of its class name as mapping", async () => 
   assert.deepEqual(stored.envelope.error?.fieldErrors?.map((entry) => entry.path), ["mapping"]);
 });
 
+test("a version in Yarn or intermediary names offers the vanilla Mojang artifact in both tool families", async () => {
+  const target = { kind: "version", version: APPROX_VERSION };
+  const legacyTarget = { kind: "version", value: APPROX_VERSION };
+  for (const mapping of ["yarn", "intermediary"]) {
+    const { envelope } = await catalog("artifact-resolve", { target, mapping });
+    assert.equal(envelope.error?.code, "ERR_MAPPING_NOT_APPLIED");
+    assert.deepEqual(envelope.meta.nextActions, [{ tool: "artifact-resolve", params: { target, mapping: "mojang" } }]);
+    const hints = envelope.error.hints!.join(" ");
+    assert.ok(hints.includes(`mapping: "${mapping}"`), hints);
+    assert.doesNotMatch(hints, /genSources|mapping=obfuscated/);
+    const legacy = await eightX("resolve-artifact", { target: legacyTarget, mapping });
+    assert.deepEqual(legacy.envelope.error?.suggestedCall, {
+      tool: "resolve-artifact", params: { target: legacyTarget, mapping: "mojang", scope: "vanilla" }
+    });
+  }
+});
+
 test("a plain version target that cannot be remapped fails instead of serving obfuscated names", async () => {
   const target = { kind: "version", version: APPROX_VERSION };
   const resolved = await catalog("artifact-resolve", { target });

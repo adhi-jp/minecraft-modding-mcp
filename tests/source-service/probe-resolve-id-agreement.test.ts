@@ -44,6 +44,23 @@ function stubServiceResolvingVersionJar(jarPath: string): SourceService {
   } as unknown as SourceService;
 }
 
+test("a probe without named sources reports the runtime jar identity for every requested namespace", async () => {
+  const root = await mkdtemp(join(tmpdir(), "probe-runtime-names-"));
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, { "a.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe]) });
+  const svc = stubServiceResolvingVersionJar(jarPath);
+  svc.discoverVersionSourceJar = async () => ({ searchedPaths: [], candidateArtifacts: [] });
+  const target = { kind: "version", value: "1.21.10" } as const;
+  const runtime = await probeMinecraftArtifact(svc, { target });
+  for (const mapping of ["mojang", "yarn", "intermediary"] as const) {
+    for (const scope of [undefined, "vanilla", "merged"] as const) {
+      const probe = await probeMinecraftArtifact(svc, { target, mapping, scope });
+      assert.equal(probe.artifactId, runtime.artifactId);
+      assert.equal(probe.mappingApplied, "obfuscated");
+    }
+  }
+});
+
 test("the artifact probe and a jar resolve agree on the id of a jar reached through a symlinked directory", async () => {
   const root = realpathSync(await mkdtemp(join(tmpdir(), "probe-resolve-symlink-")));
   const realStore = join(root, "real-store");

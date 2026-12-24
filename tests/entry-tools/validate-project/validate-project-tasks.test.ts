@@ -9,6 +9,10 @@ import {
   validateProjectSchema
 } from "../../../src/entry-tools/validate-project-service.ts";
 import { withGradleUserHome } from "../../helpers/env.ts";
+import { SourceService } from "../../../src/source-service.ts";
+import { buildTestConfig } from "../../helpers/test-config.ts";
+import { stubVersionService } from "../../helpers/source-service-fixtures.ts";
+import { createJar } from "../../helpers/zip.ts";
 
 type Result = Record<string, unknown> & { warnings?: string[]; tasks?: Record<string, Record<string, unknown>> };
 
@@ -20,6 +24,32 @@ async function writeBareGradleWorkspace(root: string): Promise<void> {
   await writeFile(join(root, "gradle.properties"), "minecraft_version=1.21.10\n", "utf8");
   await writeFile(join(root, "build.gradle"), "// nothing\n", "utf8");
 }
+
+test("validate-project reports the runtime jar when the project requests Yarn names", async () => {
+  const root = await makeWorkspace("validate-project-runtime-");
+  await writeBareGradleWorkspace(root);
+  const version = "1.21.10";
+  await createJar(join(root, version + ".jar"), { "a.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe]) });
+  const source = new SourceService(buildTestConfig(root));
+  stubVersionService(source, root, [version]);
+  const runtime = await source.probeMinecraftArtifact({ target: { kind: "version", value: version } });
+  const service = new ValidateProjectService({
+    validateMixin: async () => { throw new Error("unexpected mixin"); },
+    validateAccessWidener: async () => { throw new Error("unexpected widener"); },
+    discoverMixins: async () => [],
+    discoverAccessWideners: async () => [],
+    probeMinecraftArtifact: input => source.probeMinecraftArtifact(input)
+  });
+  const result = await service.execute({
+    task: "project-summary", detail: "full", include: ["workspace"], version, mapping: "yarn",
+    subject: { kind: "workspace", projectPath: root }
+  });
+  const task = result.tasks!["minecraft.artifact.resolved"];
+  assert.equal(task.status, "ok");
+  assert.equal(task.error, undefined);
+  assert.equal(task.mapping, "obfuscated");
+  assert.equal(task.artifactId, runtime.artifactId);
+});
 
 test("validate-project tasks A1: all probes ok when workspace, gradle, artifact, and discovery succeed", async () => {
   const root = await makeWorkspace("validate-project-tasks-a1-");

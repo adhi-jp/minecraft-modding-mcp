@@ -19,7 +19,7 @@ import { resolveMojangTinyFile } from "./mojang-tiny-mapping-service.js";
 import { analyzeModJar, type ModLoader } from "./mod-analyzer.js";
 import { normalizePathForHost } from "./path-converter.js";
 import { buildJarCacheIdentity } from "./path-resolver.js";
-import { detectFabricLikeInputNamespace } from "./source-jar-reader.js";
+import { detectFabricLikeInputNamespace, hasAnyJarEntry } from "./source-jar-reader.js";
 import { remapJar } from "./tiny-remapper-service.js";
 import { resolveTinyRemapperJar } from "./tiny-remapper-resolver.js";
 import type { Config } from "./types.js";
@@ -242,6 +242,17 @@ export async function remapModJar(
           'Use targetMapping="mojang" for Mojang-mapped inputs, or rebuild the mod against intermediary mappings before requesting yarn output.'
       }
     });
+  }
+
+  if (fromNamespace !== resolvedTargetNamespace && (
+    analysis.mixinConfigs?.length ||
+    await hasAnyJarEntry(normalizedInput, path => /(?:refmap|(?:^|[./_-])mixins)\.json$/i.test(path))
+  )) {
+    warnings.push(
+      `Could not remap all names in the mod's mixins from ${fromNamespace} to ${resolvedTargetNamespace}. ` +
+      "@Shadow members, string targets in annotations and the refmap keep the names of the input jar. " +
+      "Translate them with find-mapping."
+    );
   }
 
   // 4. Resolve the mapping identity BEFORE the cache key so the key reflects

@@ -210,7 +210,9 @@ function formatPath(path: ReadonlyArray<PropertyKey>): string {
 /**
  * Maps a validation failure to `ERR_INVALID_INPUT` with one `fieldErrors`
  * entry per problem; an unknown key is named by its full path and carries
- * the declared keys of its object within edit distance 3 as `suggestions`.
+ * up to three declared keys as `suggestions`. Case matches come first,
+ * then word extensions and the longest word prefix, then spellings within
+ * edit distance 3. Only the longest prefix is considered.
  * Under `target`, the keys compared are `kind` and the fields of the
  * request's `target.kind` (every declared key when the kind is missing or
  * not one the tool takes), and the 8.x locator `value` is answered with that

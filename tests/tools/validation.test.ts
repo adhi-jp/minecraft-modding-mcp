@@ -616,6 +616,16 @@ before(async () => {
         internalName: "a/b/E", methods: [...ticks, { name: "b", descriptor: "()Z", accessFlags: 1 }]
       }),
       "a/b/Z.class": buildClassFile({ internalName: "a/b/Z", superInternalName: "a/b/E", methods: ticks }),
+      "a/b/Furnace.class": buildClassFile({
+        internalName: "a/b/Furnace", fields: [{ name: "litTimeRemaining", descriptor: "I", accessFlags: 2 }]
+      }),
+      "a/b/Entity.class": buildClassFile({
+        internalName: "a/b/Entity", methods: [{ name: "hurt", descriptor: "()V", accessFlags: 1 }]
+      }),
+      "a/b/LivingEntity.class": buildClassFile({
+        internalName: "a/b/LivingEntity", superInternalName: "a/b/Entity",
+        methods: [{ name: "hurtServer", descriptor: "()V", accessFlags: 1 }]
+      }),
       "a/b/Child.class": buildClassFile({ internalName: "a/b/Child", superInternalName: "a/b/C" }),
       "a/b/C.class": buildClassFile({
         internalName: "a/b/C",
@@ -1829,6 +1839,32 @@ test("project-validate is blocked with a template when a mixin's version or mapp
   assert.equal(filled.envelope.result!.project.status, "ok", "the template with its placeholder filled in validates");
 });
 
+test("access-validate and project-validate show a longer field name on the failed entry", async () => {
+  const projectPath = writeProject("field-extension", { version: MOJ_VERSION, mojangMappings: true, accessWidener: "invalid" });
+  const path = join(projectPath, RESOURCES, "example.accesswidener");
+  writeFileSync(path, "accessWidener v2 named\naccessible field a/b/Furnace litTime I\n");
+  const single = await catalog("access-validate", {
+    format: "access-widener", path, version: MOJ_VERSION, mapping: "mojang", scope: "vanilla"
+  });
+  const project = await catalog("project-validate", { projectPath, scope: "vanilla", detail: "standard" });
+  assert.deepEqual(single.envelope.result!.validation.entries[0].suggestions, ["litTimeRemaining"]);
+  assert.deepEqual(project.envelope.result!.project.items[0].issues[0].suggestions, ["litTimeRemaining"]);
+});
+
+test("project-validate identifies the obfuscated jar even when the build uses named mappings", async () => {
+  const projectPath = writeProject("artifact-check", { version: MAPPED_VERSION, mojangMappings: true });
+  for (const mapping of [undefined, "yarn", "intermediary"]) {
+    const { envelope } = await catalog("project-validate", { projectPath, mapping, detail: "full" });
+    const task = envelope.result!.project.tasks["minecraft.artifact.resolved"];
+    assert.equal(task.status, "ok", JSON.stringify(task));
+    assert.equal(task.error, undefined);
+    assert.equal(task.mapping, "obfuscated");
+    assert.ok(task.artifactId);
+  }
+  const unknown = await catalog("project-validate", { projectPath, version: "1.20.5", detail: "full" });
+  assert.equal(unknown.envelope.result!.project.tasks["minecraft.artifact.resolved"].status, "error");
+});
+
 test("project-validate uses mojang for a 26.1+ build that declares no mapping, as if mapping mojang were given", async () => {
   const inferred = await catalog("project-validate", { projectPath: UNDECLARED, detail: "full" });
   const project = inferred.envelope.result!.project;
@@ -2523,6 +2559,16 @@ test("the validation tools read a project given as a \\\\wsl.localhost or drive 
       "the drive path is read as its /mnt path"
     );
   });
+});
+
+test("mixin-validate names the target's longer method alongside the inherited method's owner", async () => {
+  const source = GOOD_MIXIN.replace("a.b.C;", "a.b.LivingEntity;").replace("C.class", "LivingEntity.class")
+    .replace("  @Shadow private int d;", "").replace('method = "m"', 'method = "hurt"');
+  const { envelope } = await catalog("mixin-validate", { version: MOJ_VERSION, mapping: "mojang", source });
+  const item = envelope.result!.validation.items[0];
+  assert.equal(item.status, "invalid");
+  assert.match(item.issues[0].message, /must target "a\.b\.Entity".*If you meant one of its own methods, check hurtServer/);
+  assert.deepEqual(item.issues[0].suggestions, ["hurtServer"]);
 });
 
 test("mixin-validate keeps the inherited method error and the declaring class from validate-mixin", async () => {

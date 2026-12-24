@@ -33,6 +33,24 @@ test("levenshteinDistance handles representative edit-distance cases", () => {
   }
 });
 
+test("suggestSimilar ranks word extensions, the longest prefix and close spellings", () => {
+  const cases: [string, string[], string[]][] = [
+    ["hurt", ["heal", "push", "hurtServer", "hurt"], ["hurtServer", "heal", "push"]],
+    ["litTime", ["litTimeRemaining", "litTim", "litTime_1", "litTime2"], ["litTime_1", "litTimeRemaining", "litTim"]],
+    ["burnTimeLeft", ["burnTime", "burnTimeLef", "burn"], ["burnTimeLef"]],
+    ["burnTimeLeft", ["burn", "burnTime"], ["burnTime"]],
+    ["EntityTypes", ["Entity", "EntityType"], ["EntityType"]],
+    ["method_1234", ["method_1235", "method_12345", "method_123456789"], ["method_1235", "method_12345"]],
+    ["LOG", ["LOGGER", "LOT", "LOG_LEVEL"], ["LOG_LEVEL", "LOT", "LOGGER"]],
+    ["slot2", ["slot2Index"], ["slot2Index"]],
+    ["get", ["getValue", "getting"], ["getValue"]],
+    ["is", ["isAvailable"], []]
+  ];
+  for (const [name, candidates, expected] of cases) {
+    assert.deepEqual(suggestSimilar(name, candidates), expected, name);
+  }
+});
+
 test("suggestSimilar handles ranking, truncation, and empty results", () => {
   const cases = [
     {

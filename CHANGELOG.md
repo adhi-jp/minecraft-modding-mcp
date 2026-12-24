@@ -65,6 +65,11 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `access-validate` and `project-validate` now check an access widener against a complete Minecraft JAR of the requested version. Previously a project's own build output, or a JAR with only the client or only the common classes, could make correct entries look invalid. Without a suitable JAR in the workspace, a Fabric widener is checked against the official client.
 - `access-validate` no longer checks an access transformer against a Forge or NeoForge JAR of another Minecraft version. It now names the JAR it found and the version that JAR is for.
 - In projects that use Mojang names, the server took the Mojang names in the local Loom cache for Yarn names. For that Minecraft version, `mixin-validate`, `symbol-check` and `symbol-map` then reported correct Yarn names as missing, and `class-diff` in Yarn names could list every member as removed and added. The server now recognizes such files and loads Yarn from Maven.
+- `member-list` now says in `counts.hiddenByAccess` how many matching private and package-private members it left out.
+- When a mixin names a member that does not exist, the suggestions now start with names that extend it, such as `hurtServer` for `hurt`.
+- `project-validate` no longer reports an error for `minecraft.artifact.resolved` only because the names of the client JAR could not be confirmed.
+- When Minecraft sources are not available in Yarn or intermediary names, the reply now offers steps that work: resolve the version in Mojang names, then pass its `artifactId` together with the names you use.
+- `mod-remap` now warns that mixins keep some names of the input JAR, such as `@Shadow` members and the names in the refmap.
 
 ### Performance
 

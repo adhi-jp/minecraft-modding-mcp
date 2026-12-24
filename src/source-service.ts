@@ -412,6 +412,8 @@ export type GetClassMembersInput = {
   sourcePriority?: MappingSourcePriority;
   allowDecompile?: boolean;
   access?: MemberAccess;
+  /** Only the catalog member-list reports how many matches access filtered out. */
+  countHiddenByAccess?: boolean;
   includeSynthetic?: boolean;
   includeInherited?: boolean;
   includeAnnotations?: boolean;
@@ -459,6 +461,7 @@ export type GetClassMembersOutput = {
   className: string;
   members: ProjectedMembersBlock;
   counts: {
+    hiddenByAccess?: number;
     constructors: number;
     fields: number;
     methods: number;

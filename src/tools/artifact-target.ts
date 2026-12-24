@@ -123,8 +123,7 @@ const MERGED_SCOPE_REASON =
  * The resolver's `ERR_MAPPING_NOT_APPLIED` for a request whose Mojang names
  * or vanilla scope were the default rather than asked for. The resolver's own
  * recovery is about a vanilla scope the caller never sent, so it is replaced
- * by `recovery`. Any other failure, and a request that stated both, is
- * returned unchanged.
+ * by `recovery`. Other failures keep the resolver's advice.
  */
 export function defaultNamespaceFailure(
   caught: unknown,

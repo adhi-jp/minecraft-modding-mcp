@@ -4,6 +4,7 @@ import test from "node:test";
 import { parseAccessTransformer } from "../../src/access-transformer-parser.ts";
 import { parseAccessWidener } from "../../src/access-widener-parser.ts";
 import { validateParsedAccessTransformer, validateParsedAccessWidener } from "../../src/mixin/access-validators.ts";
+import { makeTargetMembers } from "../helpers/mixin-validator-fixtures.ts";
 
 test("an AW method entry missing its descriptor makes the file invalid, not valid:true/total:0", () => {
   const parsed = parseAccessWidener(
@@ -73,6 +74,25 @@ test("validateAccessWidener reports a classTweaker file as an unsupported format
       }
     );
   }
+});
+
+test("wideners and transformers suggest the target's longer field and method names", () => {
+  const className = "example.Target";
+  const targets = new Map([[className, makeTargetMembers(className, {
+    methods: ["heal", "hurtServer"], fields: ["litTimeRemaining"]
+  })]]);
+  const aw = parseAccessWidener("accessWidener v2 named\naccessible field example/Target litTime I\naccessible method example/Target hurt ()V");
+  const at = parseAccessTransformer("public example.Target litTime\npublic example.Target hurt()V");
+  for (const result of [validateParsedAccessWidener(aw, targets, []), validateParsedAccessTransformer(at, targets, [])]) {
+    assert.deepEqual(result.entries.map(entry => entry.suggestions), [["litTimeRemaining"], ["hurtServer", "heal"]]);
+  }
+});
+
+test("a widener suggests only the longest field prefix for a typo", () => {
+  const className = "example.Target";
+  const targets = new Map([[className, makeTargetMembers(className, { fields: ["Entity", "EntityType"] })]]);
+  const aw = parseAccessWidener("accessWidener v2 named\naccessible field example/Target EntityTypes I");
+  assert.deepEqual(validateParsedAccessWidener(aw, targets, []).entries[0].suggestions, ["EntityType"]);
 });
 
 test("a widener suggests declared descriptors for wrong types and names for typos", () => {

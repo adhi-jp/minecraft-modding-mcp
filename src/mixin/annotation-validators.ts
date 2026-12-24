@@ -12,6 +12,7 @@ import {
   allFieldNames,
   allMethodNames,
   computeFalsePositiveRisk,
+  extendsMemberName,
   extractMethodDescriptor,
   extractMethodName,
   suggestSimilar
@@ -72,10 +73,15 @@ function reportMissingMember(
   }
 }
 
-export function explainInheritedMember(miss: MissingMixinMember, name: string, owner: string): void {
+export function explainInheritedMember(
+  miss: MissingMixinMember, name: string, owner: string, target: ResolvedTargetMembers
+): void {
   const { issue, descriptor, targetName } = miss;
   const field = issue.kind === "field-not-found";
   const member = `${field ? "field" : "method"} "${name}${descriptor ?? ""}"`;
+  const names = field ? allFieldNames(target) : allMethodNames(target);
+  const extensions = [...new Set(names.filter(candidate => extendsMemberName(candidate, name)))]
+    .sort((a, b) => a.length - b.length).slice(0, 3);
   if (issue.annotation === "@Shadow") {
     issue.message = `Target class "${targetName}" does not declare ${member}. "${owner}" declares it. ` +
       `Shadow it in a mixin targeting "${owner}" or use the inherited member through a superclass of the mixin.`;
@@ -83,6 +89,10 @@ export function explainInheritedMember(miss: MissingMixinMember, name: string, o
     const detail = issue.kind === "descriptor-mismatch" ? `${issue.message} ` : "";
     issue.message = `${detail}Target class "${targetName}" inherits ${member} from "${owner}". ` +
       `The mixin must target "${owner}", which declares it.`;
+  }
+  if (extensions.length > 0) {
+    issue.message += ` If you meant one of its own ${field ? "fields" : "methods"}, check ${extensions.join(", ")}` +
+      (field ? "." : "; a method can be renamed or split between versions.");
   }
 }
 

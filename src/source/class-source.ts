@@ -1,9 +1,10 @@
 import { shareWithinCall } from "../call-scope.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { type AppError, ERROR_CODES, createError, isAppError } from "../errors.js";
-import type {
-  ResponseContext as ExplorerResponseContext,
-  SignatureMember
+import {
+  hasPublicVisibility,
+  type ResponseContext as ExplorerResponseContext,
+  type SignatureMember
 } from "../minecraft-explorer-service.js";
 import type { SourceService } from "../source-service.js";
 import type {
@@ -1825,6 +1826,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
   normalizeMapping(input.mapping);
 
   const access = normalizeMemberAccess(input.access);
+  const countHidden = input.countHiddenByAccess && access === "public";
   const includeSynthetic = input.includeSynthetic ?? false;
   const includeInherited = input.includeInherited ?? false;
   const memberPattern = normalizeOptionalString(input.memberPattern);
@@ -1959,7 +1961,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
     svc.explorerService.getSignature({
       fqn: lookupClassName,
       jarPath,
-      access,
+      access: countHidden ? "all" : access,
       includeSynthetic,
       includeInherited,
       memberPattern: requestedMapping === mappingApplied ? memberPattern : undefined,
@@ -2060,21 +2062,40 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
     signatureMethods = [];
   }
 
-  const remapped = await remapAndCountMembers(svc, {
+  const remapOptions = {
     jarPath: signatureJarPath,
-    signatureConstructors,
-    signatureFields,
-    signatureMethods,
     version,
     minecraftVersion,
     mappingApplied,
     requestedMapping,
     sourcePriority: input.sourcePriority,
     gradleUserHome: input.gradleUserHome,
-    memberPattern,
+    memberPattern
+  };
+  const remapped = await remapAndCountMembers(svc, {
+    ...remapOptions,
+    signatureConstructors: countHidden ? signatureConstructors.filter(hasPublicVisibility) : signatureConstructors,
+    signatureFields: countHidden ? signatureFields.filter(hasPublicVisibility) : signatureFields,
+    signatureMethods: countHidden ? signatureMethods.filter(hasPublicVisibility) : signatureMethods,
     warnings
   });
-  const counts = remapped.counts;
+  const counts: GetClassMembersOutput["counts"] = remapped.counts;
+  if (countHidden) {
+    let hidden = signatureConstructors.length + signatureFields.length + signatureMethods.length - counts.total;
+    if (memberPattern && requestedMapping !== mappingApplied) {
+      // Only this pattern needs hidden names translated. Keep their warnings out of the listing.
+      const isHidden = (member: SignatureMember) => !hasPublicVisibility(member);
+      const matches = await remapAndCountMembers(svc, {
+        ...remapOptions,
+        signatureConstructors: signatureConstructors.filter(isHidden),
+        signatureFields: signatureFields.filter(isHidden),
+        signatureMethods: signatureMethods.filter(isHidden),
+        warnings: []
+      });
+      hidden = matches.counts.total;
+    }
+    if (hidden > 0) counts.hiddenByAccess = hidden;
+  }
   // Offset cursor over the flat [constructors, fields, methods] member sequence.
   // The context key ties a cursor to this exact query so a stale cursor restarts.
   const memberCursorContext = buildPageContextKey([
@@ -2128,7 +2149,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
   let decompiledMemberCounts: GetClassMembersOutput["decompiledMemberCounts"];
   let fallbackQualityFlags = qualityFlags;
 
-  if (counts.total === 0) {
+  if (counts.total === 0 && !counts.hiddenByAccess) {
     if (qualityFlags.includes(DEFERRED_SOURCE_INDEX)) return readIndexedMembers();
     const namespaceMismatch = requestedMapping !== mappingApplied;
     const fallbackPattern = namespaceMismatch ? undefined : memberPattern;

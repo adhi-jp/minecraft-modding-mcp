@@ -9,6 +9,7 @@ import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
 import { remapModJar, type ModRemapInput } from "../../src/mod-remap-service.ts";
+import { buildCatalogWarnings } from "../../src/tools/warnings.ts";
 import type { Config } from "../../src/types.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 
@@ -781,6 +782,41 @@ function fakeRemapDeps(
     }
   };
 }
+
+test("remapModJar warns once for mixins or a refmap on fresh and cached translations and stays silent on copies", async t => {
+  const { createJar } = await import("../helpers/zip.ts");
+  const root = makeTempDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = makeTestConfig(root);
+  const deps = fakeRemapDeps(root, output => writeFileSync(output, "remapped"));
+  for (const fixture of ["config", "refmap", "both", "unlisted", "copy", "neither"]) {
+    const inputJar = join(root, `${fixture}.jar`);
+    const configName = "example.injections.json";
+    const mixins = ["config", "both", "copy"].includes(fixture) ? [configName] : [];
+    await createJar(inputJar, {
+      "fabric.mod.json": JSON.stringify({ schemaVersion: 1, id: "example", version: "1", mixins }),
+      "example/Main.class": fakeClassBytesForNamespace(fixture === "copy" ? "mojang" : "intermediary"),
+      ...(mixins.length ? { [configName]: "{}" } : {}),
+      ...(fixture === "unlisted" ? { "example.mixins.json": "{}" } : {}),
+      ...(["refmap", "both", "copy"].includes(fixture) ? { "example-refmap.json": "{}" } : {})
+    });
+    for (const cached of [false, true]) {
+      const result = await remapModJar({
+        inputJar, targetMapping: fixture === "refmap" ? "yarn" : "mojang", mcVersion: "1.21.1"
+      }, config, deps);
+      assert.equal(result.warnings.includes("Result served from cache."), cached);
+      const warnings = result.warnings.filter(w => /mixin|refmap/i.test(w));
+      const translatedMixins = fixture !== "copy" && fixture !== "neither";
+      assert.equal(warnings.length, translatedMixins ? 1 : 0, fixture);
+      if (translatedMixins) {
+        assert.match(warnings[0], /Could not remap all names.*mixins.*@Shadow.*string targets in annotations.*refmap.*input jar.*find-mapping/i);
+        const [warning] = buildCatalogWarnings(warnings, "mod-remap");
+        assert.equal(warning.severity, "warning");
+        assert.match(warning.message, /symbol-map/);
+      }
+    }
+  }
+});
 
 test("remapModJar replaces a symbolic link at outputJar instead of writing through it", async () => {
   const tempDir = makeTempDir();

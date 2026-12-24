@@ -88,7 +88,7 @@ export async function explainInheritedMembers(
           declaredBy = result.declaredBy;
         }
         if (declaredBy) {
-          explainInheritedMember(miss, name, declaredBy);
+          explainInheritedMember(miss, name, declaredBy, ctx.targetMembers.get(miss.targetName)!);
           break;
         }
       } catch {

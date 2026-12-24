@@ -70,7 +70,38 @@ export function levenshteinDistance(a: string, b: string): number {
   return prev[lb];
 }
 
+export function extendsMemberName(longer: string, shorter: string): boolean {
+  if (shorter.length < 3 || !longer.startsWith(shorter)) return false;
+  const next = longer.charAt(shorter.length);
+  return (next === "_" || (/[a-z0-9]$/.test(shorter) && /[A-Z]/.test(next))) &&
+    shorter.replace(/[^a-z]/gi, "").length >= 3;
+}
+
 export function suggestSimilar(name: string, candidates: string[], maxDistance = 3, maxResults = 3): string[] {
+  let longestPrefix = "";
+  for (const candidate of candidates) {
+    if (candidate.length > longestPrefix.length && candidate.length < name.length && name.startsWith(candidate)) {
+      longestPrefix = candidate;
+    }
+  }
+  const wordPrefix = extendsMemberName(name, longestPrefix) ? longestPrefix : undefined;
+  const extensions = new Set<string>();
+  const spellings: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate.length < longestPrefix.length && name.startsWith(candidate)) continue;
+    if (extendsMemberName(candidate, name)) {
+      extensions.add(candidate);
+    } else if (candidate !== wordPrefix) {
+      spellings.push(candidate);
+    }
+  }
+  const first = [...extensions].sort((a, b) => a.length - b.length);
+  if (wordPrefix) first.push(wordPrefix);
+  if (first.length >= maxResults) return first.slice(0, maxResults);
+  return first.concat(suggestByEditDistance(name, spellings, maxDistance, maxResults - first.length));
+}
+
+export function suggestByEditDistance(name: string, candidates: string[], maxDistance = 3, maxResults = 3): string[] {
   const normalizedName = name.toLowerCase();
   const scored: Array<{ candidate: string; distance: number }> = [];
   for (const candidate of candidates) {

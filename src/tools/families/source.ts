@@ -812,8 +812,12 @@ const memberListInput = z
   .strictObject({
     target: targetSchema(ALL_TARGET_KINDS),
     classes: classesSchema,
-    mapping: mappingSchema.optional().describe("Namespace of the class and member names; default the artifact's."),
-    access: z.enum(["public", "all"]).default("public").describe('The default "public" includes protected members.'),
+    mapping: mappingSchema.optional().describe(
+      "Namespace of the class and member names; default the artifact's. An artifact target can be listed in another one."
+    ),
+    access: z.enum(["public", "all"]).default("public").describe(
+      'The default "public" includes protected members; "all" adds those counted in counts.hiddenByAccess.'
+    ),
     includeSynthetic: z.boolean().default(false),
     includeInherited: z.boolean().default(false),
     memberPattern: nonEmptyString
@@ -964,6 +968,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
           artifactSelectedBy: target.kind === "jar" ? "caller" : "tool",
           className: lookupName,
           access: input.access,
+          countHiddenByAccess: true,
           includeSynthetic: input.includeSynthetic,
           includeInherited: input.includeInherited,
           includeAnnotations: input.withAnnotations,

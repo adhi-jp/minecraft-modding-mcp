@@ -259,7 +259,7 @@ export function parseMethodDescriptor(descriptor: string): { args: string[]; ret
   return { args, returnType };
 }
 
-function hasPublicVisibility(flags: number): boolean {
+export function hasPublicVisibility({ accessFlags: flags }: { accessFlags: number }): boolean {
   return (flags & ACC_PUBLIC) !== 0 || (flags & ACC_PROTECTED) !== 0;
 }
 
@@ -1086,7 +1086,7 @@ export class MinecraftExplorerService {
       if (!includeSynthetic && member.isSynthetic) {
         return false;
       }
-      if (access === "public" && !hasPublicVisibility(member.accessFlags)) {
+      if (access === "public" && !hasPublicVisibility(member)) {
         return false;
       }
       if (memberPattern && !matchesMemberPattern(member.name, memberPattern)) {

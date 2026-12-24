@@ -1,3 +1,4 @@
+import { isUnobfuscatedVersion } from "../version-service.js";
 import { ALIAS_TOOL_INVENTORY, aliasInventoryEntry } from "./inventory.js";
 import { isCallableCatalogTool } from "./next-actions.js";
 import type { CatalogNextAction, ServiceSuggestedCall } from "./types.js";
@@ -77,6 +78,11 @@ function targetedTranslator(tool: string, keys: readonly string[]): ServiceCallT
         reason: "Pick a Minecraft version from version-list and put it in place of <version>.",
         template: true
       };
+    }
+    // The 8.x resolver needs an explicit vanilla scope to skip Loom. The catalog defaults to it.
+    if (tool === "artifact-resolve" && target.kind === "version" && target.projectPath === undefined &&
+        target.scope === "vanilla" && rest.mapping === "mojang" && !isUnobfuscatedVersion(String(target.version))) {
+      delete target.scope;
     }
     return { tool, params: { target, ...rest } };
   };

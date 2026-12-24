@@ -841,73 +841,23 @@ export async function probeMinecraftArtifact(
   const runtimeNamesUnobfuscated = isUnobfuscatedVersion(resolvedVersion);
   warnings.push(`Resolved Minecraft ${versionJar.version} from ${versionJar.clientJarUrl}.`);
 
-  let effectiveMapping: SourceMapping = requestedMapping;
-  if (
-    (requestedMapping === "intermediary" || requestedMapping === "yarn") &&
-    runtimeNamesUnobfuscated
-  ) {
+  if ((requestedMapping === "intermediary" || requestedMapping === "yarn") && runtimeNamesUnobfuscated) {
     warnings.push(
       `Version ${resolvedVersion} is unobfuscated; ${requestedMapping} mappings are not applicable. Serving the runtime names as shipped, which are already Mojang names.`
     );
-    effectiveMapping = "obfuscated";
   }
 
-  if (
-    (effectiveMapping === "intermediary" || effectiveMapping === "yarn") &&
-    !runtimeNamesUnobfuscated
-  ) {
-    throw createError({
-      code: ERROR_CODES.MAPPING_NOT_APPLIED,
-      message:
-        `Lightweight artifact probe cannot verify ${effectiveMapping} mapping availability without running the full resolver.`,
-      details: {
-        requestedMapping: effectiveMapping,
-        version: resolvedVersion,
-        nextAction:
-          "Use a direct validation task for mapping-sensitive checks, or use mapping=obfuscated for the project-summary artifact probe."
-      }
-    });
-  }
-
-  if (effectiveMapping === "mojang" && !runtimeNamesUnobfuscated) {
-    // Match validate-mixin's resolve stage: omitted scope defaults to vanilla,
-    // avoiding a workspace-wide source-jar scan that validate-mixin would skip.
-    const effectiveScope = input.scope ?? "vanilla";
-    if (effectiveScope === "vanilla") {
-      throw createError({
-        code: ERROR_CODES.MAPPING_NOT_APPLIED,
-        message:
-          "Lightweight artifact probe cannot verify mojang mapping with scope=vanilla on obfuscated runtime versions.",
-        details: {
-          requestedMapping: effectiveMapping,
+  // Match validate-mixin's vanilla default. Only a non-vanilla Mojang request
+  // can identify a named source jar without remapping the runtime.
+  const versionSourceDiscovery =
+    requestedMapping === "mojang" && !runtimeNamesUnobfuscated && (input.scope ?? "vanilla") !== "vanilla"
+      ? await svc.discoverVersionSourceJar({
           version: resolvedVersion,
-          nextAction:
-            "Retry with scope=merged and projectPath so the probe can use a Loom source jar, or use mapping=obfuscated."
-        }
-      });
-    }
-
-    const versionSourceDiscovery = await svc.discoverVersionSourceJar({
-      version: resolvedVersion,
-      projectPath: normalizedProjectPath,
-      gradleUserHome: input.gradleUserHome
-    });
-    if (!versionSourceDiscovery.selectedSourceJarPath) {
-      throw createError({
-        code: ERROR_CODES.MAPPING_NOT_APPLIED,
-        message:
-          "Lightweight artifact probe cannot verify mojang mapping without a source-backed Loom artifact.",
-        details: {
-          requestedMapping: effectiveMapping,
-          version: resolvedVersion,
-          searchedPaths: versionSourceDiscovery.searchedPaths,
-          candidateArtifacts: versionSourceDiscovery.candidateArtifacts,
-          nextAction:
-            "Use mapping=obfuscated for project-summary, or run a direct validation task when full source resolution is required."
-        }
-      });
-    }
-
+          projectPath: normalizedProjectPath,
+          gradleUserHome: input.gradleUserHome
+        })
+      : undefined;
+  if (versionSourceDiscovery?.selectedSourceJarPath) {
     const selectedSourceJarPath = versionSourceDiscovery.selectedSourceJarPath;
     // The same helper `resolveSourceTarget`'s jar branch uses, so the id this
     // probe publishes and the id a full resolve mints for the same jar are
@@ -944,7 +894,7 @@ export async function probeMinecraftArtifact(
     artifactId,
     // The probe's output is only ever reported (validate-project's
     // minecraft.artifact.resolved task), so the response label is set here.
-    mappingApplied: reportedNamespace(effectiveMapping, runtimeNamesUnobfuscated),
+    mappingApplied: reportedNamespace("obfuscated", runtimeNamesUnobfuscated),
     ...(warnings.length > 0 ? { warnings } : {})
   };
 }
@@ -1748,6 +1698,27 @@ export function buildArtifactContentsSummary(_svc: SourceService, input: {
   };
 }
 
+function minecraftNamesFallback(version: string, requested: "yarn" | "intermediary"): MappingFallbackSuggestion {
+  const [, minor, patch = "0"] = /^1\.(\d+)(?:\.(\d+))?/.exec(version) ?? [];
+  const beforeMojang = Number(minor) < 14 || (Number(minor) === 14 && Number(patch) < 4) ||
+    version.startsWith("1.14.4-");
+  const names = requested === "yarn" ? "Yarn" : "intermediary";
+  return {
+    ...buildSuggestedCall({
+      tool: "resolve-artifact",
+      params: {
+        target: { kind: "version", value: version },
+        ...(beforeMojang ? { mapping: "obfuscated" } : { mapping: "mojang", scope: "vanilla" })
+      }
+    }),
+    nextAction: beforeMojang
+      ? `Resolve Minecraft ${version} with mapping: "obfuscated".`
+      : `Minecraft ${version} can be read here only in Mojang names. Use the returned artifactId as the target. ` +
+        `Tools that accept mapping with an artifact can take ${names} class and member names with mapping: "${requested}", ` +
+        "but source text stays in Mojang names."
+  };
+}
+
 export async function buildMappingFallbackSuggestedCall(svc: SourceService, args: {
   input: ResolveArtifactInput;
   kind: ArtifactTargetKind;
@@ -1757,6 +1728,10 @@ export async function buildMappingFallbackSuggestedCall(svc: SourceService, args
 }): Promise<MappingFallbackSuggestion> {
   const { input, kind, value, scope, effectiveMapping } = args;
   const isVanillaMojang = scope === "vanilla" && effectiveMapping === "mojang";
+
+  if (kind === "version" && (effectiveMapping === "yarn" || effectiveMapping === "intermediary")) {
+    return minecraftNamesFallback(value, effectiveMapping);
+  }
 
   if (process.env.WORKSPACE_FALLBACK_LEGACY === "1") {
     return buildLegacyMappingFallback({ kind, value, scope, isVanillaMojang, projectPath: input.projectPath });
@@ -2228,7 +2203,9 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
             searchedPaths: versionSourceDiscovery?.searchedPaths ?? [],
             candidateArtifacts:
               versionSourceDiscovery?.candidateArtifacts ?? resolved.adjacentSourceCandidates ?? [],
-            recommendedCommand: buildVersionSourceRecoveryCommand(input.projectPath),
+            ...(kind === "version" && (effectiveMapping === "yarn" || effectiveMapping === "intermediary")
+              ? {}
+              : { recommendedCommand: buildVersionSourceRecoveryCommand(input.projectPath) }),
             nextAction,
             ...fallbackGated
           }, input.allowDecompile)
