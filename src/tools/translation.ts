@@ -469,6 +469,11 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
       "List the registry names and their entry counts by calling registry-read for this version without `registry`."
   },
   {
+    id: "dependency-umbrella-inventory",
+    service: 'Use the suggested target and projectPath with find-class and get-class-source. Add include: ["provenance"] to resolve-artifact to see provenance.nestedJars.',
+    catalog: 'Use the suggested target with class-find, source-read and file-list with entries: "jar".'
+  },
+  {
     // The equivalent version field on a catalog dependency target.
     id: "search-fabric-module-version",
     service: "using name and an explicit version from one of these name:version pairs:",

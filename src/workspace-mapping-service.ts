@@ -65,6 +65,7 @@ type DependencyVersionResolution =
     }
   | {
       resolved: false;
+      umbrella?: { name: string; version: string; requiresExplicitVersion?: true };
       candidatesSeen: string[];
       attempts: string[];
     };
@@ -300,12 +301,9 @@ function buildDependencyPropertyKeys(group: string, name: string): string[] {
   return dedupeKeys(keys);
 }
 
-// Umbrella properties (fabric_api_version / fabricApiVersion) declare the
-// UMBRELLA package's version, not a submodule's. They are never adopted as a
-// submodule version directly — the umbrella version differs from every
-// submodule version (e.g. fabric-api 0.153.0+26.2 vs
-// fabric-screen-handler-api-v1 2.0.5+...). They only locate the cached
-// umbrella POM, which names the real per-submodule versions.
+// The last group segment can name an umbrella (fabric_api_version) or
+// the library itself (jei_version). Its value can locate a POM but cannot
+// establish membership or supply the requested module's version.
 function buildUmbrellaPropertyKeys(group: string, name: string): string[] {
   const groupSegment = lastGroupSegment(group);
   if (groupSegment === name) {
@@ -329,11 +327,12 @@ function dedupeKeys(keys: string[]): string[] {
   return deduped;
 }
 
-function readPomDependencyVersion(
+function readPomDependency(
   pomContent: string,
   group: string,
   name: string
-): string | undefined {
+): { version?: string } | undefined {
+  let listed = false;
   const blocks = pomContent.match(/<dependency>[\s\S]*?<\/dependency>/g) ?? [];
   for (const block of blocks) {
     const groupId = block.match(/<groupId>\s*([^<]+?)\s*<\/groupId>/)?.[1];
@@ -341,56 +340,24 @@ function readPomDependencyVersion(
     if (groupId !== group || artifactId !== name) {
       continue;
     }
+    listed = true;
     // A matching block without a literal <version> (e.g. a managed entry
     // relying on inheritance) must not end the scan — a later block for the
     // same artifact may carry the concrete version.
     const version = block.match(/<version>\s*([^<]+?)\s*<\/version>/)?.[1];
-    if (version) {
-      return version;
-    }
+    if (version) return { version };
   }
-  return undefined;
+  return listed ? {} : undefined;
 }
 
-// When modules-2 caches several versions of a submodule, the cached umbrella
-// POM (modules-2/files-2.1/<group>/<umbrella>/<version>/<hash>/<umbrella>-<version>.pom)
-// is the only local evidence of which one the declared umbrella version maps
-// to. Adoption is fail-closed: no umbrella version, no readable POM, no
-// matching <dependency> entry, or a POM version absent from the cached
-// candidates all leave the resolution unresolved instead of guessing.
-async function adoptSubmoduleVersionFromUmbrellaPom(args: {
-  group: string;
-  name: string;
-  propsContent: string | undefined;
-  scriptDeclaration: (name: string) => { version: string; filePath: string } | undefined;
-  candidates: string[];
-  candidatesSeen: string[];
-  attempts: string[];
-  onProbe?: (path: string) => void;
-}): Promise<DependencyVersionResolution | undefined> {
-  const { group, name, propsContent, candidates, candidatesSeen, attempts } = args;
+async function findUmbrellaDependency(
+  group: string,
+  name: string,
+  umbrellaVersion: string,
+  attempts: string[],
+  onProbe?: (path: string) => void
+): Promise<{ path: string; version?: string } | undefined> {
   const groupSegment = lastGroupSegment(group);
-  const umbrellaKeys = buildUmbrellaPropertyKeys(group, name);
-  if (umbrellaKeys.length === 0) {
-    return undefined;
-  }
-
-  let umbrellaVersion: string | undefined;
-  if (propsContent !== undefined) {
-    for (const key of umbrellaKeys) {
-      attempts.push(`umbrella-property:${key}`);
-      const value = readPropertyValue(propsContent, key);
-      if (value && isSafeMavenVersionToken(value)) {
-        umbrellaVersion = value;
-        break;
-      }
-    }
-  }
-  umbrellaVersion ??= args.scriptDeclaration(groupSegment)?.version;
-  if (!umbrellaVersion) {
-    return undefined;
-  }
-
   const umbrellaDir = resolve(
     resolveGradleUserHomePath(),
     "caches",
@@ -401,43 +368,104 @@ async function adoptSubmoduleVersionFromUmbrellaPom(args: {
     umbrellaVersion
   );
   attempts.push(`umbrella-pom:${umbrellaDir}`);
-
-  let hashDirs: string[] = [];
+  let hashDirs: string[];
   try {
-    args.onProbe?.(umbrellaDir);
+    onProbe?.(umbrellaDir);
     hashDirs = await readdir(umbrellaDir);
   } catch {
     return undefined;
   }
-
   const pomFileName = `${groupSegment}-${umbrellaVersion}.pom`;
+  let listed: { path: string } | undefined;
   for (const hashDir of hashDirs) {
-    const pomPath = resolve(umbrellaDir, hashDir, pomFileName);
-    let pomContent: string;
+    const path = resolve(umbrellaDir, hashDir, pomFileName);
+    let content: string;
     try {
-      args.onProbe?.(pomPath);
-      pomContent = await readFile(pomPath, "utf8");
+      onProbe?.(path);
+      content = await readFile(path, "utf8");
     } catch {
       continue;
     }
-    const version = readPomDependencyVersion(pomContent, group, name);
-    if (!version || !isSafeMavenVersionToken(version)) {
-      continue;
+    const dependency = readPomDependency(content, group, name);
+    if (!dependency) continue;
+    if (dependency.version && isSafeMavenVersionToken(dependency.version)) {
+      return { path, version: dependency.version };
     }
-    if (!candidates.includes(version)) {
-      attempts.push(`umbrella-pom:${pomPath}:names-uncached-version:${version}`);
-      return undefined;
-    }
-    return {
-      resolved: true,
-      version,
-      source: `umbrella-pom:${pomPath}`,
-      candidatesSeen,
-      attempts,
-      submoduleVersionSource: "umbrella-pom"
-    };
+    listed = { path };
   }
-  return undefined;
+  return listed;
+}
+
+async function resolveFromUmbrella(args: {
+  group: string;
+  name: string;
+  propsContent: string | undefined;
+  scriptDeclaration: (name: string, attempts: string[]) => { version: string; filePath: string } | null | undefined;
+  candidatesSeen: string[];
+  attempts: string[];
+  onProbe?: (path: string) => void;
+}): Promise<DependencyVersionResolution> {
+  const { group, name, propsContent, candidatesSeen, attempts, onProbe } = args;
+  const unresolved = { resolved: false, candidatesSeen, attempts } as const;
+  const groupSegment = lastGroupSegment(group);
+  const umbrellaKeys = buildUmbrellaPropertyKeys(group, name);
+  if (umbrellaKeys.length === 0) return unresolved;
+
+  // Only ambiguous modules used the POM for resolution. Keep advice-only
+  // probes out of the diagnostics if they yield no recommendation.
+  const probes = candidatesSeen.length ? attempts : [...attempts];
+  let propertyVersion: string | undefined;
+  if (propsContent !== undefined) {
+    for (const key of umbrellaKeys) {
+      probes.push(`umbrella-property:${key}`);
+      const value = readPropertyValue(propsContent, key);
+      if (value && isSafeMavenVersionToken(value)) {
+        propertyVersion = value;
+        break;
+      }
+    }
+  }
+  const adviceOnly: string[] = [];
+  const declaration = args.scriptDeclaration(groupSegment, propertyVersion ? adviceOnly : probes);
+  const pomVersion = propertyVersion ?? declaration?.version;
+  if (!pomVersion) return unresolved;
+
+  // Adoption still uses the property first, even if a script contradicts it.
+  const dependency = candidatesSeen.length
+    ? await findUmbrellaDependency(group, name, pomVersion, probes, onProbe)
+    : undefined;
+  if (dependency?.version) {
+    if (candidatesSeen.includes(dependency.version)) {
+      return {
+        resolved: true,
+        version: dependency.version,
+        source: `umbrella-pom:${dependency.path}`,
+        candidatesSeen,
+        attempts,
+        submoduleVersionSource: "umbrella-pom"
+      };
+    }
+    probes.push(`umbrella-pom:${dependency.path}:names-uncached-version:${dependency.version}`);
+  }
+
+  if (declaration === null) return unresolved;
+  const version = declaration?.version ?? pomVersion;
+  const overridesProperty = version !== pomVersion;
+  if (group !== "net.fabricmc.fabric-api") {
+    const evidence = candidatesSeen.length && !overridesProperty
+      ? dependency
+      : await findUmbrellaDependency(group, name, version, adviceOnly, onProbe);
+    if (!evidence) return unresolved;
+  }
+  return {
+    ...unresolved,
+    attempts: probes.concat(adviceOnly),
+    umbrella: {
+      name: groupSegment,
+      version,
+      ...(overridesProperty ? { requiresExplicitVersion: true } : {})
+    }
+  };
 }
 
 function readPropertyValue(content: string, key: string): string | undefined {
@@ -788,19 +816,20 @@ export class WorkspaceMappingService {
         return entries.map((entry) => ({ entry, filePath }));
       }
     )).flat();
-    const scriptDeclaration = (artifact: string) => {
+    const scriptDeclaration = (artifact: string, probes: string[]) => {
       let first: { filePath: string; version: string } | undefined;
       let unreadableOrConflicting = false;
       for (const { entry, filePath } of declarations) {
         if (entry.name !== artifact) continue;
         const version = dependencyVersion(entry, properties);
-        attempts.push(`build-script:${filePath}:${group}:${artifact}:${version ?? entry.text}`);
+        probes.push(`build-script:${filePath}:${group}:${artifact}:${version ?? entry.text}`);
         if (!version || (first && version !== first.version)) unreadableOrConflicting = true;
         else first ??= { filePath, version };
       }
-      return unreadableOrConflicting ? undefined : first;
+      // Only an absent declaration allows a property to decide the advice.
+      return unreadableOrConflicting ? null : first;
     };
-    const declaration = scriptDeclaration(name);
+    const declaration = scriptDeclaration(name, attempts);
     if (declaration) {
       return {
         resolved: true,
@@ -822,13 +851,7 @@ export class WorkspaceMappingService {
     attempts.push(`modules-2:${modulesDir}`);
     opts?.onProbe?.(modulesDir);
 
-    let entries: string[] = [];
-    try {
-      entries = await readdir(modulesDir);
-    } catch {
-      return { resolved: false, candidatesSeen, attempts };
-    }
-
+    const entries = await readdir(modulesDir).catch(() => []);
     const filtered = entries.filter((entry) => {
       if (!isSafeMavenVersionToken(entry)) {
         return false;
@@ -840,37 +863,22 @@ export class WorkspaceMappingService {
       return !lower.endsWith("-snapshot") && !lower.endsWith("-dev");
     });
 
-    const sorted = [...filtered].sort(compareSemverDescending);
-    candidatesSeen.push(...sorted);
-
-    if (sorted.length === 0) {
-      return { resolved: false, candidatesSeen, attempts };
-    }
-
-    if (sorted.length > 1) {
-      const pomAdoption = await adoptSubmoduleVersionFromUmbrellaPom({
+    candidatesSeen.push(...filtered.sort(compareSemverDescending));
+    if (candidatesSeen.length !== 1) {
+      return resolveFromUmbrella({
         group,
         name,
         propsContent,
         scriptDeclaration,
-        candidates: sorted,
         candidatesSeen,
         attempts,
         onProbe: opts?.onProbe
       });
-      if (pomAdoption) {
-        return pomAdoption;
-      }
-      return { resolved: false, candidatesSeen, attempts };
     }
 
-    const chosen = sorted[0];
-    if (!chosen) {
-      return { resolved: false, candidatesSeen, attempts };
-    }
     return {
       resolved: true,
-      version: chosen,
+      version: candidatesSeen[0],
       source: `modules-2:${modulesDir}`,
       candidatesSeen,
       attempts

@@ -214,6 +214,68 @@ test("synthesizeDependencyTarget throws ERR_DEPENDENCY_VERSION_UNRESOLVED when n
   });
 });
 
+test("a library version property alone leaves the ambiguous dependency error and probes unchanged", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  const service = new SourceService(buildTestConfig(projectPath));
+  const group = "mezz.jei";
+  const name = "jei-1.21.1-common-api";
+  const target = { kind: "dependency", group, name } as const;
+  const modules = join(home, "caches/modules-2/files-2.1", group);
+  await writeFile(join(projectPath, "gradle.properties"), "jei_version=19.21.0.247\nminecraft_version=1.21.1\n");
+  await writeFile(join(projectPath, "build.gradle"), 'compileOnly "mezz.jei:jei-${minecraft_version}-common-api:${jei_version}"');
+  for (const version of ["19.21.0.246", "19.21.0.247"]) {
+    await mkdir(join(modules, name, version), { recursive: true });
+  }
+  await withGradleUserHome(home, async () => {
+    await assert.rejects(service.synthesizeDependencyTarget({ projectPath, target }, target),
+      (error: Error & { code: string; details: { attempts: string[]; exampleCalls: { params: unknown }[]; nextAction: string } }) => {
+        assert.equal(error.code, ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED);
+        assert.equal(error.message, `Multiple cached versions for ${group}:${name} in the modules-2 cache (19.21.0.247, 19.21.0.246). Neither gradle.properties nor build.gradle(.kts) identified a single version.`);
+        assert.match(error.details.nextAction, /^Pass an explicit version .*through its POM in modules-2\.$/);
+        assert.deepEqual(error.details.exampleCalls.map((call) => call.params), [
+          { target: { ...target, version: "<your-version>" }, projectPath }
+        ]);
+        assert.deepEqual(error.details.attempts.slice(-3), [
+          `modules-2:${join(modules, name)}`,
+          "umbrella-property:jei_version",
+          `umbrella-pom:${join(modules, "jei", "19.21.0.247")}`
+        ]);
+        return true;
+      });
+  });
+});
+
+test("a known umbrella property guides ambiguous module resolution without supplying its version", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "org.demo.api-pack", name: "part" } as const;
+  await writeFile(join(projectPath, "gradle.properties"), "api_pack_version=5.0\n");
+  const pom = join(home, "caches/modules-2/files-2.1", target.group, "api-pack/5.0/hash");
+  await mkdir(pom, { recursive: true });
+  await writeFile(join(pom, "api-pack-5.0.pom"),
+    "<dependency><groupId>org.demo.api-pack</groupId><artifactId>part</artifactId><version>3.0</version></dependency>");
+  for (const version of ["1.0", "2.0"]) {
+    await mkdir(join(home, "caches/modules-2/files-2.1", target.group, target.name, version), { recursive: true });
+  }
+  await withGradleUserHome(home, async () => {
+    await assert.rejects(service.synthesizeDependencyTarget({ projectPath, target }, target),
+      (error: Error & { code: string; details: { exampleCalls: { params: unknown }[]; nextAction: string } }) => {
+        assert.equal(error.code, ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED);
+        assert.match(error.message, /org\.demo\.api-pack:api-pack:5\.0/);
+        assert.match(error.details.nextAction, /can bundle/);
+        assert.deepEqual(error.details.exampleCalls.map((call) => call.params), [
+          { target: { ...target, name: "api-pack" }, projectPath },
+          { target: { ...target, version: "<your-version>" }, projectPath }
+        ]);
+        return true;
+      });
+  });
+});
+
 test("synthesizeDependencyTarget rejects unsafe explicit version tokens", async () => {
   const host = await makeHost();
   const service = new SourceService(buildTestConfig(host)) as unknown as AnySourceService;

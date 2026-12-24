@@ -458,6 +458,95 @@ test("a dependency target reads its version from target.projectPath or takes dep
   assert.deepEqual(unsafe.envelope.error?.fieldErrors?.map((entry) => entry.path), ["target.dependencyVersion"]);
 });
 
+test("the Fabric API retry opens the declared version even when the project property is only a prefix", async () => {
+  const projectPath = join(root, "fabric-project");
+  const group = "net.fabricmc.fabric-api";
+  const module = { kind: "dependency", group, name: "fabric-screen-api-v1" };
+  const name = "fabric-api";
+  const version = "0.116.0+1.21.1";
+  mkdirSync(projectPath);
+  writeFileSync(join(projectPath, "gradle.properties"), "fabric_api_version=0.116.0\n");
+  writeFileSync(join(projectPath, "build.gradle"), `modImplementation "${group}:${name}:${version}"`);
+  const dir = join(root, "m2", "net", "fabricmc", name, name, version);
+  mkdirSync(dir, { recursive: true });
+  await createShellJar(join(dir, `${name}-${version}.jar`), {
+    "META-INF/jars/fabric-screen-api-v1-1.0.jar": await buildInnerJarBytes({
+      "demo/Screen.class": buildClassFile({ internalName: "demo/Screen" })
+    })
+  });
+
+  const { envelope } = await catalog("artifact-resolve", { target: { ...module, projectPath } });
+  assert.equal(envelope.error?.code, "ERR_DEPENDENCY_VERSION_UNRESOLVED");
+  assert.ok(envelope.error.detail.includes(`${group}:${name}:${version}`), envelope.error.detail);
+  const [retry] = envelope.meta.nextActions!;
+  assert.deepEqual(retry.params, { target: { kind: "dependency", group, name, dependencyVersion: version } });
+  assert.equal((await catalog(retry.tool, retry.params)).isError, false);
+  const legacy = await eightX("resolve-artifact", { target: module, projectPath });
+  const [first] = legacy.envelope.error!.exampleCalls;
+  assert.deepEqual(first.params, { target: { kind: "dependency", group, name, version }, projectPath });
+  assert.equal((await eightX(first.tool, first.params)).isError, false);
+});
+
+test("an uncached module points first to a runnable umbrella target for listing, finding and reading", async () => {
+  const projectPath = join(root, "bundle-project");
+  const group = "org.example.bundle";
+  const name = "bundle";
+  const version = "4.2+game";
+  const module = { kind: "dependency", group, name: "widget-api" };
+  const target = { kind: "dependency", group, name };
+  mkdirSync(projectPath);
+  writeFileSync(join(projectPath, "build.gradle"), `implementation "${group}:${name}:${version}"`);
+  const pom = join(root, "gradle-home/caches/modules-2/files-2.1", group, name, version, "hash");
+  mkdirSync(pom, { recursive: true });
+  writeFileSync(join(pom, `${name}-${version}.pom`),
+    `<dependency><groupId>${group}</groupId><artifactId>${module.name}</artifactId><version>1.7</version></dependency>`);
+  const dir = join(root, "m2", "org", "example", name, name, version);
+  mkdirSync(dir, { recursive: true });
+  const entry = "META-INF/jars/widget-api-1.7.jar";
+  await createShellJar(join(dir, `${name}-${version}.jar`), {
+    [entry]: await buildInnerJarBytes({
+      "demo/Widget.class": buildClassFile({ internalName: "demo/Widget" }),
+      "demo/Widget.java": "package demo;\npublic class Widget { int bundled; }"
+    })
+  });
+
+  const { envelope } = await catalog("artifact-resolve", { target: { ...module, projectPath } });
+  assert.equal(envelope.error?.code, "ERR_DEPENDENCY_VERSION_UNRESOLVED");
+  assert.ok(envelope.error.detail.includes(`${group}:${name}:${version}`), envelope.error.detail);
+  const actions = envelope.meta.nextActions!;
+  assert.deepEqual(actions.map(({ tool, params, template }) => ({ tool, params, template })), [
+    { tool: "artifact-resolve", params: { target: { ...target, projectPath } }, template: undefined },
+    { tool: "artifact-resolve", params: { target: { ...module, dependencyVersion: "<your-version>" } }, template: true }
+  ]);
+  const [retry] = actions;
+  assert.match(retry.reason!, /can bundle.*widget-api/);
+  assert.match(retry.reason!, /class-find.*source-read.*file-list.*entries: "jar"/);
+  assert.match(retry.reason!, /META-INF\/jars\/.*version/);
+  assert.equal((await catalog(retry.tool, retry.params)).isError, false);
+  const listed = await catalog("file-list", { ...retry.params, entries: "jar" });
+  assert.ok(listed.envelope.result?.files.includes(entry));
+  const found = await catalog("class-find", { ...retry.params, className: "Widget" });
+  assert.equal(found.envelope.result?.classes[0].className, "demo.Widget");
+  const read = envelopeOf(await session.callTool("source-read", { ...retry.params, classes: ["demo.Widget"], mode: "full" }));
+  assert.match(read.envelope.result?.items[0].sourceText, /bundled/);
+
+  const legacy = await eightX("resolve-artifact", { target: module, projectPath });
+  assert.equal(legacy.envelope.error?.code, "ERR_DEPENDENCY_VERSION_UNRESOLVED");
+  const [first, second] = legacy.envelope.error!.exampleCalls;
+  assert.equal(first.tool, "resolve-artifact");
+  assert.deepEqual(first.params, { target, projectPath });
+  assert.match(first.reason, /find-class.*get-class-source.*provenance\.nestedJars/);
+  assert.deepEqual(second.params, { target: { ...module, version: "<your-version>" }, projectPath });
+  assert.equal((await eightX(first.tool, first.params)).isError, false);
+  assert.ok(first.reason.includes('include: ["provenance"]'));
+  const resolved = await eightX(first.tool, { ...first.params, include: ["provenance"] });
+  assert.deepEqual(resolved.envelope.result?.provenance.nestedJars, [entry]);
+  const legacyFind = await eightX("find-class", { ...first.params, className: "Widget" });
+  assert.equal(legacyFind.envelope.result?.matches[0].qualifiedName, "demo.Widget");
+  const legacyRead = await eightX("get-class-source", { ...first.params, className: "demo.Widget", mode: "full" });
+  assert.equal(legacyRead.envelope.result?.sourceText, read.envelope.result?.items[0].sourceText);
+});
+
 const PROJECT_VERSION_HINT_OPENING = "If you want the version this project uses, omit dependencyVersion";
 const PROJECT_VERSION_HINT_CLOSING =
   ": the version is then read from the project. A library module can have its own version, different from its umbrella artifact's.";

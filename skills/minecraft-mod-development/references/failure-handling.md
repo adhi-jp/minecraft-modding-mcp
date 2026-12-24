@@ -58,7 +58,9 @@ Read both on every failure, failed items included. They are independent:
 - `ERR_DEPENDENCY_VERSION_UNRESOLVED`: no local version was found for the
   dependency. Check the module or artifact name first (a Fabric API module
   name the installed version does not have fails this way), then pass
-  `dependencyVersion` from the build files.
+  the module's own `dependencyVersion` if the build files specify it.
+  If they specify only the Fabric API version, follow the `artifact-resolve`
+  call in `meta.nextActions` that opens Fabric API instead.
 - `ERR_MAPPING_NOT_APPLIED`: the server cannot serve that namespace for that
   target. `meta.nextActions` offers `mapping: "obfuscated"`, or
   `target.scope: "merged"` when the request gave `mapping: "mojang"`.

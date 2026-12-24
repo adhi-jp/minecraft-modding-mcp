@@ -401,13 +401,18 @@ export async function synthesizeDependencyTarget(
     const message = ambiguous
       ? `Multiple cached versions for ${group}:${name} in the modules-2 cache (${result.candidatesSeen.join(", ")}). Neither gradle.properties nor build.gradle(.kts) identified a single version.`
       : `Could not resolve a version for dependency ${group}:${name} from gradle.properties, build.gradle(.kts), or the modules-2 cache.`;
-    const nextAction = `Pass an explicit version on the dependency target, set ${name}_version in gradle.properties, or make sure every ${group}:${name} declaration in build.gradle(.kts) specifies the same readable version.` +
-      (ambiguous
-        ? " For a submodule, declaring the umbrella version can also select a cached version through its POM in modules-2."
-        : " If relying on the modules-2 cache, check that it contains a single release version.");
+    const { umbrella } = result;
+    const nextAction = umbrella
+      ? `Resolve ${group}:${umbrella.name} with resolve-artifact. Its jar can bundle ${name}. ` +
+        'Use the suggested target and projectPath with find-class and get-class-source. Add include: ["provenance"] to resolve-artifact to see provenance.nestedJars. ' +
+        "A versioned jar name under META-INF/jars/ gives the module's own version."
+      : `Pass an explicit version on the dependency target, set ${name}_version in gradle.properties, or make sure every ${group}:${name} declaration in build.gradle(.kts) specifies the same readable version.` +
+        (ambiguous
+          ? " For a submodule, declaring the umbrella version can also select a cached version through its POM in modules-2."
+          : " If relying on the modules-2 cache, check that it contains a single release version.");
     throw createError({
       code: ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED,
-      message,
+      message: umbrella ? `${message} The project specifies the umbrella ${group}:${umbrella.name}:${umbrella.version}.` : message,
       details: {
         group,
         name,
@@ -419,6 +424,18 @@ export async function synthesizeDependencyTarget(
           tool: "resolve-artifact",
           params: undefined,
           examples: [
+            ...(umbrella ? [{
+              params: {
+                target: {
+                  kind: "dependency",
+                  group,
+                  name: umbrella.name,
+                  ...(umbrella.requiresExplicitVersion ? { version: umbrella.version } : {})
+                },
+                projectPath
+              },
+              reason: nextAction
+            }] : []),
             {
               params: {
                 target: {

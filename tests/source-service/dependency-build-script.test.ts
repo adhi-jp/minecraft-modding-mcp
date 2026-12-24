@@ -152,6 +152,104 @@ test("a script's umbrella dependency locates a POM that can select only a cached
   assert.equal(result.submoduleVersionSource, "umbrella-pom");
 });
 
+test("an empty module cache yields umbrella advice only for an unambiguous declaration", async (t) => {
+  const { root, modules, detect } = await workspace(t);
+  const dir = join(modules, "org.bundle/part");
+  await mkdir(dir, { recursive: true });
+  const pom = join(modules, "org.bundle/bundle/4.0/hash");
+  await mkdir(pom, { recursive: true });
+  await writeFile(join(pom, "bundle-4.0.pom"),
+    "<dependency><groupId>org.bundle</groupId><artifactId>part</artifactId><version>1.1</version></dependency>");
+  const build = join(root, "build.gradle");
+  const declaration = 'implementation "org.bundle:bundle:4.0"';
+  await writeFile(build, declaration);
+  const known = await detect("org.bundle", "part");
+  assert.equal(known.resolved, false);
+  assert.deepEqual(known.umbrella, { name: "bundle", version: "4.0" });
+  assert.deepEqual(known.candidatesSeen, []);
+
+  await writeFile(build, declaration + '\nimplementation "org.bundle:bundle:5.0"');
+  const conflict = await detect("org.bundle", "part");
+  assert.equal(conflict.resolved, false);
+  assert.equal(conflict.umbrella, undefined);
+  assert.equal(conflict.attempts.at(-1), `modules-2:${dir}`);
+});
+
+test("an uncached module needs a matching POM dependency before a group property identifies a bundle", async (t) => {
+  const { root, modules, detect } = await workspace(t);
+  const group = "org.bundle";
+  const dir = join(modules, group, "bundle/4.0/hash");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(root, "gradle.properties"), "bundle_version=4.0\n");
+  const writePom = (groupId: string, artifactId: string) => writeFile(join(dir, "bundle-4.0.pom"),
+    `<dependency><groupId>${groupId}</groupId><artifactId>${artifactId}</artifactId></dependency>`);
+  for (const [groupId, artifactId] of [["org.other", "part"], [group, "other"]]) {
+    await writePom(groupId, artifactId);
+    const result = await detect(group, "part");
+    assert.equal(result.resolved, false);
+    assert.equal(result.umbrella, undefined);
+    assert.equal(result.attempts.at(-1), `modules-2:${join(modules, group, "part")}`);
+  }
+  await writePom(group, "part");
+  const result = await detect(group, "part");
+  assert.equal(result.resolved, false);
+  assert.deepEqual(result.umbrella, { name: "bundle", version: "4.0" });
+});
+
+test("only the declared bundle's POM can support advice when the property names a different version", async (t) => {
+  const { root, modules, detect } = await workspace(t);
+  const group = "org.bundle";
+  await writeFile(join(root, "gradle.properties"), "bundle_version=4.0\n");
+  await writeFile(join(root, "build.gradle"), 'implementation "org.bundle:bundle:4.0+game"');
+  for (const version of ["1.0", "2.0"]) {
+    await mkdir(join(modules, group, "part", version), { recursive: true });
+  }
+  const writePom = async (version: string, part: string) => {
+    const dir = join(modules, group, "bundle", version, "hash");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, `bundle-${version}.pom`),
+      `<dependency><groupId>${group}</groupId><artifactId>part</artifactId><version>${part}</version></dependency>`);
+  };
+  await writePom("4.0", "3.0");
+  const missing = await detect(group, "part");
+  assert.equal(missing.resolved, false);
+  assert.equal(missing.umbrella, undefined);
+  assert.match(missing.attempts.at(-1)!, /:names-uncached-version:3\.0$/);
+  await writePom("4.0+game", "1.0");
+  const listed = await detect(group, "part");
+  assert.equal(listed.resolved, false);
+  assert.equal(listed.umbrella?.version, "4.0+game");
+});
+
+test("unreadable or conflicting Fabric API declarations suppress property advice but preserve POM adoption", async (t) => {
+  const { root, modules, detect } = await workspace(t);
+  const group = "net.fabricmc.fabric-api";
+  const name = "fabric-screen-api-v1";
+  await writeFile(join(root, "gradle.properties"), "fabric_api_version=0.116.0\nminecraft_version=1.21.1\n");
+  const build = join(root, "build.gradle");
+  for (const script of [
+    'modImplementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}+${minecraft_version}"',
+    'modImplementation "net.fabricmc.fabric-api:fabric-api:0.116.0"\napi "net.fabricmc.fabric-api:fabric-api:0.117.0"'
+  ]) {
+    await writeFile(build, script);
+    const result = await detect(group, name);
+    assert.equal(result.resolved, false);
+    assert.equal(result.umbrella, undefined, script);
+    assert.equal(result.attempts.at(-1), `modules-2:${join(modules, group, name)}`);
+  }
+  for (const version of ["1.0", "2.0"]) {
+    await mkdir(join(modules, group, name, version), { recursive: true });
+  }
+  const dir = join(modules, group, "fabric-api/0.116.0/hash");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "fabric-api-0.116.0.pom"),
+    `<dependency><groupId>${group}</groupId><artifactId>${name}</artifactId><version>1.0</version></dependency>`);
+  const result = await detect(group, name);
+  assert.ok(result.resolved);
+  assert.equal(result.version, "1.0");
+  assert.equal(result.submoduleVersionSource, "umbrella-pom");
+});
+
 test("every nonempty coordinate counts regardless of the surrounding call", async (t) => {
   const { root, modules, detect } = await workspace(t);
   const build = join(root, "build.gradle");

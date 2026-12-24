@@ -72,6 +72,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - When Minecraft sources are not available in Yarn or intermediary names, the reply now offers steps that work: resolve the version in Mojang names, then pass its `artifactId` together with the names you use.
 - `mod-remap` now warns that mixins keep some names of the input JAR, such as `@Shadow` members and the names in the refmap.
 - Up to 32 calls can now wait while `project-validate`, or `mixin-validate` with `discover: true`, is running. Previously the third waiting call failed with `ERR_LIMIT_EXCEEDED`. A call that reaches its deadline while it waits now says that it never started.
+- When the version of a library module is unknown but the project declares the package that bundles it, such as Fabric API, the error now offers a call that opens that package. Previously two hints sent the caller back and forth.
 
 ### Performance
 
