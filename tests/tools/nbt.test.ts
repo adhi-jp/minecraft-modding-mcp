@@ -576,4 +576,5 @@ test("the NBT tools are listed as read-only, closed-world tools", async () => {
   const patchItems = (listed.find((tool) => tool.name === "nbt-patch")!.inputSchema as any).properties.patch.items;
   assert.notEqual(patchItems.additionalProperties, false, "a patch operation stays open, as RFC 6902 asks");
   assert.deepEqual(patchItems.required, ["op", "path"]);
+  assert.deepEqual(patchItems.properties.value, { type: ["object", "array", "string", "number", "boolean", "null"] });
 });

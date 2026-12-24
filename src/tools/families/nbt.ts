@@ -112,7 +112,8 @@ export const nbtEncodeSpec: CatalogToolSpec<z.output<typeof nbtEncodeInput>> = {
 const patchOperation = z.looseObject({
   op: z.enum(["add", "remove", "replace", "test"]),
   path: z.string().describe('JSON Pointer into typedJson; "" is the whole document.'),
-  value: z.unknown().optional()
+  // Some clients send a number as a string when the schema names no type.
+  value: z.unknown().meta({ type: ["object", "array", "string", "number", "boolean", "null"] }).optional()
 });
 
 const nbtPatchInput = z.strictObject({
