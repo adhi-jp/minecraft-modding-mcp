@@ -22,6 +22,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - When you add the first entry to an empty NBT list, `nbt-patch` now shows the exact operation that sets the element type. Previously it suggested reading the unchanged document again.
 - Cleaning up a decompiled source while another process was still decompiling the same JAR could leave an incomplete cache that hid classes from `mod-search`. Such a cache is now rebuilt.
 - An empty Minecraft client or server JAR in the cache is now downloaded again. Previously it could keep that version unusable.
+- When a top-level Minecraft class is gone in the newer version, `class-diff` now offers a `version-compare` call that lists the classes added in its package, to help find a rename or move.
 
 ### Performance
 

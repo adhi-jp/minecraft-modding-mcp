@@ -466,13 +466,33 @@ export const classDiffSpec: CatalogToolSpec<ClassDiffInput> = {
     minimumLevel: { constructors: "standard", methods: "standard", fields: "standard" }
   },
   handler: async (input, call) => {
+    const { className, fromVersion, toVersion, mapping } = input;
     const output = await call.services.diffClassSignatures({
-      className: input.className,
-      fromVersion: input.fromVersion,
-      toVersion: input.toVersion,
-      mapping: input.mapping,
+      className,
+      fromVersion,
+      toVersion,
+      mapping,
       includeFullDiff: input.detail === "full"
     });
+    const status = await classDiffStatus(call.services, output, mapping);
+    const nextActions: CatalogNextAction[] = [];
+    const packageEnd = className.lastIndexOf(".");
+    if (
+      mapping === "mojang" && status === "ok" && output.classChange === "removed" &&
+      packageEnd > 0 && !className.includes("$")
+    ) {
+      nextActions.push({
+        tool: "version-compare",
+        params: {
+          fromVersion,
+          toVersion,
+          category: "classes",
+          packageFilter: className.slice(0, packageEnd),
+          detail: "standard"
+        },
+        reason: "If the class was renamed or moved within this package or its subpackages, its new name appears among the added classes."
+      });
+    }
     return {
       result: {
         diff: {
@@ -481,14 +501,15 @@ export const classDiffSpec: CatalogToolSpec<ClassDiffInput> = {
           toVersion: output.query.toVersion,
           mappingApplied: output.query.mapping,
           classChange: output.classChange,
-          status: await classDiffStatus(call.services, output, input.mapping),
+          status,
           summary: output.summary,
           constructors: output.constructors,
           methods: output.methods,
           fields: output.fields
         }
       },
-      warnings: output.warnings
+      warnings: output.warnings,
+      nextActions
     };
   }
 };

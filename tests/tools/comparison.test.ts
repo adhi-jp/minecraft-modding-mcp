@@ -754,16 +754,16 @@ type MappingAnswer = "resolved" | "not_found" | "mapping_unavailable" | "throws"
 /**
  * class-diff on stubbed services between `fromVersion` and `toVersion`
  * (default the two fixture versions): the diff service reports `classChange`
- * for `com.mojang.Gone` (with its unmapped-class sentence unless `sentence` is
+ * for `com.mojang.Gone` by default (with its unmapped-class sentence unless `sentence` is
  * false), and findMapping answers per version as `answers` says, recording
  * each lookup it receives.
  */
 async function stubbedClassDiff(
-  classChange: "added" | "removed" | "absent_in_both",
+  classChange: "added" | "removed" | "absent_in_both" | "present_in_both",
   answers: Record<string, MappingAnswer>,
-  { sentence = true, fromVersion = OLD, toVersion = NEW }: { sentence?: boolean; fromVersion?: string; toVersion?: string } = {}
+  { sentence = true, fromVersion = OLD, toVersion = NEW, className = "com.mojang.Gone", mapping = "mojang" }:
+    { sentence?: boolean; fromVersion?: string; toVersion?: string; className?: string; mapping?: string } = {}
 ) {
-  const className = "com.mojang.Gone";
   const delta = { added: [], removed: [], modified: [] };
   const counts = { added: 0, removed: 0, modified: 0 };
   const lookups: Array<Record<string, unknown>> = [];
@@ -776,7 +776,7 @@ async function stubbedClassDiff(
       methods: delta,
       fields: delta,
       summary: { constructors: counts, methods: counts, fields: counts, total: counts },
-      warnings: sentence ? [`Could not map class "${className}" from mojang to obfuscated for bytecode lookup.`] : []
+      warnings: sentence ? [`Could not map class "${className}" from ${mapping} to obfuscated for bytecode lookup.`] : []
     }),
     findMapping: async (input: Record<string, unknown>) => {
       lookups.push(input);
@@ -795,13 +795,40 @@ async function stubbedClassDiff(
   };
   const reply = await runCatalogTool(
     specOf("class-diff"),
-    { className, fromVersion, toVersion, mapping: "mojang" },
+    { className, fromVersion, toVersion, mapping },
     runtime as unknown as Parameters<typeof runCatalogTool>[2]
   );
   const diff = (reply.structuredContent as Envelope).result!.diff;
   assert.equal(diff.classChange, classChange);
-  return { status: diff.status as string, lookups };
+  return { status: diff.status as string, lookups, nextActions: (reply.structuredContent as Envelope).meta.nextActions };
 }
+
+test("class-diff offers a package comparison only for a confirmed removal of a top-level Mojang class", async () => {
+  const range = { fromVersion: "1.21.10", toVersion: "26.4" };
+  const removed = await stubbedClassDiff("removed", {}, { ...range, className: "net.minecraft.resources.ResourceLocation" });
+  assert.equal(removed.status, "ok");
+  assert.equal(removed.nextActions?.length, 1);
+  const action = removed.nextActions![0]!;
+  assert.equal(action.tool, "version-compare");
+  assert.deepEqual(action.params, { ...range, category: "classes", packageFilter: "net.minecraft.resources", detail: "standard" });
+  assert.ok(specOf(action.tool).inputSchema.safeParse(action.params).success);
+  assert.match(action.reason!, /if .*renamed or moved.*subpackages.*added classes/i);
+
+  const unavailable = await stubbedClassDiff("removed", { [NEW]: "mapping_unavailable" });
+  assert.equal(unavailable.status, "unavailable");
+  assert.equal(unavailable.nextActions, undefined);
+  for (const change of ["added", "present_in_both", "absent_in_both"] as const) {
+    assert.equal((await stubbedClassDiff(change, {}, { sentence: false })).nextActions, undefined, change);
+  }
+  for (const options of [
+    { className: "com.mojang.Gone$Inner" }, { className: ".Gone" },
+    { mapping: "yarn" }, { mapping: "intermediary" }, { mapping: "obfuscated" }
+  ]) {
+    const result = await stubbedClassDiff("removed", {}, { sentence: false, ...options });
+    assert.equal(result.status, "ok");
+    assert.equal(result.nextActions, undefined, JSON.stringify(options));
+  }
+});
 
 test("class-diff looks the class up in the mapping data of each version without it before it reports a change", async () => {
   const removed = await stubbedClassDiff("removed", { [NEW]: "not_found" });
