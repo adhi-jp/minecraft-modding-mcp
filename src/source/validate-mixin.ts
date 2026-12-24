@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import fastGlob from "fast-glob";
 
+import { withCallScope } from "../call-scope.js";
 import { type AppError, ERROR_CODES, createError, isAppError } from "../errors.js";
 import { normalizeOptionalProjectPath } from "../gradle-paths.js";
 import {
@@ -76,6 +77,7 @@ export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "versi
   retryState?: {
     attempted: boolean;
     initialSourcePriority: MappingSourcePriority;
+    validationStartedAt: number;
   };
   stageEmitter?: StageEmitter;
   __stageBudgets?: Partial<MixinStageBudgets>;
@@ -224,7 +226,7 @@ export async function validateMixin(
   // inner-pipeline tag (resolve/mapping-health/parse/target-lookup) so only
   // the dispatcher-level errors default to input-validation.
   try {
-    return await runValidateMixinDispatcher(svc, input, options);
+    return await withCallScope(() => runValidateMixinDispatcher(svc, input, options));
   } catch (err) {
     throw annotateValidateMixinError(err, "input-validation");
   }
@@ -421,16 +423,16 @@ async function createProjectValidateMixinConfigInput(
 
 function shouldRetryValidateMixinWithMavenFirst(
   svc: SourceService,
-  input: ValidateMixinSingleInput,
+  { input, usedLoomMappings, validationDeadline }: MutableMixinPipelineContext,
   result: MixinValidationResult,
   eligibilityIssues: MixinValidationResult["issues"],
   eligibilityMembers: MixinValidationResult["resolvedMembers"]
 ): boolean {
   const initialPriority = input.retryState?.initialSourcePriority ?? input.sourcePriority ?? svc.config.mappingSourcePriority;
-  if (input.retryState?.attempted || initialPriority !== "loom-first") {
+  if (input.retryState?.attempted || initialPriority !== "loom-first" || usedLoomMappings === false) {
     return false;
   }
-  if (result.validationStatus !== "partial") {
+  if (result.validationStatus !== "partial" || performance.now() >= validationDeadline) {
     return false;
   }
   // Budget-driven partials are the soft-deadline's final output; retrying
@@ -526,6 +528,7 @@ export async function validateMixinSingle(svc: SourceService, input: ValidateMix
 
     return await runValidateMixinPipeline(svc, {
       input: input.batchCaches ? input : { ...input, batchCaches: createMixinCaches() },
+      validationStartedAt: input.retryState?.validationStartedAt ?? inputValidationStartedAt,
       version,
       source,
       requestedScope,
@@ -780,7 +783,7 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
     };
   }
 
-  if (shouldRetryValidateMixinWithMavenFirst(svc, input, result, issuesForRetryEligibility, membersForRetryEligibility)) {
+  if (shouldRetryValidateMixinWithMavenFirst(svc, ctx, result, issuesForRetryEligibility, membersForRetryEligibility)) {
     const retryWarning =
       `Retrying validate-mixin with sourcePriority="maven-first" after partial validation using "${currentSourcePriority}".`;
     try {
@@ -793,9 +796,14 @@ async function finalizeValidateMixinPipeline(svc: SourceService, ctx: MutableMix
         sourcePriority: "maven-first",
         retryState: {
           attempted: true,
+          validationStartedAt: ctx.validationStartedAt,
           initialSourcePriority
         }
       });
+      if (retried.summary.degradedReason !== undefined) {
+        result.warnings.unshift(`${retryWarning} Retry failed: validation ran out of time.`);
+        return result;
+      }
       retried.warnings = [retryWarning, ...retried.warnings];
       if (retried.provenance) {
         retried.provenance.requestedSourcePriority = initialSourcePriority;

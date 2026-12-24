@@ -22,6 +22,7 @@ export async function loadTinyPairsFromLoom(
     gradleUserHome
   });
   const discoveredPaths = new Set<string>();
+  let discoveryFailed = false;
 
   for (const root of searchRoots) {
     const versionRoot = join(root, version);
@@ -38,7 +39,7 @@ export async function loadTinyPairsFromLoom(
         discoveredPaths.add(path);
       }
     } catch {
-      continue;
+      discoveryFailed = true;
     }
   }
 
@@ -86,6 +87,9 @@ export async function loadTinyPairsFromLoom(
         `${skipped} of ${selection.selected.length} selected file(s) were left unread and some symbols may be missing. ` +
         `Raise MCP_LOOM_TINY_MAX_INDEX_ENTRIES or start the server with a larger --max-old-space-size.`
     );
+  }
+  if (truncatedAt || discoveryFailed || selection.unsupported.length || mergedPaths.length !== selection.selected.length) {
+    for (const index of merged.values()) index.incomplete = true;
   }
 
   return {

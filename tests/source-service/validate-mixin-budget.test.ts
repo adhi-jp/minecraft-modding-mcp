@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
@@ -212,9 +213,89 @@ test("validate-mixin: input-validation budget exhaustion raises ERR_STAGE_BUDGET
   );
 });
 
-test("validate-mixin: pre-parse mapping-health budget exhaustion throws ERR_STAGE_BUDGET_PRE_PARSE", async () => {
+test("validate-mixin: completed stages can use the full pipeline budget through parse, leaving no time for lookup", async t => {
+  const root = await mkdtemp(join(tmpdir(), "validate-mixin-budget-completed-"));
+  const { service, sourcePath } = await setupStubbedService(root);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const output = await (service as import("../../src/source-service.ts").SourceService).validateMixin({
+    input: { mode: "path", path: sourcePath }, version: "1.21", mapping: "mojang"
+  }, {
+    __testHooks: {
+      afterResolve: async () => { elapsed += 40_000; },
+      afterMappingHealth: async () => { elapsed += 30_000; },
+      afterParse: async () => { elapsed += 25_000; }
+    }
+  });
+  const single = output.results[0]?.result;
+  assert.equal(single?.validationStatus, "partial");
+  assert.deepEqual(single.targetOutcomes ?? [], []);
+  assert.equal(single.summary.degradedReason, "stage-budget-pre-target");
+});
+
+test("validate-mixin: a slow resolve leaves only the remaining source budget for targets", async t => {
+  const root = await mkdtemp(join(tmpdir(), "validate-mixin-budget-remaining-"));
+  const { service, sourcePath } = await setupStubbedService(root);
+  const svc = service as import("../../src/source-service.ts").SourceService;
+  t.after(async () => {
+    svc.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const output = await svc.validateMixin({
+    input: { mode: "path", path: sourcePath }, version: "1.21", mapping: "mojang"
+  }, {
+    __testHooks: {
+      afterResolve: async () => { elapsed += 90_000; },
+      beforeTargetIter: async () => { elapsed += 2_500; }
+    }
+  });
+  const single = output.results[0]?.result;
+  assert.equal(single?.validationStatus, "partial");
+  assert.equal(single.summary.degradedReason, "stage-budget");
+  assert.equal(single.summary.targetsDeferredBudget, 10);
+  assert.deepEqual(single.targetOutcomes?.map(target => target.status), ["ok", "ok", ...Array(10).fill("deferred-budget")]);
+  assert.equal(elapsed, 95_000);
+});
+
+test("a retry that defers targets keeps every outcome from the first pass", async t => {
+  const root = await mkdtemp(join(tmpdir(), "validate-mixin-budget-retry-"));
+  const { service } = await setupStubbedService(root);
+  const svc = service as import("../../src/source-service.ts").SourceService;
+  t.after(async () => {
+    svc.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  let elapsed = 0;
+  let pass = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const source = `@Mixin(targets = {"net.minecraft.A", "net.minecraft.B"})
+class M {
+  @Inject(method = "/tick.*/", at = @At("HEAD")) void before() {}
+}`;
+  const output = await svc.validateMixin({
+    input: { mode: "inline", source }, version: "1.21", mapping: "mojang", reportMode: "full"
+  }, {
+    __testHooks: {
+      afterResolve: async () => { if (++pass === 1) elapsed = 90_000; },
+      beforeTargetIter: async () => { if (pass === 2) elapsed += 5_000; }
+    }
+  });
+  const single = output.results[0].result!;
+  assert.equal(pass, 2);
+  assert.equal(elapsed, 95_000);
+  assert.deepEqual(single.targetOutcomes?.map(target => target.status), ["ok", "ok"]);
+  assert.equal(single.summary.degradedReason, undefined);
+  assert.equal(single.summary.targetsDeferredBudget, undefined);
+  assert.match(single.warnings[0], /maven-first.*Retry failed: .*ran out of time/i);
+});
+
+test("validate-mixin: pre-parse mapping-health budget exhaustion throws ERR_STAGE_BUDGET_PRE_PARSE", async t => {
   const root = await mkdtemp(join(tmpdir(), "validate-mixin-budget-pre-parse-"));
   const { service, sourcePath } = await setupStubbedService(root);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
 
   await assert.rejects(
     () =>
@@ -227,20 +308,21 @@ test("validate-mixin: pre-parse mapping-health budget exhaustion throws ERR_STAG
           mapping: "mojang"
         },
         {
-          __stageBudgets: { mappingHealth: 1 },
+          __stageBudgets: { resolve: 12, mappingHealth: 5, parse: 3, targetLookup: 20 },
           __testHooks: {
-            afterMappingHealth: async () => {
-              await sleep(10);
-            }
+            afterResolve: async () => { elapsed += 12; },
+            afterMappingHealth: async () => { elapsed += 29; }
           }
         }
       ),
     (error: unknown) => {
-      const e = error as { code?: string; details?: { failedStage?: string; stageBudgetExhausted?: boolean } };
+      const e = error as { code?: string; details?: Record<string, unknown> };
       return (
         e.code === ERROR_CODES.STAGE_BUDGET_PRE_PARSE &&
         e.details?.failedStage === "mapping-health" &&
-        e.details?.stageBudgetExhausted === true
+        e.details?.stageBudgetExhausted === true &&
+        e.details.budgetMs === 40 &&
+        e.details.elapsedMs === 41
       );
     }
   );
@@ -516,9 +598,11 @@ test("validate-mixin: budget partial does NOT trigger maven-first retry under lo
   assert.deepEqual(seenPriorities, ["loom-first"]);
 });
 
-test("validate-mixin: batch-mode preserves typed AppError code and details on per-entry errors", async () => {
+test("validate-mixin: batch-mode preserves typed AppError code and details on per-entry errors", async t => {
   const root = await mkdtemp(join(tmpdir(), "validate-mixin-batch-typed-error-"));
   const { service, sourcePath } = await setupStubbedService(root);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
   const sourcePathB = join(root, "GenericMixinB.java");
   await writeFile(
     sourcePathB,
@@ -545,11 +629,8 @@ test("validate-mixin: batch-mode preserves typed AppError code and details on pe
       mapping: "mojang"
     },
     {
-      __stageBudgets: { mappingHealth: 1 },
       __testHooks: {
-        afterMappingHealth: async () => {
-          await sleep(10);
-        }
+        afterMappingHealth: async () => { elapsed += 95_001; }
       }
     }
   );
@@ -564,7 +645,7 @@ test("validate-mixin: batch-mode preserves typed AppError code and details on pe
     assert.ok(entry.errorDetails, "expected per-entry errorDetails");
     assert.equal(entry.errorDetails!.failedStage, "mapping-health");
     assert.equal(entry.errorDetails!.stageBudgetExhausted, true);
-    assert.equal(entry.errorDetails!.budgetMs, 1);
-    assert.equal(typeof entry.errorDetails!.elapsedMs, "number");
+    assert.equal(entry.errorDetails!.budgetMs, 95_000);
+    assert.equal(entry.errorDetails!.elapsedMs, 95_001);
   }
 });

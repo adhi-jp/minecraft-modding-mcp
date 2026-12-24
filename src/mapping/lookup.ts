@@ -36,6 +36,7 @@ import {
   simpleName
 } from "./parsers/symbol-records.js";
 import { pairKey } from "./parsers/normalize.js";
+import { yarnMember } from "./unnamed-members.js";
 
 // Re-export descriptor-related types and constants for downstream consumers.
 export type { DescriptorProjection };
@@ -693,6 +694,12 @@ export function collectExactRecordIndex(graph: LoadedGraph, targetMapping: Sourc
     }
   }
   const index: ExactRecordIndex = { byKey, classBySimpleName, membersByOwner };
+  const unnamed = graph.unnamedYarnMembers;
+  if (targetMapping === "yarn" && unnamed?.size) {
+    index.unnamedMembers = (owner, kind, name) => (unnamed.get(owner) ?? [])
+      .filter(record => !kind || (record.kind === kind && record.name === name))
+      .map(record => yarnMember(graph, owner, record));
+  }
   graph.exactRecordIndex.set(targetMapping, index);
   return index;
 }
@@ -702,7 +709,8 @@ export function lookupExactClassBySymbol(index: ExactRecordIndex, symbol: string
 }
 
 export function lookupExactMembersByOwner(index: ExactRecordIndex, owner: string): MappingSymbolRecord[] {
-  return index.membersByOwner.get(owner) ?? [];
+  const rows = index.membersByOwner.get(owner) ?? [];
+  return index.unnamedMembers ? rows.concat(index.unnamedMembers(owner)) : rows;
 }
 
 export function lookupExactClassBySimpleName(index: ExactRecordIndex, name: string): MappingSymbolRecord[] {
@@ -715,7 +723,8 @@ export function lookupExactMembers(
   owner: string,
   name: string
 ): MappingSymbolRecord[] {
-  return index.byKey.get(exactRecordKey(kind, owner, name)) ?? [];
+  const rows = index.byKey.get(exactRecordKey(kind, owner, name)) ?? [];
+  return index.unnamedMembers ? rows.concat(index.unnamedMembers(owner, kind, name)) : rows;
 }
 
 export function normalizeIncludedKinds(inputKinds: ClassApiMatrixKind[] | undefined): Set<ClassApiMatrixKind> {

@@ -3,6 +3,7 @@ import fs, { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } f
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
@@ -387,6 +388,35 @@ test("SourceService validateMixin preserves mapping-health quickSummary note thr
   assert.ok(single?.quickSummary);
   assert.match(single!.quickSummary!, /Mapping health degraded/);
   assert.match(single!.quickSummary!, /Mojang mappings unavailable after retry/);
+});
+
+test("compact reports retain the first trace when a retry reaches the deadline before lookup", async t => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "validate-mixin-compact-retry-"));
+  const service = new SourceService(buildTestConfig(root));
+  t.after(async () => {
+    service.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {});
+  await stubClientJarWithMappings(service, "1.21", jarPath);
+  t.mock.method(service.mappingService, "checkMappingHealth", async () => ({
+    usedLoomMappings: true, tinyMappingsAvailable: true, memberRemapAvailable: true, degradations: []
+  }));
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const output = await service.validateMixin({
+    input: { mode: "inline", source: "@Mixin(net.minecraft.Missing.class) class M {}" },
+    version: "1.21", mapping: "mojang", reportMode: "compact", explain: true
+  }, {
+    __testHooks: { beforeTargetLoop: async () => { elapsed += 47_500; } }
+  });
+  const single = output.results[0].result!;
+  assert.equal(elapsed, 95_000);
+  assert.equal(single.provenance?.resolutionTrace?.[0]?.input, "net.minecraft.Missing");
+  assert.equal(single.resolvedMembers, undefined);
+  assert.match(single.warnings[0], /Retry failed: .*ran out of time/i);
 });
 
 test("SourceService validateMixin reportMode='compact' keeps resolutionTrace when explain=true", async () => {

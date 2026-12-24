@@ -73,6 +73,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `mod-remap` now warns that mixins keep some names of the input JAR, such as `@Shadow` members and the names in the refmap.
 - Up to 32 calls can now wait while `project-validate`, or `mixin-validate` with `discover: true`, is running. Previously the third waiting call failed with `ERR_LIMIT_EXCEEDED`. A call that reaches its deadline while it waits now says that it never started.
 - When the version of a library module is unknown but the project declares the package that bundles it, such as Fabric API, the error now offers a call that opens that package. Previously two hints sent the caller back and forth.
+- In Yarn names, `mixin-validate`, `symbol-check` and `symbol-map` now find classes and members that Yarn leaves unnamed, such as `method_34723` or an anonymous class. Previously mixins that target them were reported as wrong.
+- The first `mixin-validate` call with `scope: "loader"` or `"merged"` could spend 40 seconds preparing the JAR and then fail with `ERR_STAGE_BUDGET_PRE_PARSE`. It now continues with the finished JAR.
 
 ### Performance
 
@@ -87,6 +89,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `class-mappings` lists a class much faster on versions before 26.1. A page of a large class such as `Zombie` could take more than ten seconds.
 - `symbol-map` finds a member of a known class much faster on versions before 26.1. A single Mojang method could take several seconds.
 - When the Gradle cache holds several Fabric Loom mapping files for one Minecraft version, the first name lookup after a server start takes less time. Rows that the files repeat are indexed only once.
+- Validating many Yarn or intermediary mixins in one `mixin-validate` or `project-validate` call builds each name mapping at most once. A class that could not be mapped used to make the server build both mappings again for every such file.
 
 ## [9.0.0] - 2026-12-19
 

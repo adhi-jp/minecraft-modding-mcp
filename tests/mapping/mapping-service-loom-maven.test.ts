@@ -838,6 +838,60 @@ function findFromObfuscated(
   }>;
 }
 
+for (const layout of ["Loom", "Maven", "Loom supplement", "Maven supplement", "cut intermediary"] as const) {
+  test(`incomplete Tiny data (${layout}) supplies explicit Yarn names without inferring omissions`, async t => {
+    const { MappingService } = await import("../../src/mapping-service.ts");
+    const root = await mkdtemp(join(tmpdir(), "mapping-incomplete-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const intermediary = MAVEN_INTERMEDIARY_TINY + "\n\tf\tI\tf\tfield_7";
+    const yarn = "tiny\t2\t0\tintermediary\tnamed\nc\tintermediary/pkg/OtherInterClass\tyarn/pkg/OtherNamedClass";
+    const filler = Array.from({ length: 512 }, (_, i) => `\nc\tpad/A${i}\tpad/B${i}`).join("");
+    if (layout === "Loom" || layout === "Maven supplement" || layout === "cut intermediary") {
+      await writeLoomTinyCache(root, intermediary + (layout === "cut intermediary" ? filler : ""), MAVEN_VERSION);
+    }
+    if (layout === "Loom" || layout === "Loom supplement") {
+      await writeFabricLoomTinyCache(root, yarn + filler + "\nc\tintermediary/pkg/InterClass\tyarn/pkg/NamedClass", MAVEN_VERSION);
+    }
+    const jar = async (name: string, entries: Record<string, string | Buffer>) => {
+      const path = join(root, name);
+      await createJar(path, entries);
+      return readFile(path);
+    };
+    const officialJar = await jar("intermediary.jar", { "intermediary.tiny": intermediary });
+    const namedJar = await jar("yarn.jar", {
+      "names.tiny": yarn,
+      ...(layout === "Maven" ? { "more.tiny": Buffer.from([0xff]) } : {}),
+      ...(layout === "Maven supplement" ? { "more.tiny": "invalid header" } : {})
+    });
+    const urls = mavenUrls(REPO_A);
+    const { fetchFn } = routedFetch(url => {
+      if (url === CLIENT_MAPPINGS_URL) return new Response(TEST_MOJANG_CLIENT_MAPPINGS);
+      if (url === urls.metadata) return yarnMetadataResponse();
+      if (url === urls.intermediary) return servedJar(officialJar);
+      if (url === urls.yarn && layout !== "Loom supplement") return servedJar(namedJar);
+    });
+    const service = new MappingService(buildTestConfig(root, { sourceRepos: [REPO_A] }),
+      createVersionServiceStub(CLIENT_MAPPINGS_URL), fetchFn);
+    const query = {
+      version: MAVEN_VERSION, projectPath: root, gradleUserHome: root, targetMapping: "yarn",
+      sourcePriority: layout === "Loom supplement" ? "maven-first" : "loom-first"
+    } as const;
+    await withEnv({ MCP_LOOM_TINY_MAX_INDEX_ENTRIES: "100" }, async () => {
+      const known = await service.findMapping({ ...query, sourceMapping: "obfuscated", kind: "class", name: "a.b.D" });
+      assert.equal(known.resolvedSymbol?.symbol, "yarn.pkg.OtherNamedClass");
+      if (layout.includes("Loom") || layout === "cut intermediary") assert.match(known.warnings.join(" "), /index budget/);
+      const missing = await service.findMapping({
+        ...query, sourceMapping: "mojang", kind: "class", name: "com.mojang.NamedClass"
+      });
+      assert.equal(missing.status, "not_found");
+      const field = await service.checkSymbolExists({
+        ...query, sourceMapping: "yarn", kind: "field", owner: "yarn.pkg.OtherNamedClass", name: "field_7"
+      });
+      assert.equal(field.status, "not_found");
+    });
+  });
+}
+
 test("a Mojang network error spares concurrent Tiny lookups and is retried on the next graph", async () => {
   const { MappingService } = await import("../../src/mapping-service.ts");
   const root = await mkdtemp(join(tmpdir(), "mapping-mojang-offline-"));

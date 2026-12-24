@@ -24,6 +24,8 @@ export type MappingSymbolRecord = {
 export type LookupTargets = readonly [string] | Set<string>;
 
 export type DirectionIndex = {
+  /** A partial Tiny load can supply rows but cannot prove omissions. */
+  incomplete?: boolean;
   exact: Map<string, LookupTargets>;
   normalized: Map<string, LookupTargets>;
   simple: Map<string, LookupTargets>;
@@ -41,6 +43,7 @@ export type ExactRecordIndex = {
   byKey: Map<string, MappingSymbolRecord[]>;
   classBySimpleName: Map<string, MappingSymbolRecord[]>;
   membersByOwner: Map<string, MappingSymbolRecord[]>;
+  unnamedMembers?: (owner: string, kind?: "field" | "method", name?: string) => MappingSymbolRecord[];
 };
 
 export type MappingLookupSource = "loom-cache" | "maven" | "mojang-client-mappings";
@@ -72,6 +75,8 @@ export type CandidateAccumulator = {
 };
 
 export type LoadedGraph = {
+  /** Intermediary declarations omitted from Yarn, grouped by Yarn owner. */
+  unnamedYarnMembers?: Map<string, MappingSymbolRecord[]>;
   mojangNamed?: boolean;
   /** A truncated supplement affects only requests that use its Yarn rows. */
   yarnWarnings?: string[];

@@ -6,6 +6,7 @@ import test from "node:test";
 
 import type { Config } from "../../src/types.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
+import { writeLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 import { stubClientJarWithMappings, type SourceServiceFixture } from "../helpers/source-service-fixtures.ts";
@@ -1884,18 +1885,25 @@ test("SourceService validateMixin does not retry with maven-first only because a
   const root = await mkdtemp(join(tmpdir(), "service-validate-mixin-outside-target-retry-"));
   const jarPath = join(root, "client.jar");
   await createJar(jarPath, {
-    "net/minecraft/server/Main.class": buildClassFile({
-      internalName: "net/minecraft/server/Main",
-      methods: [{ name: "tick", descriptor: "()V", accessFlags: 0x0001 }]
+    "a.class": buildClassFile({
+      internalName: "a",
+      methods: [{ name: "b", descriptor: "()V", accessFlags: 0x0001 }]
     })
   });
+  await writeLoomTinyCache(root, [
+    "tiny\t2\t0\tofficial\tintermediary\tnamed",
+    "c\ta\ti/Main\tnet/minecraft/server/Main",
+    "\tm\t()V\tb\tmethod_6\ttick"
+  ].join("\n"), "1.21");
   const validate = async (source: string, reportMode: "full" | "compact" | "summary-first") => {
     const service = new SourceService(buildTestConfig(root, { mappingSourcePriority: "loom-first" }));
     await stubClientJarWithMappings(service, "1.21", jarPath);
     const result = await service.validateMixin({
       input: { mode: "inline", source },
       version: "1.21",
-      mapping: "obfuscated",
+      mapping: "yarn",
+      projectPath: root,
+      gradleUserHome: root,
       reportMode
     });
     const single = result.results[0]?.result;

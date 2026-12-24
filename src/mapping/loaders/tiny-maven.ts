@@ -86,9 +86,15 @@ export async function parseTinyFromJar(
   jarPath: string,
   maxEntryBytes: number = loadMaxNestedJarEntryBytes()
 ): Promise<Map<PairKey, DirectionIndex>> {
+  // The reader skips oversized or unreadable entries after matching them.
+  let matched = 0;
   const tinyEntries = (await collectMatchedJarEntriesAsUtf8(
     jarPath,
-    (entry) => entry.toLowerCase().endsWith(".tiny") || entry.toLowerCase().endsWith(".tinyv2"),
+    (entry) => {
+      if (!/\.tiny(?:v2)?$/i.test(entry)) return false;
+      matched++;
+      return true;
+    },
     { continueOnError: true, maxBytes: maxEntryBytes }
   )).sort((left, right) => left.filePath.localeCompare(right.filePath));
 
@@ -97,12 +103,17 @@ export async function parseTinyFromJar(
   // + `addLookupEntries` union into what is already there, matching what
   // `mergeDirectionIndexes` did.
   const merged = new Map<PairKey, DirectionIndex>();
+  let parsed = 0;
   for (const entry of tinyEntries) {
     try {
-      parseTinyMappingsInto(merged, entry.content);
+      const result = parseTinyMappingsInto(merged, entry.content);
+      if (result.parsed && !result.truncated) parsed++;
     } catch {
       // skip malformed tiny entries
     }
+  }
+  if (parsed !== matched) {
+    for (const index of merged.values()) index.incomplete = true;
   }
 
   return merged;
@@ -213,6 +224,7 @@ export async function loadTinyPairsFromMaven(
         merged.set(key, index);
       } else {
         mergeDirectionIndexes(existing, index);
+        if (index.incomplete) existing.incomplete = true;
       }
     }
   }

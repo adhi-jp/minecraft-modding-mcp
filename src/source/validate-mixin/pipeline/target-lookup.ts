@@ -337,9 +337,9 @@ export async function runTargetLookupStage(svc: SourceService, ctx: MutableMixin
   }
 
   const totalTargets = ctx.parsed.targets.length;
+  const deadline = Math.min(targetLookupStartedAt + ctx.stageBudgets.targetLookup, ctx.validationDeadline);
   for (let targetIndex = 0; targetIndex < totalTargets; targetIndex++) {
-    const stageElapsed = performance.now() - targetLookupStartedAt;
-    if (stageElapsed > ctx.stageBudgets.targetLookup) {
+    if (performance.now() >= deadline) {
       ctx.stageBudgetExhausted = true;
       ctx.nextTargetIndex = targetIndex;
       break;

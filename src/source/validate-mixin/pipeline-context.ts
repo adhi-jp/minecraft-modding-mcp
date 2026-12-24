@@ -45,6 +45,8 @@ type MixinPipelineScopeFallback = {
 
 export interface MutableMixinPipelineContext {
   readonly input: ValidateMixinSingleInput;
+  readonly validationStartedAt: number;
+  readonly validationDeadline: number;
   readonly source: string;
   readonly requestedScope: ArtifactScope;
   readonly currentSourcePriority: MappingSourcePriority;
@@ -68,6 +70,7 @@ export interface MutableMixinPipelineContext {
 
   // Populated by the mapping-health stage.
   healthReport?: MappingHealthReport;
+  usedLoomMappings?: boolean;
 
   // Populated by the parse stage.
   parsed: ParsedMixin;
@@ -95,6 +98,7 @@ export interface MutableMixinPipelineContext {
 
 export type MixinPipelineSeed = {
   input: ValidateMixinSingleInput;
+  validationStartedAt: number;
   version: string;
   source: string;
   requestedScope: ArtifactScope;
@@ -117,8 +121,14 @@ const EMPTY_PARSED: ParsedMixin = {
 };
 
 export function createMixinPipelineContext(seed: MixinPipelineSeed): MutableMixinPipelineContext {
+  // A cold remap can outlast resolve's allowance. Keep completed work while
+  // this source (including a retry) still fits the whole pipeline budget.
+  const { resolve, mappingHealth, parse, targetLookup } = seed.stageBudgets;
+  const budgetMs = resolve + mappingHealth + parse + targetLookup;
   const ctx: MutableMixinPipelineContext = {
     input: seed.input,
+    validationStartedAt: seed.validationStartedAt,
+    validationDeadline: seed.validationStartedAt + budgetMs,
     source: seed.source,
     requestedScope: seed.requestedScope,
     currentSourcePriority: seed.currentSourcePriority,
@@ -140,6 +150,7 @@ export function createMixinPipelineContext(seed: MixinPipelineSeed): MutableMixi
     scopeFallback: undefined,
 
     healthReport: undefined,
+    usedLoomMappings: false,
 
     parsed: EMPTY_PARSED,
 
@@ -165,8 +176,8 @@ export function createMixinPipelineContext(seed: MixinPipelineSeed): MutableMixi
       await ctx.stageEmitter(stage);
       return startedAt;
     },
-    checkPreParseBudget: (stage, stageStartedAt, budgetMs) => {
-      const elapsed = performance.now() - stageStartedAt;
+    checkPreParseBudget: (stage) => {
+      const elapsed = performance.now() - ctx.validationStartedAt;
       if (elapsed > budgetMs) {
         throw createError({
           code: ERROR_CODES.STAGE_BUDGET_PRE_PARSE,

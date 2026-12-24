@@ -143,9 +143,15 @@ export function runInCallScope<T>(scope: CallScope, task: () => Promise<T>): Pro
     try {
       return await task();
     } finally {
+      scope.sharedWork.clear();
       await scope.jarReaders.close();
     }
   });
+}
+
+/** Direct service batches have no catalog call to own their shared work. */
+export function withCallScope<T>(task: () => Promise<T>): Promise<T> {
+  return storage.getStore() ? task() : runInCallScope(new CallScope(), task);
 }
 
 /** Registers warnings with the current call; does nothing outside a scope. */

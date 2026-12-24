@@ -1946,20 +1946,18 @@ test("a Mojang rename rules out keeping the runtime name when Tiny lacks the int
   }
 });
 
-test("an intermediary rename rules out keeping the runtime name when Yarn omits the method", async () => {
+test("a method that Yarn omits has its intermediary name in Yarn, not its runtime name", async () => {
   const query = {
     target: versionTarget(), mapping: "obfuscated",
     symbols: [{ kind: "method", className: "a.b.R", memberName: "start", descriptor: "()V" }]
   };
-  const intermediary = await catalog("symbol-map", { ...query, toMapping: "intermediary", exact: true });
-  assert.equal(intermediary.envelope.result!.items![0].match.memberName, "method_3");
-  const yarn = { ...query, toMapping: "yarn" };
-  assert.deepEqual(statusesOf(await catalog("symbol-map", yarn)), ["not_found"]);
-  const strict = await catalog("symbol-map", { ...yarn, exact: true });
-  assert.deepEqual(statusesOf(strict), ["not_found"]);
-  assert.deepEqual(strict.envelope.meta.warnings?.map(w => w.message), [
-    '"a.b.R" declares start()V, but the yarn mappings give no name for it.'
-  ]);
+  for (const toMapping of ["intermediary", "yarn"]) {
+    for (const exact of [undefined, true]) {
+      const { envelope } = await catalog("symbol-map", { ...query, toMapping, ...(exact && { exact }) });
+      assert.equal(envelope.result!.items![0].status, "ok", `${toMapping} ${exact}`);
+      assert.equal(envelope.result!.items![0].match.memberName, "method_3", `${toMapping} ${exact}`);
+    }
+  }
 });
 
 test("strict symbol-map warns about inheritance in the query namespace", async () => {
@@ -2021,13 +2019,13 @@ test("class-mappings offers a runnable strict lookup for gaps on this page witho
   }
 });
 
-test("class-mappings gives no notice or action when only Yarn names are missing", async () => {
+test("class-mappings shows the intermediary names of methods that Yarn omits", async () => {
   const { envelope } = await catalog("class-mappings", {
     version: VERSION, className: "inter.Requested", mapping: "intermediary", kinds: ["method"]
   });
   assert.equal(envelope.result!.classIdentity.yarn, "yarn.Requested");
   assert.ok(envelope.result!.rows.length);
-  assert.ok(envelope.result!.rows.every(row => row.intermediary && !row.yarn));
+  assert.ok(envelope.result!.rows.every(row => row.intermediary && row.yarn?.name === row.intermediary.name));
   assert.ok(!envelope.meta.warnings?.some(w => w.code === "missing-method-mapping"));
   assert.ok(!envelope.meta.nextActions?.some(a => a.tool === "symbol-map"));
 });

@@ -75,6 +75,7 @@ import {
   toResolutionCandidate
 } from "./mapping/lookup.js";
 import { loadMojangPairs } from "./mapping/loaders/mojang.js";
+import { completeUnnamedYarn, isUnnamedYarnMember, unnamedMemberTargets } from "./mapping/unnamed-members.js";
 import { loadTinyPairsFromLoom } from "./mapping/loaders/tiny-loom.js";
 import { fetchYarnCoordinates, loadTinyPairsFromMaven, parseTinyFromJar } from "./mapping/loaders/tiny-maven.js";
 import type {
@@ -240,6 +241,7 @@ function completeTinyPairs(graph: LoadedGraph): void {
 }
 
 function refreshGraph(graph: LoadedGraph): void {
+  completeUnnamedYarn(graph);
   graph.adjacency = buildAdjacency(graph.pairs);
   graph.recordsByTarget = buildTargetRecordIndex(graph.pairs);
   graph.pathCache.clear();
@@ -1609,6 +1611,9 @@ export class MappingService {
     const names = new Map<string, MappingLookupCandidate>();
     const collect = (route: SourceMapping[], record: MappingSymbolRecord) => {
       for (const candidate of this.qualifiedCandidates(graph, route, record, true).matches) {
+        // An omitted name is evidence for its own declaration only. An
+        // override without an intermediary row needs an explicit ancestor name.
+        if (record.owner !== member.ownerFqn && route.at(-1) === "yarn" && isUnnamedYarnMember(graph, candidate)) continue;
         if (!names.has(candidate.name)) names.set(candidate.name, toLookupCandidate(candidate));
       }
     };
@@ -1796,6 +1801,9 @@ export class MappingService {
           lookup = { ...lookup, simple: new Map([[name, new Set(keys)]]) };
         }
         let mapped = lookupCandidates(lookup, candidate.record, qualifiedOnly);
+        for (const target of unnamedMemberTargets(graph, from, to, candidate.record)) {
+          mapped.push(toLookupCandidate(target));
+        }
         const row = mapped.find(item => item.matchKind === "exact");
         if (descriptors && row && candidate.record.descriptor && !descriptors.has(candidate.record.descriptor)) {
           // A bridge keeps the concrete method's name. Without a JAR, an overload can
@@ -2037,6 +2045,7 @@ export class MappingService {
   async checkMappingHealth(input: {
     version: string;
     requestedMapping: SourceMapping;
+    forMixinValidation?: boolean;
     sourcePriority?: MappingSourcePriority;
     gradleUserHome?: string;
     /**
@@ -2045,6 +2054,7 @@ export class MappingService {
      */
     projectPath?: string;
   }): Promise<{
+    usedLoomMappings?: boolean;
     mojangMappingsAvailable: boolean;
     tinyMappingsAvailable: boolean;
     memberRemapAvailable: boolean;
@@ -2054,6 +2064,7 @@ export class MappingService {
     const degradations: string[] = [];
 
     const needsTinyMappings = input.requestedMapping === "intermediary" || input.requestedMapping === "yarn";
+    const noLoom = input.forMixinValidation ? { usedLoomMappings: false } : {};
 
     if (isUnobfuscatedVersion(input.version)) {
       const requestFulfillable =
@@ -2064,6 +2075,7 @@ export class MappingService {
         );
       }
       return {
+        ...noLoom,
         mojangMappingsAvailable: true,
         tinyMappingsAvailable: !needsTinyMappings,
         memberRemapAvailable: requestFulfillable,
@@ -2078,10 +2090,12 @@ export class MappingService {
         priority,
         graphModeForMappings(input.requestedMapping),
         input.projectPath,
-        input.gradleUserHome
+        input.gradleUserHome,
+        input.forMixinValidation && needsTinyMappings
       );
     } catch {
       return {
+        ...noLoom,
         mojangMappingsAvailable: false,
         tinyMappingsAvailable: !needsTinyMappings,
         // Obfuscated requests never need a remap path (the target is already
@@ -2116,6 +2130,9 @@ export class MappingService {
     }
 
     return {
+      ...(needsTinyMappings
+        ? { usedLoomMappings: [...graph.pairs.values()].some(pair => pair.source === "loom-cache") }
+        : noLoom),
       mojangMappingsAvailable: mojangAvailable,
       tinyMappingsAvailable: tinyAvailable,
       memberRemapAvailable,
@@ -2128,7 +2145,8 @@ export class MappingService {
     priority: MappingSourcePriority,
     request: GraphLoadMode | "with-yarn",
     projectPath?: string,
-    gradleUserHome?: string
+    gradleUserHome?: string,
+    retainForValidation = false
   ): Promise<LoadedGraph> {
     assertVersionPathSegment(version);
     // Yarn demand changes the work to do on the graph, never the cache key.
@@ -2139,12 +2157,12 @@ export class MappingService {
     const effectiveGradleUserHome = mode === "full" ? resolveGradleUserHomePath(gradleUserHome) : undefined;
     const cacheKey = `${version}|${priority}|${mode}|${effectiveProjectPath ?? ""}|${effectiveGradleUserHome ?? ""}`;
     const workKey = `mapping-graph\0${cacheKey}`;
-    const { graph, cached } = await shareWithinCall(workKey, async () => {
+    const { graph, cached, retained } = await shareWithinCall(workKey, async () => {
       const entry = this.graphCache.get(cacheKey);
       if (entry) {
         this.graphCache.delete(cacheKey);
         this.graphCache.set(cacheKey, entry);
-        return { graph: entry.graph, cached: true };
+        return { graph: entry.graph, cached: true, retained: retainForValidation };
       }
       let building = this.buildLocks.get(cacheKey);
       if (!building) {
@@ -2159,13 +2177,14 @@ export class MappingService {
         }).finally(() => this.buildLocks.delete(cacheKey));
         this.buildLocks.set(cacheKey, building);
       }
-      return { graph: await building, cached: false };
+      return { graph: await building, cached: false, retained: retainForValidation };
     });
 
     const supplement = graph.yarnSupplement;
     // Remember a cold Maven failure even if the first item only needed intermediary.
-    // Healthy graphs stay subject to the service's eviction and release policy.
-    if (!graph.transient && (cached || !supplement?.retryMaven)) forgetWithinCall(workKey);
+    // A validation batch alternates between at most two Tiny graphs. Its
+    // health probes keep those graphs usable even if one evicts the other.
+    if (!retained && !graph.transient && (cached || !supplement?.retryMaven)) forgetWithinCall(workKey);
     if (request === "with-yarn" && supplement) {
       await shareWithinCall(supplement, async () => {
         const sources: Array<"loom-cache" | "maven"> = [];
