@@ -251,3 +251,57 @@ test("mixin validation finds the override, explains inheritance and shares one r
   const intermediate = await validate("update()V");
   assert.match(intermediate.issues[0].message, /must target "net.minecraft.Parent"/);
 });
+
+test("symbol mapping distinguishes conflicting parents and skips static and private ancestors", async t => {
+  const { service, root } = await fixture(t);
+  const cache = new Map();
+  const map = (name: string) => service.findMapping({
+    version, owner: "a", name, kind: "method", sourceMapping: "obfuscated", targetMapping: "intermediary",
+    projectPath: root, gradleUserHome: root
+  }, cache);
+  const conflict = await map("d");
+  assert.equal(conflict.status, "ambiguous");
+  assert.deepEqual(conflict.candidates.map(c => [c.name, c.confidence]), [["first", 1], ["second", 1]]);
+  for (const name of ["s", "h", "k", "w"]) {
+    assert.equal((await map(name)).resolvedSymbol?.symbol, "net.minecraft.Child." + name + "()V");
+  }
+  const hidden = await service.findMapping({
+    version, owner: "a", name: "f", kind: "field", sourceMapping: "obfuscated", targetMapping: "intermediary",
+    projectPath: root, gradleUserHome: root
+  }, cache);
+  assert.equal(hidden.resolvedSymbol?.symbol, "net.minecraft.Child.f");
+});
+
+test("symbol mapping projects kept names and owner-only initializers", async t => {
+  const { service, root } = await fixture(t);
+  const cache = new Map();
+  const map = (name: string, descriptor: string) => service.findMapping({
+    version, owner: "a", name, kind: "method", sourceMapping: "obfuscated", targetMapping: "intermediary",
+    descriptor, signatureMode: "exact", projectPath: root, gradleUserHome: root
+  }, cache);
+  for (const [name, descriptor, projected] of [
+    ["<init>", "(Lb;)V", "(Lnet/minecraft/Parent;)V"],
+    ["<clinit>", "()V", "()V"],
+    ["compareTo", "(La;)I", "(Lnet/minecraft/Child;)I"]
+  ] as const) {
+    const result = await map(name, descriptor);
+    assert.equal(result.resolvedSymbol?.symbol, "net.minecraft.Child." + name + projected);
+    assert.equal(result.resolvedSymbol?.confidence, 1);
+    assert.equal(result.resolvedSymbol?.matchKind, "exact");
+  }
+  const reverse = await service.findMapping({
+    version, owner: "net.minecraft.Child", name: "close", kind: "method", sourceMapping: "intermediary",
+    targetMapping: "obfuscated", projectPath: root, gradleUserHome: root
+  }, cache);
+  assert.deepEqual(reverse.candidates.map(c => c.symbol).sort(), ["a.close()V", "a.close(J)V"]);
+});
+
+test("symbol check finds a method that Tiny omits by its own obfuscated name", async t => {
+  const { service, root } = await fixture(t);
+  const check = (descriptor: string) => service.checkSymbolExists({
+    version, owner: "a", name: "close", descriptor, signatureMode: "exact", kind: "method",
+    sourceMapping: "obfuscated", projectPath: root, gradleUserHome: root
+  }, new Map());
+  assert.equal((await check("()V")).resolvedSymbol?.symbol, "a.close()V");
+  assert.equal((await check("(D)V")).status, "not_found");
+});

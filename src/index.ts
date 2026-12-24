@@ -364,6 +364,7 @@ const verifyMixinTargetService = new VerifyMixinTargetService({
       name: input.name,
       owner: input.owner,
       descriptor: input.descriptor,
+      signatureMode: input.kind === "method" && input.descriptor ? "exact" : undefined,
       sourceMapping: input.sourceMapping,
       targetMapping: input.targetMapping
     });

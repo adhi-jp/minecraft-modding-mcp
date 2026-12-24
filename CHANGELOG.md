@@ -48,6 +48,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - A mod with up to eight classes of its own that bundles other JARs was treated as an empty container, so its own classes could not be found or read. `class-find` now lists them before the bundled classes. `source-read`, `source-search`, `file-list` and `artifact-index` decompile and index them on first use.
 - `class-mappings` could show the intermediary or Yarn name of a different method for one that these mappings do not list for the class, such as an override. It now leaves the name out. In Mojang and intermediary names, a method that several mapping files list no longer appears twice.
 - In intermediary names, `symbol-check` could report a single method as `ambiguous`, even with its full descriptor, when two mapping files list it. Each method now counts once.
+- `symbol-map` now answers a member given with its class with that member alone, and gives its descriptor in the destination names. Previously, members of the same name in other classes made the result `ambiguous` with up to 200 candidates. It also finds inherited and overridden members and names the class that the destination mapping lists them on. The first such lookup may download the client JAR.
+- With `autoRemap`, the deprecated `verify-mixin-target` now translates the overload that the given descriptor names. Previously an overloaded method could fail to translate.
 
 ### Performance
 
@@ -60,6 +62,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `mod-search` reduces the cost of scanning decompiled files. `nbt-patch` avoids rechecking every sibling after each edit to a large list, array or compound.
 - For versions before 26.1, `mixin-validate`, `member-list`, `class-diff` and `access-validate` translate method names in a fraction of the time. Validating a mixin for a large class such as `ServerPlayer` could take several seconds.
 - `class-mappings` lists a class much faster on versions before 26.1. A page of a large class such as `Zombie` could take more than ten seconds.
+- `symbol-map` finds a member of a known class much faster on versions before 26.1. A single Mojang method could take several seconds.
 
 ## [9.0.0] - 2026-12-19
 

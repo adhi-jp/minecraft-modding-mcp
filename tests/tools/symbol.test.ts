@@ -1427,7 +1427,7 @@ const OWNER_STRICT =
   "descriptor are declared by other classes (intermediary: a.b.D). An inherited or relocated member cannot resolve " +
   "here — use find-mapping for an owner-agnostic lookup, or query the declaring class directly.";
 const REJECTED =
-  "2 further name-matched candidate(s) were rejected before the verdict (2 by owner, 0 by descriptor) and are not reported; use find-mapping for the unfiltered list.";
+  "2 further name-matched candidate(s) were rejected before the verdict (2 by owner, 0 by descriptor) and are not reported.";
 const NAME_ONLY_RETRY =
   'Retry with signatureMode="exact" plus a JVM descriptor, or pass disambiguation.descriptorHint, or raise maxCandidates up to 200 to inspect the full candidate list.';
 const OWNER_HINT = "Raise maxCandidates up to 200 to inspect the full candidate list, or use disambiguation.ownerHint to narrow the search.";
@@ -1488,7 +1488,7 @@ test("mapping-service advice names the catalog inputs, while paths and symbol na
   ]);
   assert.deepEqual(await warningMessages("symbol-map", { ...request, exact: true }, services), [
     "Raise maxCandidates up to 200 to inspect the full candidate list.",
-    "2 further name-matched candidate(s) were rejected before the verdict (2 by owner, 0 by descriptor) and are not reported; use symbol-map with toMapping and without exact for the unfiltered list.",
+    "2 further name-matched candidate(s) were rejected before the verdict (2 by owner, 0 by descriptor) and are not reported.",
     OWNER_STRICT.replace(
       "use find-mapping for an owner-agnostic lookup",
       "use symbol-map with toMapping and without exact for an owner-agnostic lookup"
@@ -1725,5 +1725,24 @@ test("symbol-map and class-mappings answer while heavy calls hold the shared hea
   const replies = (await Promise.all(held)).map(envelopeOf);
   for (const reply of replies) {
     assert.notEqual(reply.envelope.error?.code, "ERR_LIMIT_EXCEEDED", "the held and waiting calls ran");
+  }
+});
+
+test("symbol-map reads one hierarchy per class per call for inherited members", async t => {
+  const { SourceService } = await import("../../src/source-service.ts");
+  const service = new SourceService(buildTestConfig(mkdtempSync(join(tmpdir(), "symbol-map-inherited-"))));
+  t.after(() => service.db.close());
+  const read = t.mock.method(service.explorerService, "getSignature");
+  const request = {
+    target: versionTarget(), mapping: "mojang", toMapping: "obfuscated",
+    symbols: [
+      { kind: "field", className: "com.mojang.Child", memberName: "inherited" },
+      { kind: "method", className: "com.mojang.Child", memberName: "move", descriptor: "(I)V" }
+    ]
+  };
+  for (const count of [1, 2]) {
+    const reply = (await runCatalogTool(specOf("symbol-map"), request, injectedRuntime(service))).structuredContent as Envelope;
+    assert.equal(read.mock.callCount(), count, JSON.stringify(reply));
+    assert.deepEqual(reply.result!.items!.map(item => item.match.memberName), ["y", "u"]);
   }
 });

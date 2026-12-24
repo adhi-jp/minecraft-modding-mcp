@@ -198,15 +198,6 @@ const SERVICE_SENTENCES: readonly ServiceSentence[] = [
     replacements: { "symbol-map": RAISE_MAX_CANDIDATES, "symbol-trace": null }
   },
   {
-    // mapping-service resolveMethodMappingExact, candidates rejected before the verdict
-    pattern:
-      /^(\d+ further name-matched candidate\(s\) were rejected before the verdict \(\d+ by owner, \d+ by descriptor\) and are not reported); use find-mapping for the unfiltered list\.$/,
-    replacements: {
-      "symbol-map": "$1; use symbol-map with toMapping and without exact for the unfiltered list.",
-      "symbol-trace": "$1."
-    }
-  },
-  {
     // mapping-service resolveMethodMappingExact, owner-strict miss of a className
     // without a package (the service calls it the owner)
     pattern:
@@ -626,6 +617,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
       input.toMapping !== undefined &&
       (input.mapping === input.toMapping || isUnobfuscatedIdentityPair(version, input.mapping, input.toMapping));
 
+    const hierarchy: SymbolHierarchyCache = new Map();
     const outcomes = await lookUpEach(
       input.symbols,
       call,
@@ -675,7 +667,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
           signatureMode: effectiveSignatureMode(symbol, input.signatureMode),
           maxCandidates: input.maxCandidates,
           ...defined({ projectPath })
-        });
+        }, hierarchy);
       }
     );
 

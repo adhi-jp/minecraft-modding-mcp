@@ -236,7 +236,7 @@ test("MappingService resolveMethodMappingExact reports representative unresolved
       );
       assert.match(String(rejectionWarning), /^1 further name-matched candidate\(s\)/);
       assert.match(String(rejectionWarning), /0 by owner, 1 by descriptor/);
-      assert.match(String(rejectionWarning), /find-mapping/);
+      assert.match(String(rejectionWarning), /and are not reported\.$/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -791,4 +791,34 @@ test("a unique qualified method skips bare names unless a second owner maps to t
   const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
   assert.equal((await query("a.A")).resolvedSymbol?.name, "tick");
   assert.equal(simple.mock.calls.some(c => c.arguments[0] === "g"), false);
+});
+
+test("findMapping skips bare names for qualified classes, fields, overloads and conflicting rows", async t => {
+  const { service, root } = await createLoomService("qualified-mapping-", [
+    "tiny\t2\t0\tofficial\tintermediary",
+    "c\ta/C\tinter/First",
+    "\tf\tI\tf\tlevel",
+    "\tm\t()V\tg\ttick",
+    "\tm\t(I)V\tg\tmove",
+    "\tm\t(I)V\tg\tmoveAlt",
+    "c\tb/C\tinter/Second",
+    "\tf\tI\tf\tother",
+    "\tm\t(I)V\tg\tother"
+  ].join("\n"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const graph = await service["loadGraph"]("1.21.10", "loom-first", "full", root);
+  const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
+  const input = { version: "1.21.10", projectPath: root, sourceMapping: "obfuscated", targetMapping: "intermediary" } as const;
+  const cls = await service.findMapping({ ...input, kind: "class", name: "a.C" });
+  const field = await service.findMapping({ ...input, kind: "field", owner: "a.C", name: "f" });
+  const method = { ...input, kind: "method", owner: "a.C", name: "g" } as const;
+  const overloads = await service.findMapping(method);
+  const conflict = await service.findMapping({ ...method, descriptor: "(I)V", signatureMode: "exact" });
+  assert.equal(simple.mock.callCount(), 0);
+  assert.equal(cls.resolvedSymbol?.symbol, "inter.First");
+  assert.equal(field.resolvedSymbol?.symbol, "inter.First.level");
+  assert.equal(overloads.status, "ambiguous");
+  assert.deepEqual(overloads.candidates.map(c => c.name).sort(), ["move", "moveAlt", "tick"]);
+  assert.equal(conflict.status, "ambiguous");
+  assert.deepEqual(conflict.candidates.map(c => c.name).sort(), ["move", "moveAlt"]);
 });

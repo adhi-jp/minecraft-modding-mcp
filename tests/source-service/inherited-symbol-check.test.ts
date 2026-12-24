@@ -89,6 +89,7 @@ async function fixture(t: TestContext, layered = false) {
     "\tm\t()D\tx\tmethod_1",
     "\tm\t(La;)V\tn\tmethod_2",
     "\tm\t()V\tq\tmethod_8",
+    "\tm\t\tw\tmethod_9",
     "\tf\tI\tf\tfield_1"
   ].join("\n"));
   await writeFile(join(loom, "yarn-mappings.tiny"), [
@@ -208,11 +209,152 @@ test("an unreadable unobfuscated jar prevents checking all members", async t => 
   assert.ok(result.warnings.includes('Members of "example.Child" could not be checked: broken jar'), JSON.stringify(result.warnings));
 });
 
+test("symbol mapping follows overrides to the owner listed in each namespace without bare lookups", async t => {
+  const { service, query, signature } = await fixture(t);
+  const cache = new Map();
+  const graph = await service.mappingService["loadGraph"](version, "loom-first", "full", query.projectPath, query.gradleUserHome);
+  const lookups = [...graph.pairs.values()].map(pair => t.mock.method(pair.index.simple, "get"));
+  for (const [sourceMapping, owner, name, targetMapping, expected] of [
+    ["mojang", "example.Child", "tick", "intermediary", "inter.B.method_3()V"],
+    ["mojang", "example.Child", "tick", "yarn", "yarn.Adult.tick()V"],
+    ["intermediary", "inter.A", "method_3", "mojang", "example.Child.tick()V"],
+    ["yarn", "yarn.Kid", "tick", "mojang", "example.Child.tick()V"]
+  ] as const) {
+    for (const descriptor of [undefined, "()V"]) {
+      const result = await service.findMapping({
+        ...query, sourceMapping, owner, name, targetMapping, descriptor, signatureMode: descriptor ? "exact" : "name-only"
+      }, cache);
+      assert.equal(result.resolvedSymbol?.symbol, expected);
+      assert.equal(result.resolvedSymbol?.confidence, 1);
+    }
+  }
+  assert.equal(signature.mock.callCount(), 1);
+  assert.equal(lookups.reduce((count, lookup) => count + lookup.mock.callCount(), 0), 0);
+});
+
+test("symbol mapping combines a direct overload with an unlisted override only when needed", async t => {
+  const { service, query, jar } = await fixture(t);
+  const input = { ...query, name: "act", targetMapping: "intermediary" } as const;
+  const cache = new Map();
+  const direct = await service.findMapping({ ...input, signatureMode: "exact", descriptor: "(I)V" }, cache);
+  assert.equal(direct.resolvedSymbol?.symbol, "inter.A.method_5(I)V");
+  assert.equal((await service.findMapping({ ...input, targetMapping: "obfuscated" }, cache)).candidateCount, 2);
+  const unknown = { ...input, owner: "zz", name: "t", sourceMapping: "obfuscated" } as const;
+  assert.deepEqual(await service.findMapping(unknown, cache), await service.findMapping(unknown));
+  assert.equal(jar.mock.callCount(), 0);
+  const both = await service.findMapping(input, cache);
+  assert.equal(both.status, "ambiguous");
+  assert.deepEqual(both.candidates.map(c => c.symbol), ["inter.A.method_5(I)V", "inter.B.method_4()V"]);
+  assert.equal(jar.mock.callCount(), 1);
+});
+
+test("symbol mapping uses the nearest inherited field, static members and matching method descriptors", async t => {
+  const { service, query, jar } = await fixture(t);
+  const cache = new Map();
+  const input = { ...query, targetMapping: "obfuscated" } as const;
+  const loose = await service.findMapping(input);
+  assert.equal(jar.mock.callCount(), 0);
+  assert.equal(loose.status, "ambiguous");
+  const method = await service.findMapping(input, cache);
+  assert.equal(method.resolvedSymbol?.symbol, "b.x()D");
+  const field = await service.findMapping({ ...input, kind: "field", name: "value" }, cache);
+  assert.equal(field.resolvedSymbol?.symbol, "b.f");
+  for (const [targetMapping, expected] of [["obfuscated", "b.q()V"], ["intermediary", "inter.B.method_8()V"]] as const) {
+    const made = await service.findMapping({ ...input, name: "make", targetMapping }, cache);
+    assert.deepEqual([made.resolvedSymbol?.symbol, made.resolvedSymbol?.confidence], [expected, 1]);
+  }
+  const move = await service.findMapping({
+    ...input, name: "move", signatureMode: "exact", descriptor: "(Lexample/Child;)V", targetMapping: "yarn"
+  }, cache);
+  assert.equal(move.resolvedSymbol?.symbol, "yarn.Adult.move(Lyarn/Kid;)V");
+  const unlisted = await service.findMapping({
+    ...input, name: "move", signatureMode: "exact", descriptor: "(I)V", targetMapping: "intermediary"
+  }, cache);
+  assert.notEqual(unlisted.resolvedSymbol?.name, "m");
+  assert.deepEqual(await service.findMapping(input), loose);
+  assert.equal(jar.mock.callCount(), 1);
+});
+
+test("symbol mapping keeps loose results on jar failure or a hierarchy miss and retries on later calls", async t => {
+  const { service, query, signature } = await fixture(t);
+  const input = { ...query, targetMapping: "obfuscated" } as const;
+  const loose = await service.findMapping(input);
+  signature.mock.mockImplementationOnce(async () => { throw new Error("broken zip"); });
+  const failed = await service.findMapping(input, new Map());
+  assert.ok(failed.warnings.includes('Inherited members of "example.Child" could not be checked: broken zip'));
+  assert.deepEqual(failed.candidates, loose.candidates);
+  const cache = new Map();
+  assert.equal((await service.findMapping(input, cache)).resolvedSymbol?.symbol, "b.x()D");
+  const incomplete = await service.mappingService.findMapping(input, async owner => ({
+    ...await cache.get(owner), warnings: ["missing interface"]
+  }));
+  assert.ok(incomplete.warnings.includes("missing interface"));
+  for (const name of ["unrelated", "missing"]) {
+    const miss = { ...input, name };
+    assert.deepEqual(await service.findMapping(miss, cache), await service.findMapping(miss));
+  }
+});
+
+test("a name-only lookup lists each overload of a split Tiny mapping without the jar", async t => {
+  const { service, query, jar } = await fixture(t);
+  const input = { ...query, name: "play", targetMapping: "yarn" } as const;
+  for (const cache of [undefined, new Map()]) {
+    const result = await service.findMapping(input, cache);
+    assert.deepEqual(result.candidates.map(c => c.symbol), ["yarn.Kid.play(I)V", "yarn.Kid.play(Lyarn/Kid;)V"]);
+  }
+  assert.equal(jar.mock.callCount(), 0);
+});
+
+test("a name-only lookup matches each overload once, whatever namespace its descriptor is stored in", async t => {
+  const { service, query, jar } = await fixture(t);
+  const lookup = async (sourceMapping: "intermediary" | "yarn", owner: string, name: string, targetMapping: "yarn" | "obfuscated" | "mojang") =>
+    (await service.findMapping({ ...query, owner, name, sourceMapping, targetMapping }, new Map())).candidates.map(c => c.symbol).sort();
+  assert.deepEqual(await lookup("intermediary", "inter.A", "method_7", "yarn"), ["yarn.Kid.play(Lyarn/Kid;)V"]);
+  assert.deepEqual(await lookup("intermediary", "inter.A", "method_7", "obfuscated"), ["a.l(La;)V"]);
+  assert.deepEqual(await lookup("yarn", "yarn.Kid", "play", "obfuscated"), ["a.k(I)V", "a.l(La;)V"]);
+  assert.deepEqual(await lookup("yarn", "yarn.Kid", "play", "mojang"), ["example.Child.play(I)V", "example.Child.play(Lexample/Child;)V"]);
+  // A row can lack a descriptor.
+  assert.deepEqual((await service.findMapping({
+    ...query, owner: "inter.B", name: "method_9", sourceMapping: "intermediary", targetMapping: "obfuscated"
+  })).candidates.map(c => c.symbol), ["b.w"]);
+  // An overload without a match would have sent the lookup to the jar.
+  assert.equal(jar.mock.callCount(), 0);
+});
+
 test("a method listed with obfuscated and Mojang class names counts once", async t => {
   const { service, query, jar } = await fixture(t, true);
+  for (const targetMapping of ["obfuscated", "intermediary", "yarn"] as const) {
+    const result = await service.findMapping({ ...query, name: "play", targetMapping });
+    const child = { obfuscated: "a", intermediary: "inter/A", yarn: "yarn/Kid" }[targetMapping];
+    assert.deepEqual(result.candidates.map(c => c.descriptor).sort(), ["(I)V", `(L${child};)V`]);
+  }
+  const back = await service.findMapping({ ...query, owner: "yarn.Kid", name: "play", sourceMapping: "yarn", targetMapping: "obfuscated" });
+  assert.deepEqual(back.candidates.map(c => c.symbol).sort(), ["a.k(I)V", "a.l(La;)V"]);
   const listed = { ...query, owner: "example.Child", name: "play" };
   assert.equal((await service.checkSymbolExists(listed)).candidateCount, 2);
   const table = await service.getClassApiMatrix({ ...query, className: "example.Child", classNameMapping: "mojang", includeKinds: ["method"] });
   assert.deepEqual(table.rows.filter(row => row.mojang?.name === "play").map(row => row.yarn?.name), ["play", "play"]);
   assert.equal(jar.mock.callCount(), 0);
+});
+
+test("an overload without a target name is no unique match unless the jar settles it", async t => {
+  const { service, query, signature } = await fixture(t);
+  const act = { ...query, name: "act", targetMapping: "intermediary" } as const;
+  assert.equal((await service.findMapping(act)).status, "ambiguous");
+  signature.mock.mockImplementationOnce(async () => { throw new Error("broken zip"); });
+  assert.equal((await service.findMapping(act, new Map())).status, "ambiguous");
+  // Of Parent's three overloads only one has an intermediary name.
+  const move = await service.findMapping({ ...act, owner: "example.Parent", name: "move" }, new Map());
+  assert.deepEqual(move.candidates.map(c => c.symbol), ["inter.B.method_2(Linter/A;)V"]);
+});
+
+test("a member that Yarn omits does not keep its obfuscated name", async t => {
+  const { service, query } = await fixture(t);
+  const cache = new Map();
+  const mapped = await service.findMapping({
+    ...query, owner: "b", name: "t2", sourceMapping: "obfuscated", targetMapping: "yarn"
+  }, cache);
+  assert.notEqual(mapped.resolvedSymbol?.name, "t2");
+  const checked = await service.checkSymbolExists({ ...query, owner: "yarn.Adult", name: "t2", sourceMapping: "yarn" }, cache);
+  assert.equal(checked.status, "not_found");
 });

@@ -16,6 +16,7 @@ import type { Config, MappingSourcePriority, SourceMapping } from "./types.js";
 import { VersionService, isUnobfuscatedVersion } from "./version-service.js";
 import type {
   DirectionIndex,
+  ExactRecordIndex,
   MappingLookupSource,
   MappingSymbolRecord,
   PairKey,
@@ -24,6 +25,7 @@ import type {
 import {
   buildSymbolKey,
   createClassSymbolRecord,
+  createFieldSymbolRecord,
   createMethodSymbolRecord,
   mergeDirectionIndexes,
   normalizeMappedSymbolOutput
@@ -132,7 +134,7 @@ const SUPPORTED_MAPPINGS: ReadonlySet<SourceMapping> = new Set([
 /**
  * Cap on the declaring classes named in the owner-strict not_found warning. A real
  * mapping can hold dozens of same-signature methods, and the warning is guidance, not
- * an inventory — find-mapping is the tool that returns the full list.
+ * an inventory.
  */
 const MAX_REPORTED_DECLARING_OWNERS = 5;
 
@@ -151,6 +153,16 @@ const GRAPH_BYTES_PER_MAPPING_RECORD = 1400;
  * in flight, whose peak exceeds the graph it leaves behind.
  */
 const GRAPH_CACHE_HEAP_SHARE = 1 / 3;
+
+type ReadHierarchy = (runtimeOwner: string) => Promise<GetSignatureOutput>;
+
+type MemberHierarchy = {
+  runtimeOwner: string;
+  toRuntime: SourceMapping[];
+  fromRuntime: SourceMapping[];
+  members: SignatureMember[];
+  warnings: string[];
+};
 
 type CachedGraph = {
   graph: LoadedGraph;
@@ -182,7 +194,7 @@ function requestedNamespacePath(graph: LoadedGraph, source: SourceMapping, targe
 
 /** Projection can give two differently stored descriptors the same target symbol.
  * Path candidates are already ordered by confidence, so keep the first one. */
-function distinctTargetMethods(candidates: MappingLookupCandidate[]): MappingLookupCandidate[] {
+function distinctTargetCandidates(candidates: MappingLookupCandidate[]): MappingLookupCandidate[] {
   const seen = new Set<string>();
   return candidates.filter(({ symbol }) => {
     if (seen.has(symbol)) return false;
@@ -243,7 +255,7 @@ export class MappingService {
     this.graphCacheBudgetBytes = Math.floor(heapSizeLimit * GRAPH_CACHE_HEAP_SHARE);
   }
 
-  async findMapping(input: FindMappingInput): Promise<FindMappingOutput> {
+  async findMapping(input: FindMappingInput, readHierarchy?: ReadHierarchy): Promise<FindMappingOutput> {
     const version = input.version.trim();
     if (!version) {
       throw createError({
@@ -271,8 +283,11 @@ export class MappingService {
       hintNameOnlyOnDescriptorError: true
     });
 
-    const cacheKey = this.buildResolutionCacheKey(version, input, querySymbol, effectiveSignatureMode);
-    const cached = this.resolutionCache.get(cacheKey);
+    // The same query can have a different answer without a jar, or after a failed read.
+    const cacheKey = !readHierarchy || queryRecord.kind === "class"
+      ? this.buildResolutionCacheKey(version, input, querySymbol, effectiveSignatureMode)
+      : undefined;
+    const cached = cacheKey && this.resolutionCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < MappingService.RESOLUTION_CACHE_TTL_MS) {
       this.resolutionCacheHits += 1;
       return cached.result;
@@ -349,80 +364,15 @@ export class MappingService {
       };
     }
 
-    const descriptorProjection =
-      queryRecord.kind === "method" && queryRecord.descriptor
-        ? this.projectMethodDescriptorToTarget(graph, path, queryRecord.descriptor)
-        : undefined;
-    // Partial projections are still useful for comparison: projectMethodDescriptorToTarget
-    // leaves unmapped `L...;` references unchanged, so JDK / external classes pass through
-    // while Minecraft class references get rewritten to the target namespace. Using the
-    // projected descriptor even when `complete === false` produces descriptors shaped like
-    // the stored records (`(Lnet/minecraft/class_1799;Ljava/lang/String;)V`) and avoids
-    // false negatives for the very common mixed MC + JDK descriptor shape.
-    const projectedDescriptor =
-      descriptorProjection?.hadClassReferences ? descriptorProjection.descriptor : undefined;
-    const candidateDescriptorProjection =
-      queryRecord.kind === "method" && queryRecord.descriptor && descriptorProjection && projectedDescriptor
-        ? {
-            source: queryRecord.descriptor,
-            sourceForms: this.acceptedDescriptorForms(
-              graph,
-              sourceMapping,
-              queryRecord.descriptor,
-              queryRecord.descriptor
-            ),
-            target: projectedDescriptor,
-            unprojected: descriptorProjection.unprojected
-          }
-        : undefined;
-    let rawCandidates = this
-      .mapCandidatesAlongPath(graph, path, queryRecord)
-      .map((candidate) =>
-        candidateDescriptorProjection
-          ? projectLookupCandidateDescriptor(candidate, candidateDescriptorProjection)
-          : candidate
-      );
-    // Seeded from the graph so loader-level warnings (a truncated Loom index, a tiny
-    // source that yielded nothing) reach the caller. ensureMappingAvailable,
-    // getClassApiMatrix and checkSymbolExists already do this.
     const warnings = [...graph.warnings];
-    // signatureMode="exact" on kind=method must not return descriptorless fallback candidates
-    // (lookupCandidates adds owner+name fallbacks by design for the loose path). Without this
-    // filter a caller who supplied `foo(I)V` could be told `foo(Z)V` is the exact mapping,
-    // which would be wrong for migration tooling. Mirror resolveMethodMappingExact's strict
-    // behavior: keep only candidates whose descriptor equals the (projected) requested
-    // descriptor. If nothing passes, the normal "candidates.length === 0 -> not_found" path
-    // takes over. Partial projection is accepted here for the same reason as above — we do
-    // not reject mixed MC + JDK descriptors as mapping_unavailable just because the JDK
-    // class reference was not in the mapping graph.
-    if (
-      queryRecord.kind === "method" &&
-      queryRecord.descriptor &&
-      effectiveSignatureMode === "exact"
-    ) {
-      // Tiny v2 stores a single descriptor per method entry (typically in the obfuscated
-      // namespace) and shares it across every column, while client mappings attach a mojang
-      // descriptor on the mojang side and an obfuscated descriptor on the obfuscated side.
-      // In multi-hop paths (e.g. mojang -> obfuscated -> intermediary -> yarn) the final
-      // candidate's owner and name live in the target namespace but its descriptor can still
-      // be the obfuscated form that rode along the Tiny hop. A strict filter that compared
-      // only against the fully projected target descriptor dropped those valid candidates
-      // and produced false `not_found` for common Mojang -> Yarn lookups. Accept any
-      // candidate whose descriptor matches the caller's descriptor, the target-space
-      // projection, or a base-namespace projection — the forms that actually appear in
-      // the mapping graph.
-      const strictDescriptor = projectedDescriptor ?? queryRecord.descriptor;
-      const acceptedDescriptors = candidateDescriptorProjection
-        ? new Set([...candidateDescriptorProjection.sourceForms, strictDescriptor])
-        : this.acceptedDescriptorForms(graph, sourceMapping, queryRecord.descriptor, strictDescriptor);
-      rawCandidates = rawCandidates.filter(
-        (candidate) =>
-          candidate.descriptor !== undefined && acceptedDescriptors.has(candidate.descriptor)
-      );
-    }
-    if (candidateDescriptorProjection && rawCandidates.length > 1) {
-      rawCandidates = distinctTargetMethods(rawCandidates);
-    }
+    const { matches, open } = this.qualifiedCandidates(graph, path, queryRecord);
+    let rawCandidates = matches;
+    const inherited = readHierarchy && queryRecord.kind !== "class" && (open || !matches.length)
+      ? await this.mapHierarchyMembers(graph, path, queryRecord, readHierarchy, warnings)
+      : undefined;
+    if (inherited) rawCandidates = distinctTargetCandidates([...matches, ...inherited]);
+    // One mapped overload is no unique answer while others are open and no jar was read.
+    if (!rawCandidates.length || (open && !inherited)) rawCandidates = this.looseCandidates(graph, path, queryRecord);
     const disambiguatedCandidates = applyDisambiguationHints(rawCandidates, input.disambiguation, warnings);
     if (rawCandidates.length > disambiguatedCandidates.length) {
       warnings.push(
@@ -482,9 +432,54 @@ export class MappingService {
       provenance: this.provenanceForPath(graph, path),
       ambiguityReasons
     };
-    this.resolutionCache.set(cacheKey, { result: output, cachedAt: Date.now() });
-    this.trimResolutionCache();
+    if (cacheKey) {
+      this.resolutionCache.set(cacheKey, { result: output, cachedAt: Date.now() });
+      this.trimResolutionCache();
+    }
     return output;
+  }
+
+  /** `open`: the source lists an overload of the name that has no match in the target. */
+  private qualifiedCandidates(
+    graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord
+  ): { matches: MappingLookupCandidate[]; open: boolean } {
+    if (query.kind === "method" && query.owner) {
+      // Mapping files write descriptors in different namespaces, so a name alone
+      // loses overloads on the way. Follow each one with its own descriptor.
+      const source = path[0]!;
+      const rows = query.descriptor ? [query] : this.distinctMethods(graph, source,
+        lookupExactMembers(collectExactRecordIndex(graph, source), "method", query.owner, query.name));
+      if (rows.every((row) => row.descriptor)) {
+        const queries = query.descriptor ? rows : rows.map(({ owner, name, descriptor }) => createMethodSymbolRecord(
+          owner!, name, this.descriptorBetween(graph, "obfuscated", source, this.toObfuscatedDescriptor(graph, source, descriptor!))));
+        const found = queries.map((overload) => this.methodMatches(graph, path, overload, true).strictCandidates);
+        return { matches: found.flat(), open: !query.descriptor && found.some((candidates) => !candidates.length) };
+      }
+    }
+    return { matches: this.mapCandidatesAlongPath(graph, path, query, "none").filter(isExactAtEveryHop), open: false };
+  }
+
+  /** Intermediary can rename an obfuscated member that the Yarn file leaves out. */
+  private renamedInIntermediary(graph: LoadedGraph, record: MappingSymbolRecord): boolean {
+    const path = namespacePath(graph, "obfuscated", "intermediary");
+    return path !== undefined &&
+      this.qualifiedCandidates(graph, path, record).matches.some((match) => match.name !== record.name);
+  }
+
+  private looseCandidates(graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord) {
+    const candidates = this.mapCandidatesAlongPath(graph, path, query);
+    // Name-only queries have already discarded the descriptor. For an exact
+    // signature the owner may be loose, but the overload must still match.
+    if (!query.descriptor) return candidates;
+    const source = query.descriptor;
+    const projection = this.projectMethodDescriptorToTarget(graph, path, source);
+    const target = projection.descriptor;
+    const sourceForms = this.acceptedDescriptorForms(graph, path[0]!, source, target);
+    const matches = candidates.filter(c => c.descriptor !== undefined && sourceForms.has(c.descriptor));
+    if (!projection.hadClassReferences) return matches;
+    return distinctTargetCandidates(matches.map(candidate => projectLookupCandidateDescriptor(candidate, {
+      source, sourceForms, target, unprojected: projection.unprojected
+    })));
   }
 
   async ensureMappingAvailable(input: EnsureMappingAvailableInput): Promise<EnsureMappingAvailableOutput> {
@@ -601,7 +596,7 @@ export class MappingService {
       candidate.descriptor !== undefined &&
       (acceptedDescriptors.has(candidate.descriptor) || (directProguard && isExactAtEveryHop(candidate)))
     );
-    const descriptorMatched = distinctTargetMethods(storedMatches.map(projectCandidate));
+    const descriptorMatched = distinctTargetCandidates(storedMatches.map(projectCandidate));
     const acceptedOwners = this.acceptedOwnersAlongPath(graph, path, owner);
     const strictCandidates = descriptorMatched.filter(
       (candidate) => candidate.owner !== undefined && acceptedOwners.has(candidate.owner)
@@ -785,8 +780,7 @@ export class MappingService {
       if (rejectedTotal > 0) {
         warnings.push(
           `${rejectedTotal} further name-matched candidate(s) were rejected before the verdict ` +
-            `(${rejectedByOwner} by owner, ${rejectedByDescriptor} by descriptor) and are not reported; ` +
-            `use find-mapping for the unfiltered list.`
+            `(${rejectedByOwner} by owner, ${rejectedByDescriptor} by descriptor) and are not reported.`
         );
       }
       return {
@@ -834,7 +828,7 @@ export class MappingService {
       );
     }
 
-    const candidates = distinctTargetMethods(storedCandidates.map(projectCandidate)).map(toResolutionCandidate);
+    const candidates = distinctTargetCandidates(storedCandidates.map(projectCandidate)).map(toResolutionCandidate);
     const limitedCandidates = limitResolutionCandidates(candidates, input.maxCandidates);
     if (descriptorProjection.hadClassReferences && !descriptorProjection.complete) {
       warnings.push(
@@ -1102,7 +1096,7 @@ export class MappingService {
    */
   async checkSymbolExists(
     input: SymbolExistenceInput,
-    readHierarchy?: (runtimeOwner: string) => Promise<GetSignatureOutput>,
+    readHierarchy?: ReadHierarchy,
     runtimeMapping: SourceMapping = "obfuscated"
   ): Promise<SymbolExistenceOutput> {
     const version = input.version.trim();
@@ -1272,21 +1266,16 @@ export class MappingService {
     }
 
     const { kind, name, owner = "" } = queryRecord;
-    // Tiny files can store descriptors in obfuscated or intermediary coordinates.
-    const descriptors = kind === "method" && effectiveSignatureMode === "exact"
-      ? this.acceptedDescriptorForms(graph, sourceMapping, queryRecord.descriptor!, queryRecord.descriptor!)
-      : undefined;
-    const matchesDescriptor = (record: MappingSymbolRecord) =>
-      !descriptors || (record.descriptor != null && descriptors.has(record.descriptor));
+    const matchesDescriptor = this.memberDescriptorFilter(graph, sourceMapping, queryRecord);
     const matchMembers = (records: MappingSymbolRecord[], declaringClass: string): SymbolExistenceOutput => {
-      const accepted = descriptors ? records.filter(matchesDescriptor) : records;
+      const accepted = matchesDescriptor ? records.filter(matchesDescriptor) : records;
       const matched = this.distinctMethods(graph, sourceMapping, accepted);
-      if (descriptors && !matched.length && records.some((record) => record.descriptor == null)) {
+      if (matchesDescriptor && !matched.length && records.some((record) => record.descriptor == null)) {
         warnings.push("Descriptor-level existence checks are unavailable for descriptorless mapping entries.");
         return buildOutput(querySymbol, records, "mapping_unavailable");
       }
       const status = matched.length === 1 ? "resolved" : matched.length > 1 ? "ambiguous" : "not_found";
-      if (kind === "method" && !descriptors && status === "ambiguous") {
+      if (kind === "method" && !matchesDescriptor && status === "ambiguous") {
         warnings.push(
           `Multiple method overloads matched name "${name}" in owner "${declaringClass}". Retry with signatureMode="exact" plus a JVM descriptor to pick one overload.`
         );
@@ -1301,36 +1290,81 @@ export class MappingService {
     if (
       !readHierarchy ||
       (initializer
-        ? sourceMapping === "mojang" || (descriptors !== undefined && direct.status === "resolved")
+        ? sourceMapping === "mojang" || (matchesDescriptor !== undefined && direct.status === "resolved")
         : direct.status !== "not_found") ||
       lookupExactClassBySymbol(exactIndex, owner).length === 0
     ) {
       return direct;
     }
 
-    const toRuntime = namespacePath(graph, sourceMapping, runtimeMapping);
-    const fromRuntime = namespacePath(graph, runtimeMapping, sourceMapping);
-    if (!toRuntime || !fromRuntime) return direct;
-    const runtimeOwner = this.hierarchyClassName(graph, toRuntime, owner);
-    if (!runtimeOwner) return direct;
+    const hierarchy = await this.memberHierarchy(
+      graph, sourceMapping, runtimeMapping, queryRecord, readHierarchy, warnings, initializer ? "Constructors" : "Inherited members"
+    );
+    if (!hierarchy) {
+      return hierarchy === null && initializer && direct.status === "not_found"
+        ? buildOutput(querySymbol, [], "mapping_unavailable") : direct;
+    }
+    if (!initializer) warnings.push(...hierarchy.warnings);
+    // The jar itself lists every obfuscated name.
+    const rows = sourceMapping === runtimeMapping ? undefined : exactIndex;
+    for (const { declaredBy, visible } of this.hierarchyDeclarations(graph, queryRecord, hierarchy, rows)) {
+      const inherited = matchMembers(visible.map(entry => entry.record), declaredBy);
+      if (inherited.status === "not_found") continue;
+      if (declaredBy === owner) return inherited;
+      if (!inherited.resolvedSymbol) return { ...inherited, declaredBy };
+      const { descriptor } = inherited.resolvedSymbol;
+      inherited.resolvedSymbol = { ...inherited.resolvedSymbol, owner, symbol: `${owner}.${name}${descriptor ?? ""}` };
+      if (kind === "field") return { ...inherited, declaredBy };
+
+      // A Tiny row can name a method overridden closer to the target.
+      const method = visible.find(entry => !matchesDescriptor || matchesDescriptor(entry.record))!.declaration;
+      const nearest = hierarchy.members.find(m => m.name === method.name && m.jvmDescriptor === method.jvmDescriptor)!;
+      if (nearest.ownerFqn === hierarchy.runtimeOwner) return inherited;
+      return { ...inherited, declaredBy: this.hierarchyClassName(graph, hierarchy.fromRuntime, nearest.ownerFqn) ?? declaredBy };
+    }
+    return initializer ? matchMembers([], owner) : direct;
+  }
+
+  private memberDescriptorFilter(graph: LoadedGraph, source: SourceMapping, query: MappingSymbolRecord) {
+    if (!query.descriptor) return undefined;
+    // Tiny files can store descriptors in obfuscated or intermediary coordinates.
+    const forms = this.acceptedDescriptorForms(graph, source, query.descriptor, query.descriptor);
+    return (record: MappingSymbolRecord) => record.descriptor !== undefined && forms.has(record.descriptor);
+  }
+
+  private async memberHierarchy(
+    graph: LoadedGraph, source: SourceMapping, runtime: SourceMapping, query: MappingSymbolRecord,
+    readHierarchy: ReadHierarchy, warnings: string[], subject = "Inherited members"
+  ): Promise<MemberHierarchy | undefined | null> {
+    const toRuntime = namespacePath(graph, source, runtime);
+    const fromRuntime = namespacePath(graph, runtime, source);
+    if (!toRuntime || !fromRuntime) return undefined;
+    const runtimeOwner = this.hierarchyClassName(graph, toRuntime, query.owner!);
+    if (!runtimeOwner) return undefined;
 
     let signature: GetSignatureOutput;
     try {
       signature = await readHierarchy(runtimeOwner);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      warnings.push(`${initializer ? "Constructors" : "Inherited members"} of "${owner}" could not be checked: ${reason}`);
-      return initializer && direct.status === "not_found" ? buildOutput(querySymbol, [], "mapping_unavailable") : direct;
+      warnings.push(`${subject} of "${query.owner}" could not be checked: ${reason}`);
+      return null;
     }
-    const recordOf = (member: SignatureMember) => createMethodSymbolRecord(
-      owner, name, this.projectMethodDescriptorToTarget(graph, fromRuntime, member.jvmDescriptor).descriptor
-    );
-    if (initializer) {
-      const declared = [...signature.constructors, ...signature.methods].filter((member) => member.name === name);
-      return matchMembers(declared.map(recordOf), owner);
-    }
-    warnings.push(...signature.warnings);
-    const members = kind === "field" ? signature.fields : signature.methods;
+    const members = query.kind === "field" ? signature.fields
+      : query.name === "<init>" || query.name === "<clinit>"
+        ? [...signature.constructors, ...signature.methods].filter(m => m.ownerFqn === runtimeOwner && m.name === query.name)
+        : signature.methods;
+    return { runtimeOwner, toRuntime, fromRuntime, members, warnings: signature.warnings };
+  }
+
+  private *hierarchyDeclarations(
+    graph: LoadedGraph, query: MappingSymbolRecord, hierarchy: MemberHierarchy, index?: ExactRecordIndex
+  ) {
+    const { kind, owner, name } = query;
+    if (kind === "class" || !owner) return;
+    const { runtimeOwner, toRuntime, fromRuntime, members } = hierarchy;
+    const sourceMapping = toRuntime[0]!;
+    const initializer = name === "<init>" || name === "<clinit>";
     const byOwner = new Map<string, SignatureMember[]>();
     for (const member of members) {
       const group = byOwner.get(member.ownerFqn);
@@ -1338,50 +1372,94 @@ export class MappingService {
       else byOwner.set(member.ownerFqn, [member]);
     }
 
-    // Tiny files need not list a method whose name they keep, such as an override of
-    // a JDK method; Mojang's file lists every method. An unlisted override of a
-    // renamed method has the new name.
-    const keepsName = (member: SignatureMember) =>
-      kind === "method" && sourceMapping !== "mojang" && member.name === name && !members.some((other) =>
-        other.name === name && other.jvmDescriptor === member.jvmDescriptor &&
-        this.methodMatches(
-          graph, fromRuntime, createMethodSymbolRecord(other.ownerFqn, name, other.jvmDescriptor), true
-        ).verdict.status !== "none"
-      );
+    // Tiny can omit a kept name. A renamed override still takes the name
+    // recorded on its ancestor, even when the override itself has no row.
+    const keepsName = (member: SignatureMember) => {
+      if (member.name !== name) return false;
+      if (initializer || !index) return true;
+      if (kind !== "method" || sourceMapping === "mojang") return false;
+      return !members.some(other => {
+        if (other.name !== name || other.jvmDescriptor !== member.jvmDescriptor) return false;
+        const record = createMethodSymbolRecord(other.ownerFqn, name, other.jvmDescriptor);
+        return this.methodMatches(graph, fromRuntime, record, true).verdict.status !== "none"
+          || this.renamedInIntermediary(graph, record);
+      });
+    };
 
     for (const [runtimeClass, declarations] of byOwner) {
       const isOwn = runtimeClass === runtimeOwner;
-      const declaredBy = isOwn ? owner : this.hierarchyClassName(graph, fromRuntime, runtimeClass);
+      const declaredBy: string | undefined = isOwn ? owner : this.hierarchyClassName(graph, fromRuntime, runtimeClass);
       if (!declaredBy || (!isOwn && declaredBy === owner)) continue;
-      // Filter against bytecode before counting or limiting candidates. An overload
-      // with the same mapped name can be private even when its siblings are public.
-      const visible: MappingSymbolRecord[] = [];
-      let method: SignatureMember | undefined;
-      for (const record of lookupExactMembers(exactIndex, kind, declaredBy, name)) {
-        const declaration = this.runtimeDeclaration(graph, toRuntime, record, runtimeClass, declarations);
-        if (!declaration) continue;
-        visible.push(record);
-        if (matchesDescriptor(record)) method = declaration;
+      // Visibility is per overload, so pair each row with its bytecode declaration before counting.
+      const visible: { record: MappingSymbolRecord; declaration: SignatureMember }[] = [];
+      if (!initializer && index) {
+        for (const record of lookupExactMembers(index, kind, declaredBy, name)) {
+          const declaration = this.runtimeDeclaration(graph, toRuntime, record, runtimeClass, declarations);
+          if (declaration) visible.push({ record, declaration });
+        }
       }
       for (const declaration of declarations.filter(keepsName)) {
-        const record = recordOf(declaration);
-        visible.push(record);
-        if (matchesDescriptor(record)) method = declaration;
+        const record = kind === "field" ? createFieldSymbolRecord(declaredBy, name) : createMethodSymbolRecord(
+          owner, name, this.projectMethodDescriptorToTarget(graph, fromRuntime, declaration.jvmDescriptor).descriptor
+        );
+        visible.push({ record, declaration });
       }
-      const inherited = matchMembers(visible, declaredBy);
-      if (inherited.status === "not_found") continue;
-      if (isOwn) return inherited;
-      if (!inherited.resolvedSymbol) return { ...inherited, declaredBy };
-      const { descriptor } = inherited.resolvedSymbol;
-      inherited.resolvedSymbol = { ...inherited.resolvedSymbol, owner, symbol: `${owner}.${name}${descriptor ?? ""}` };
-      if (kind === "field" || !method) return { ...inherited, declaredBy };
-
-      // A Tiny row can name a method overridden closer to the target.
-      const nearest = members.find(m => m.name === method.name && m.jvmDescriptor === method.jvmDescriptor)!;
-      if (nearest.ownerFqn === runtimeOwner) return inherited;
-      return { ...inherited, declaredBy: this.hierarchyClassName(graph, fromRuntime, nearest.ownerFqn) ?? declaredBy };
+      if (visible.length) yield { declaredBy, visible };
     }
-    return direct;
+  }
+
+  private async mapHierarchyMembers(
+    graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord, readHierarchy: ReadHierarchy, warnings: string[]
+  ): Promise<MappingLookupCandidate[] | undefined> {
+    if (!query.owner) return undefined;
+    const source = path[0]!;
+    const index = collectExactRecordIndex(graph, source);
+    if (!lookupExactClassBySymbol(index, query.owner).length) return undefined;
+    const targetPath = namespacePath(graph, "obfuscated", path.at(-1)!);
+    if (!targetPath) return undefined;
+    const hierarchy = await this.memberHierarchy(graph, source, "obfuscated", query, readHierarchy, warnings);
+    if (!hierarchy) return undefined;
+    // A runtime name can be read straight from bytecode even when Tiny omits the row.
+    const sourceIndex = source === "obfuscated" ? undefined : index;
+    const matchesDescriptor = this.memberDescriptorFilter(graph, source, query);
+    for (const { visible } of this.hierarchyDeclarations(graph, query, hierarchy, sourceIndex)) {
+      const matches = visible.filter(({ record }) => !matchesDescriptor || matchesDescriptor(record));
+      if (!matches.length) continue;
+      const found = matches.flatMap(({ declaration }) =>
+        this.mapRuntimeMember(graph, targetPath, query, hierarchy.members, declaration)
+      );
+      if (found.length) warnings.push(...hierarchy.warnings);
+      return found;
+    }
+    return [];
+  }
+
+  private mapRuntimeMember(
+    graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord, members: SignatureMember[], member: SignatureMember
+  ): MappingLookupCandidate[] {
+    // Private and static declarations in other classes cannot supply an override's name.
+    const declarations = query.kind === "field" ? [member] : members.filter(other =>
+      other === member || (other.name === member.name && other.jvmDescriptor === member.jvmDescriptor &&
+        (other.accessFlags & (0x0002 | 0x0008)) === 0)
+    );
+    // The nearest row wins for each name. Interfaces can disagree on that name.
+    const names = new Map<string, MappingLookupCandidate>();
+    let renamed = member.name !== query.name;
+    for (const { ownerFqn } of declarations) {
+      const record = query.kind === "field" ? createFieldSymbolRecord(ownerFqn, member.name)
+        : createMethodSymbolRecord(ownerFqn, member.name, member.jvmDescriptor);
+      renamed ||= this.renamedInIntermediary(graph, record);
+      for (const candidate of this.qualifiedCandidates(graph, path, record).matches) {
+        if (!names.has(candidate.name)) names.set(candidate.name, toLookupCandidate(candidate));
+      }
+    }
+    if (names.size || renamed) return [...names.values()];
+
+    const owner = this.hierarchyClassName(graph, path, member.ownerFqn);
+    if (!owner) return [];
+    const kept = query.kind === "field" ? createFieldSymbolRecord(owner, member.name) :
+      createMethodSymbolRecord(owner, member.name, this.projectMethodDescriptorToTarget(graph, path, member.jvmDescriptor).descriptor);
+    return [toLookupCandidate(kept)];
   }
 
   /**

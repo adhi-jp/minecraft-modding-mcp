@@ -972,8 +972,14 @@ export class SourceService {
     return this.modSearchService.searchModSource(input);
   }
 
-  async findMapping(input: FindMappingInput): Promise<FindMappingOutput> {
-    return this.mappingService.findMapping(input);
+  private symbolHierarchyReader(version: string, hierarchy?: lifecycle.SymbolHierarchyCache) {
+    return hierarchy && !isUnobfuscatedVersion(version)
+      ? (fqn: string) => lifecycle.readSymbolHierarchy(this, hierarchy, version.trim(), fqn)
+      : undefined;
+  }
+
+  async findMapping(input: FindMappingInput, hierarchy?: lifecycle.SymbolHierarchyCache): Promise<FindMappingOutput> {
+    return this.mappingService.findMapping(input, this.symbolHierarchyReader(input.version, hierarchy));
   }
 
   async resolveMethodMappingExact(
@@ -993,9 +999,7 @@ export class SourceService {
     const unobfuscated = isUnobfuscatedVersion(input.version);
     const result = await this.mappingService.checkSymbolExists(
       input,
-      hierarchy && !unobfuscated
-        ? (fqn) => lifecycle.readSymbolHierarchy(this, hierarchy, input.version.trim(), fqn)
-        : undefined
+      this.symbolHierarchyReader(input.version, hierarchy)
     );
     // On unobfuscated versions the mapping graph is empty, so the mapping service can
     // only ever report symbols as missing. We then validate against runtime bytecode.
