@@ -4,7 +4,8 @@ import { mapWithConcurrencyLimit } from "../../concurrency.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
 import type { SymbolReference, SymbolResolutionOutput } from "../../mapping/types.js";
-import type { CheckSymbolExistsInput, ResolveWorkspaceSymbolOutput } from "../../source-service.js";
+import type { CheckSymbolExistsInput, CheckSymbolExistsOutput, ResolveWorkspaceSymbolOutput } from "../../source-service.js";
+import type { SymbolHierarchyCache } from "../../source/lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "../../source/lifecycle/mapping-helpers.js";
 import { createWorkspaceSymbolContext } from "../../source/symbol-resolver.js";
 import type { SourceMapping } from "../../types.js";
@@ -370,9 +371,8 @@ async function targetVersion(services: CatalogServices, target: SymbolTarget): P
 }
 
 /**
- * Whether `symbol` exists in `mapping`, as symbol-check answers it (with its
- * runtime-jar check on a version that ships Mojang names). A workspace
- * target's `projectPath` makes the lookup search that project's own Loom cache.
+ * Only symbol-check supplies a hierarchy cache. Without one, the identity lookup
+ * that symbol-map uses accepts inherited methods but not inherited fields.
  */
 function checkExistence(
   services: CatalogServices,
@@ -384,8 +384,9 @@ function checkExistence(
     signatureMode: "exact" | "name-only";
     maxCandidates: number;
     projectPath: string | undefined;
-  }
-): Promise<SymbolResolutionOutput> {
+  },
+  hierarchy?: SymbolHierarchyCache
+): Promise<CheckSymbolExistsOutput> {
   const existence: CheckSymbolExistsInput = {
     version: query.version,
     ...serviceQuery(symbol),
@@ -395,7 +396,7 @@ function checkExistence(
     maxCandidates: query.maxCandidates,
     ...defined({ projectPath: query.projectPath })
   };
-  return services.checkSymbolExists(existence);
+  return services.checkSymbolExists(existence, hierarchy);
 }
 
 /** The version service's sentence for a version the manifest it read does not list. */
@@ -460,8 +461,8 @@ type SymbolCheckInput = z.output<typeof symbolCheckInput>;
 export const symbolCheckSpec: CatalogToolSpec<SymbolCheckInput> = {
   name: "symbol-check",
   description:
-    "Check whether 1-50 classes, fields or methods exist in a Minecraft version's mappings. mapping (required) is " +
-    "the namespace the names are written in. Item status: ok, not_found, ambiguous, unavailable. " +
+    "Check 1-50 classes, fields or methods in a Minecraft version. Inherited members show declaredBy. " +
+    "mapping (required) names the input namespace. Item status: ok, not_found, ambiguous, unavailable. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"mapping":"mojang","symbols":[{"kind":"class","className":"net.minecraft.world.item.Item"}]}',
   annotations: { readOnlyHint: true },
   inputSchema: symbolCheckInput,
@@ -486,6 +487,7 @@ export const symbolCheckSpec: CatalogToolSpec<SymbolCheckInput> = {
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
     const warnings: Array<string | CatalogWarning> = [];
+    const hierarchy: SymbolHierarchyCache = new Map();
     const outcomes = await lookUpEach(input.symbols, call, followUps, (symbol) =>
       checkExistence(call.services, symbol, {
         version,
@@ -494,12 +496,15 @@ export const symbolCheckSpec: CatalogToolSpec<SymbolCheckInput> = {
         signatureMode: effectiveSignatureMode(symbol, input.signatureMode),
         maxCandidates: input.maxCandidates,
         projectPath: target.projectPath
-      })
+      }, hierarchy)
     );
     const items = outcomes.map((outcome, index) => {
       if (!("output" in outcome)) return outcome;
       warnings.push(...catalogServiceWarnings(outcome.output.warnings, "symbol-check"));
-      return resolutionItem(outcome.symbol, outcome.output, true, index, truncation);
+      return {
+        ...resolutionItem(outcome.symbol, outcome.output, true, index, truncation),
+        ...defined({ declaredBy: outcome.output.declaredBy })
+      };
     });
     return {
       result: { items, counts: itemCounts(items, symbolCheckSpec.statuses), version, mapping: input.mapping },

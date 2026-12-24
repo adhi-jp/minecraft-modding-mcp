@@ -1,5 +1,6 @@
 import { ERROR_CODES, isAppError } from "../../errors.js";
-import type { MinecraftExplorerService } from "../../minecraft-explorer-service.js";
+import type { GetSignatureOutput } from "../../minecraft-explorer-service.js";
+import { readSymbolHierarchy, type SymbolHierarchyCache } from "./inherited-symbol.js";
 import type { SymbolResolutionOutput as MappingSymbolResolutionOutput } from "../../mapping-service.js";
 import type {
   CheckSymbolExistsInput,
@@ -31,9 +32,10 @@ interface UnobfuscatedRuntimeCheck {
 export async function checkSymbolExistsInUnobfuscatedRuntime(
   svc: SourceService,
   input: CheckSymbolExistsInput,
-  fallbackBase: CheckSymbolExistsOutput
+  fallbackBase: CheckSymbolExistsOutput,
+  hierarchy?: SymbolHierarchyCache
 ): Promise<CheckSymbolExistsOutput | undefined> {
-  return (await runUnobfuscatedRuntimeCheck(svc, input, fallbackBase))?.result;
+  return (await runUnobfuscatedRuntimeCheck(svc, input, fallbackBase, hierarchy))?.result;
 }
 
 /**
@@ -44,7 +46,8 @@ export async function checkSymbolExistsInUnobfuscatedRuntime(
 export async function runUnobfuscatedRuntimeCheck(
   svc: SourceService,
   input: CheckSymbolExistsInput,
-  fallbackBase: CheckSymbolExistsOutput
+  fallbackBase: CheckSymbolExistsOutput,
+  hierarchy?: SymbolHierarchyCache
 ): Promise<UnobfuscatedRuntimeCheck | undefined> {
   const version = input.version.trim();
   const name = input.name.trim();
@@ -93,26 +96,26 @@ export async function runUnobfuscatedRuntimeCheck(
     return { verified: false, result: fallbackBase };
   }
 
-  let jarPath: string;
+  const memberCache = input.kind === "class" || name === "<init>" || name === "<clinit>" ? undefined : hierarchy;
+  let signature: GetSignatureOutput;
   try {
-    ({ jarPath } = await svc.versionService.resolveVersionJar(version));
-  } catch {
-    return undefined;
-  }
-
-  let signature: Awaited<ReturnType<MinecraftExplorerService["getSignature"]>>;
-  try {
-    signature = await svc.explorerService.getSignature({
-      fqn: targetClass,
-      jarPath,
-      access: "all",
-      // Method existence is asked relative to the owner type, so inherited methods count:
-      // `level.getGameTime()` exists on Level even though it is declared on a supertype.
-      // Scoped to methods only: fields already resolved correctly without an inheritance
-      // walk, and including inherited fields would let a shadowed field name match twice
-      // and flip a previously-resolved field to "ambiguous".
-      includeInherited: input.kind === "method"
-    });
+    if (memberCache) {
+      signature = await readSymbolHierarchy(svc, memberCache, version, targetClass);
+    } else {
+      let jarPath: string;
+      try {
+        ({ jarPath } = await svc.versionService.resolveVersionJar(version));
+      } catch {
+        return undefined;
+      }
+      // Workspace and mapping lookups include methods only.
+      signature = await svc.explorerService.getSignature({
+        fqn: targetClass,
+        jarPath,
+        access: "all",
+        includeInherited: input.kind === "method" && !hierarchy
+      });
+    }
   } catch (error) {
     // Only a class entry the jar does not list is an answer. A listed entry that could not
     // be read or parsed, and any other failure, mean the lookup never completed.
@@ -133,7 +136,9 @@ export async function runUnobfuscatedRuntimeCheck(
           ...fallbackBase.warnings,
           classMissing
             ? `Class "${targetClass}" was not found in the Minecraft ${version} runtime jar; it does not exist (or is not in this jar).`
-            : `Version ${version} is unobfuscated; runtime bytecode lookup could not load class "${targetClass}".`
+            : memberCache
+              ? `Members of "${targetClass}" could not be checked: ${error instanceof Error ? error.message : String(error)}`
+              : `Version ${version} is unobfuscated; runtime bytecode lookup could not load class "${targetClass}".`
         ]
       }
     };
@@ -149,7 +154,8 @@ export async function runUnobfuscatedRuntimeCheck(
 
   // From here on the class loaded, so every answer below is a completed lookup.
   const buildResolved = (
-    resolvedSymbol: MappingSymbolResolutionOutput["resolvedSymbol"]
+    resolvedSymbol: MappingSymbolResolutionOutput["resolvedSymbol"],
+    declaringClass?: string
   ): UnobfuscatedRuntimeCheck => ({
     verified: true,
     result: {
@@ -159,6 +165,7 @@ export async function runUnobfuscatedRuntimeCheck(
       resolved: true,
       status: "resolved",
       resolvedSymbol,
+      ...(memberCache && declaringClass && declaringClass !== owner ? { declaredBy: declaringClass } : {}),
       candidates: resolvedSymbol
         ? [{
             ...resolvedSymbol,
@@ -195,54 +202,28 @@ export async function runUnobfuscatedRuntimeCheck(
   }
 
   if (input.kind === "field") {
-    const matched = signature.fields.filter((field) => field.name === name);
+    const matches = signature.fields.filter((field) => field.name === name);
+    const nearest = matches[0]?.ownerFqn;
+    const matched = matches.filter((field) => field.ownerFqn === nearest);
     if (matched.length !== 1) {
       return buildUnresolved(matched.length > 1 ? "ambiguous" : "not_found");
     }
-    return buildResolved({
-      kind: "field",
-      owner,
-      name,
-      symbol: `${owner}.${name}`
-    });
+    return buildResolved({ kind: "field", owner, name, symbol: `${owner}.${name}` }, nearest);
   }
 
-  // The bytecode reader lists constructors apart from methods (and only the owner's
-  // own: constructors are not inherited), so "<init>" is answered from them.
-  const methodCandidates = (name === "<init>" ? signature.constructors : signature.methods).filter(
-    (method) => method.name === name
-  );
-  const signatureMode = input.signatureMode ?? "name-only";
-  if (signatureMode === "name-only") {
-    // Existence semantics: any overload with this name means the method exists. Multiple
-    // overloads are not "ambiguous" for a name-only existence check — only zero matches
-    // is not_found. (Use signatureMode: "exact" with a descriptor to pin one overload.)
-    if (methodCandidates.length === 0) {
-      return buildUnresolved("not_found");
-    }
-    return buildResolved({
-      kind: "method",
-      owner,
-      name,
-      descriptor: methodCandidates[0]?.jvmDescriptor,
-      symbol: `${owner}.${name}${methodCandidates[0]?.jvmDescriptor ?? ""}`
-    });
-  }
-
+  // The runtime check accepts any overload in name-only mode. In exact mode
+  // the nearest declaration with the requested descriptor wins over overrides.
+  const methods = name === "<init>" ? signature.constructors : signature.methods;
   const descriptor = input.descriptor?.trim();
-  const matched = methodCandidates.filter((method) => method.jvmDescriptor === descriptor);
-  // An exact descriptor pins a single overload. Multiple matches only arise when an
-  // inherited method is overridden (same name + descriptor, different owner) and
-  // includeInherited surfaces both copies — that is the same logical method, not an
-  // ambiguity. Only zero matches is not_found. (Mirrors the name-only fix above.)
-  if (matched.length === 0) {
-    return buildUnresolved("not_found");
-  }
+  const matched = methods.find((method) =>
+    method.name === name && (input.signatureMode !== "exact" || method.jvmDescriptor === descriptor)
+  );
+  if (!matched) return buildUnresolved("not_found");
   return buildResolved({
     kind: "method",
     owner,
     name,
-    descriptor,
-    symbol: `${owner}.${name}${descriptor ?? ""}`
-  });
+    descriptor: matched.jvmDescriptor,
+    symbol: `${owner}.${name}${matched.jvmDescriptor ?? ""}`
+  }, matched.ownerFqn);
 }

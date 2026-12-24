@@ -986,8 +986,17 @@ export class SourceService {
     return this.mappingService.getClassApiMatrix(input);
   }
 
-  async checkSymbolExists(input: CheckSymbolExistsInput): Promise<CheckSymbolExistsOutput> {
-    const result = await this.mappingService.checkSymbolExists(input);
+  async checkSymbolExists(
+    input: CheckSymbolExistsInput,
+    hierarchy?: lifecycle.SymbolHierarchyCache
+  ): Promise<CheckSymbolExistsOutput> {
+    const unobfuscated = isUnobfuscatedVersion(input.version);
+    const result = await this.mappingService.checkSymbolExists(
+      input,
+      hierarchy && !unobfuscated
+        ? (fqn) => lifecycle.readSymbolHierarchy(this, hierarchy, input.version.trim(), fqn)
+        : undefined
+    );
     // On unobfuscated versions the mapping graph is empty, so the mapping service can
     // only ever report symbols as missing. We then validate against runtime bytecode.
     // A non-empty graph that simply lacks the queried record returns `not_found` for
@@ -999,13 +1008,13 @@ export class SourceService {
       result.status === "mapping_unavailable" || result.status === "not_found";
     if (
       !fallbackEligible ||
-      !isUnobfuscatedVersion(input.version) ||
+      !unobfuscated ||
       (input.sourceMapping !== "mojang" && input.sourceMapping !== "obfuscated")
     ) {
       return result;
     }
 
-    const runtimeFallback = await this.checkSymbolExistsInUnobfuscatedRuntime(input, result);
+    const runtimeFallback = await lifecycle.checkSymbolExistsInUnobfuscatedRuntime(this, input, result, hierarchy);
     return runtimeFallback ?? result;
   }
 
@@ -1014,13 +1023,6 @@ export class SourceService {
     context?: symbolResolver.WorkspaceSymbolContext
   ): Promise<ResolveWorkspaceSymbolOutput> {
     return symbolResolver.resolveWorkspaceSymbol(this, input, context);
-  }
-
-  private async checkSymbolExistsInUnobfuscatedRuntime(
-    input: CheckSymbolExistsInput,
-    fallbackBase: CheckSymbolExistsOutput
-  ): Promise<CheckSymbolExistsOutput | undefined> {
-    return lifecycle.checkSymbolExistsInUnobfuscatedRuntime(this, input, fallbackBase);
   }
 
   async traceSymbolLifecycle(input: TraceSymbolLifecycleInput): Promise<TraceSymbolLifecycleOutput> {

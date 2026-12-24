@@ -122,6 +122,28 @@ test("constructors and class initializers have the same name in every namespace"
   assert.equal(lookup.mock.callCount(), 0);
 });
 
+test("symbol checks find methods whose names the mappings keep and do not list", async t => {
+  const { service, root } = await fixture(t);
+  const check = (name: string, descriptor?: string, owner = "net.minecraft.Child") => service.checkSymbolExists({
+    version, owner, name, descriptor, kind: "method", signatureMode: descriptor ? "exact" : "name-only",
+    sourceMapping: "intermediary", projectPath: root, gradleUserHome: root
+  }, new Map());
+  const own = await check("close", "()V");
+  assert.equal(own.status, "resolved");
+  assert.equal(own.declaredBy, undefined);
+  assert.equal((await check("compareTo", "(Lnet/minecraft/Child;)I")).resolvedSymbol?.symbol,
+    "net.minecraft.Child.compareTo(Lnet/minecraft/Child;)I");
+  assert.equal((await check("close", "(I)V")).status, "not_found");
+  const overloads = await check("close");
+  assert.equal(overloads.status, "ambiguous");
+  assert.equal(overloads.declaredBy, undefined);
+  const inherited = await check("close", "()V", "net.minecraft.Leaf");
+  assert.equal(inherited.resolvedSymbol?.symbol, "net.minecraft.Leaf.close()V");
+  assert.equal(inherited.declaredBy, "net.minecraft.Base");
+  // The override of a renamed method has that method's name, not its runtime name.
+  assert.equal((await check("g", "()V")).status, "not_found");
+});
+
 test("a different return type, static, private, foreign package, conflicting or unrelated methods give no name", async t => {
   const { remap, reads } = await fixture(t);
   const names = ["v", "s", "h", "k", "d", "w"];
@@ -148,4 +170,58 @@ test("only unmapped virtual methods need a hierarchy and incomplete or failed re
   });
   assert.equal((await remap(["w"])).members[0].name, "foreign");
   assert.deepEqual(warnings, []);
+});
+
+test("an own override omits declaredBy and same-named fields stay distinct", async t => {
+  const { service, root, reads } = await fixture(t);
+  const cache = new Map();
+  const check = (name: string, kind: "method" | "field" = "method") => service.checkSymbolExists({
+    version, owner: "net.minecraft.Child", name, kind, sourceMapping: "intermediary", projectPath: root, gradleUserHome: root
+  }, cache);
+  const own = await check("tick");
+  assert.equal(own.status, "resolved");
+  assert.equal("declaredBy" in own, false);
+  assert.equal((await check("getX")).declaredBy, "net.minecraft.Base");
+  assert.equal((await check("count", "field")).declaredBy, "net.minecraft.Base");
+  assert.equal(reads().length, 1);
+});
+
+test("symbol checks find constructors and class initializers that the mappings do not list", async t => {
+  const { service, root, reads } = await fixture(t);
+  const cache = new Map();
+  const check = (name: string, descriptor?: string, owner = "net.minecraft.Child") => service.checkSymbolExists({
+    version, owner, name, kind: "method", sourceMapping: "intermediary", projectPath: root, gradleUserHome: root,
+    ...(descriptor ? { descriptor, signatureMode: "exact" } : { signatureMode: "name-only" })
+  }, cache);
+  const own = await check("<init>", "(Lnet/minecraft/Parent;)V");
+  assert.equal(own.resolvedSymbol?.symbol, "net.minecraft.Child.<init>(Lnet/minecraft/Parent;)V");
+  assert.equal(own.declaredBy, undefined);
+  assert.equal((await check("<init>")).status, "ambiguous");
+  assert.equal((await check("<init>", "(I)V")).status, "not_found");
+  assert.equal((await check("<clinit>")).status, "resolved");
+  assert.equal(reads().length, 1);
+  // A listed descriptor needs no jar, and an unreadable jar leaves a missing one open.
+  const jar = t.mock.method(service.versionService, "resolveVersionJar", async () => { throw new Error("offline"); });
+  cache.clear();
+  assert.equal((await check("<init>", "()V")).status, "resolved");
+  assert.equal(jar.mock.callCount(), 0);
+  const unread = await check("<init>", "(Lnet/minecraft/Parent;)V");
+  assert.equal(unread.status, "mapping_unavailable");
+  assert.ok(unread.warnings.some(w => /could not be checked: offline/.test(w)));
+  jar.mock.restore();
+  cache.clear();
+  // Constructors and initializers of a superclass do not count.
+  assert.equal((await check("<init>", undefined, "net.minecraft.Leaf")).status, "not_found");
+  assert.equal((await check("<clinit>", undefined, "net.minecraft.Leaf")).status, "not_found");
+});
+
+test("a mapped method inherited through an intermediate override names the override", async t => {
+  const { service, root } = await fixture(t);
+  const check = (owner: string) => service.checkSymbolExists({
+    version, owner, name: "update", kind: "method", sourceMapping: "intermediary",
+    projectPath: root, gradleUserHome: root, descriptor: "()V", signatureMode: "exact"
+  }, new Map());
+  assert.equal((await check("net.minecraft.Child")).declaredBy, "net.minecraft.Parent");
+  // The mappings have no name for the class between Leaf and Base.
+  assert.equal((await check("net.minecraft.Leaf")).declaredBy, "net.minecraft.Base");
 });

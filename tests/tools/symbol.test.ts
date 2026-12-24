@@ -66,8 +66,13 @@ const JARLESS_VERSION = "1.21.8";
 const HELD_VERSION = "1.21.7";
 const UNOBFUSCATED_VERSION = "26.1";
 const clientJars = new Map<string, Buffer>();
-/** A class with more mapping rows than class-mappings returns on one default page. */
-const BIG_CLASS_MAPPINGS = [
+/** The parent declares a field and Big has more rows than the default page holds. */
+const EXTRA_CLASS_MAPPINGS = [
+  "com.mojang.Child -> a.b.K:",
+  "com.mojang.Parent -> a.b.P:",
+  "    int inherited -> y",
+  "    void move(int) -> u",
+  "    void move(long) -> v",
   "com.mojang.Big -> a.b.B:",
   ...Array.from({ length: 25 }, (_, index) => `    int field${index} -> f${index}`)
 ].join("\n");
@@ -123,7 +128,7 @@ globalThis.fetch = (async (input: string | URL | Request) => {
     return new Response(clientJars.get(jar[1]!), { status: 200 });
   }
   if (url === `https://manifest.test/mappings/${VERSION}.txt`) {
-    return new Response(`${TEST_MOJANG_CLIENT_MAPPINGS}\n${BIG_CLASS_MAPPINGS}`, { status: 200 });
+    return new Response(`${TEST_MOJANG_CLIENT_MAPPINGS}\n${EXTRA_CLASS_MAPPINGS}`, { status: 200 });
   }
   return new Response("not found", { status: 404 });
 }) as typeof fetch;
@@ -159,6 +164,12 @@ before(async () => {
   ] as const) {
     const path = join(root, `client-${version}.jar`);
     await createJar(path, {
+      "a/b/K.class": buildClassFile({ internalName: "a/b/K", superInternalName: "a/b/P" }),
+      "a/b/P.class": buildClassFile({
+        internalName: "a/b/P",
+        fields: [{ name: "y", descriptor: "I", accessFlags: 1 }],
+        methods: [{ name: "u", descriptor: "(I)V", accessFlags: 1 }, { name: "v", descriptor: "(J)V", accessFlags: 1 }]
+      }),
       "a/b/C.class": buildClassFile({
         internalName: "a/b/C",
         fields: [{ name: "d", descriptor: "I", accessFlags: 0x0001 }],
@@ -169,6 +180,26 @@ before(async () => {
   }
   const unobfuscatedJar = join(root, `client-${UNOBFUSCATED_VERSION}.jar`);
   await createJar(unobfuscatedJar, {
+    "net/minecraft/Child.class": buildClassFile({
+      internalName: "net/minecraft/Child", superInternalName: "net/minecraft/Parent",
+      fields: [{ name: "own", descriptor: "I", accessFlags: 2 }]
+    }),
+    "net/minecraft/Parent.class": buildClassFile({
+      internalName: "net/minecraft/Parent", superInternalName: "net/minecraft/Base",
+      fields: [
+        { name: "own", descriptor: "I", accessFlags: 1 },
+        { name: "value", descriptor: "I", accessFlags: 1 },
+        { name: "hidden", descriptor: "I", accessFlags: 2 }
+      ],
+      methods: [
+        { name: "tick", descriptor: "()V", accessFlags: 1 },
+        { name: "secret", descriptor: "()V", accessFlags: 2 },
+        { name: "<init>", descriptor: "()V", accessFlags: 1 }
+      ]
+    }),
+    "net/minecraft/Base.class": buildClassFile({
+      internalName: "net/minecraft/Base", fields: [{ name: "value", descriptor: "I", accessFlags: 1 }]
+    }),
     "com/mojang/NamedClass.class": buildClassFile({
       internalName: "com/mojang/NamedClass",
       fields: [{ name: "namedField", descriptor: "I", accessFlags: 0x0001 }],
@@ -944,6 +975,61 @@ test("symbol-map between obfuscated and mojang names on a version that ships Moj
     symbols: [SAME_NAMES_EXISTING[2], SAME_NAMES_MISSING[2]]
   });
   assert.deepEqual(statusesOf(exact), ["ok", "not_found"]);
+});
+
+test("symbol-check reports a mapped inherited field without changing identity symbol-map", async () => {
+  const request = {
+    target: versionTarget(), mapping: "mojang",
+    symbols: [
+      { kind: "field", className: "com.mojang.Child", memberName: "inherited" },
+      { kind: "method", className: "com.mojang.Child", memberName: "move" }
+    ]
+  };
+  const mapped = await catalog("symbol-map", { ...request, toMapping: "mojang" });
+  assert.deepEqual(statusesOf(mapped), ["not_found", "not_found"]);
+  const [item, overloads] = (await catalog("symbol-check", request)).envelope.result!.items!;
+  assert.equal(item!.status, "ok");
+  assert.equal(item!.declaredBy, "com.mojang.Parent");
+  assert.deepEqual(item!.match, request.symbols[0]);
+  assert.equal(overloads!.status, "ambiguous");
+  assert.equal(overloads!.declaredBy, "com.mojang.Parent");
+  assert.deepEqual(overloads!.candidates.map((entry: Item) => entry.descriptor).sort(), ["(I)V", "(J)V"]);
+});
+
+test("symbol-check uses the nearest runtime declaration and rejects inherited private members and constructors", async () => {
+  const className = "net.minecraft.Child";
+  const target = { kind: "version", version: UNOBFUSCATED_VERSION };
+  const symbols = [
+    ...["value", "own", "hidden"].map((memberName) => ({ kind: "field", className, memberName })),
+    ...["tick", "secret", "<init>"].map((memberName) => ({ kind: "method", className, memberName }))
+  ];
+  const mapped = await catalog("symbol-map", { target, mapping: "mojang", toMapping: "mojang", symbols: [symbols[0]] });
+  assert.deepEqual(statusesOf(mapped), ["not_found"]);
+  const mixin = envelopeOf(await session.callTool("mixin-validate", {
+    version: UNOBFUSCATED_VERSION, mapping: "mojang", detail: "full",
+    source: [
+      "import net.minecraft.Child;",
+      "import org.spongepowered.asm.mixin.Mixin;",
+      "import org.spongepowered.asm.mixin.injection.Inject;",
+      "import org.spongepowered.asm.mixin.injection.At;",
+      "@Mixin(Child.class)",
+      "public abstract class ChildMixin {",
+      '  @Inject(method = "tick", at = @At("HEAD"))',
+      "  private void onTick() {}",
+      "}"
+    ].join("\n")
+  }));
+  const validation = mixin.envelope.result!.validation.items[0];
+  assert.equal(validation.status, "invalid");
+  assert.ok(validation.issues.some((issue: { kind: string }) => issue.kind === "method-not-found"));
+  const checked = await catalog("symbol-check", { target, mapping: "mojang", symbols });
+  assert.deepEqual(statusesOf(checked), ["ok", "ok", "not_found", "ok", "not_found", "not_found"]);
+  const items = checked.envelope.result!.items!;
+  for (const index of [0, 3]) {
+    assert.equal(items[index]!.declaredBy, "net.minecraft.Parent");
+    assert.equal(items[index]!.match.className, className);
+  }
+  for (const index of [1, 2, 4, 5]) assert.equal("declaredBy" in items[index]!, false);
 });
 
 test("symbol-check reports a class missing from the runtime jar of a version that ships Mojang names as not_found", async () => {

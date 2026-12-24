@@ -193,7 +193,9 @@ export type SymbolExistenceInput = {
   maxCandidates?: number;
 };
 
-export type SymbolExistenceOutput = SymbolResolutionOutput;
+export type SymbolExistenceOutput = SymbolResolutionOutput & {
+  declaredBy?: string;
+};
 
 export type ResolutionCandidate = SymbolReference & Pick<MappingLookupCandidate, "matchKind" | "confidence">;
 
