@@ -51,7 +51,9 @@ const versionCompareInput = z
   .strictObject({
     fromVersion: nonEmptyString.describe('Older Minecraft version, e.g. "1.21.1".'),
     toVersion: nonEmptyString.describe('Newer Minecraft version, e.g. "1.21.10".'),
-    category: z.enum(COMPARE_CATEGORIES).default("all").describe("What to compare; default all."),
+    category: z.enum(COMPARE_CATEGORIES).default("all").describe(
+      "What to compare; default all. The registry comparison covers built-in registries and excludes data pack registries."
+    ),
     packageFilter: nonEmptyString.optional().describe('Classes only: package prefix, e.g. "net.minecraft.world.item".'),
     registry: nonEmptyString.optional().describe('Registry only: one registry, e.g. "block" or "minecraft:item".'),
     limit: numericInput(z.number().int().min(1).max(5000))

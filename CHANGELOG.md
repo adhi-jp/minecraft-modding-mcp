@@ -32,6 +32,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `file-list`, `file-read` and `source-search` with a `workspace` target now explain on a miss that the target is the project's Minecraft artifact and where to look for your mod's own files.
 - A Forge or NeoForge `workspace` target that resolves to the vanilla client now warns that the loader's patches are missing. Previously a missing loader hook looked like an ordinary search miss.
 - `file-read` now says when the server's 512 KiB limit cut a JAR entry, so that a larger `maxBytes` would not return more.
+- The descriptions of `member-list` and `version-compare` now say that `access: "public"` includes protected members and that a registry comparison leaves out data pack registries such as `minecraft:timeline`.
 - `mod-inspect` now reads the dependency `type` of NeoForge mods and reports `breaks` of Fabric and Quilt mods. Previously optional and incompatible NeoForge dependencies appeared as required, and `breaks` was missing. A new `declaredType` keeps the words `incompatible`, `discouraged` and `breaks`, which `kind` reports as `conflicts`.
 - `mod-inspect` now lists the JARs that Forge and NeoForge mods bundle under `META-INF/jarjar/`, and shows the version from the manifest instead of `${file.jarVersion}`.
 - One invalid value in a mod's metadata no longer hides all of it. `mod-inspect` now skips that value, keeps the rest and names what it skipped. A file it cannot read at all now gives a warning with the reason.

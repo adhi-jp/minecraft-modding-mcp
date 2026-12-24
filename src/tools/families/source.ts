@@ -813,7 +813,7 @@ const memberListInput = z
     target: targetSchema(ALL_TARGET_KINDS),
     classes: classesSchema,
     mapping: mappingSchema.optional().describe("Namespace of the class and member names; default the artifact's."),
-    access: z.enum(["public", "all"]).default("public"),
+    access: z.enum(["public", "all"]).default("public").describe('The default "public" includes protected members.'),
     includeSynthetic: z.boolean().default(false),
     includeInherited: z.boolean().default(false),
     memberPattern: nonEmptyString

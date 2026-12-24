@@ -224,6 +224,21 @@ test("every catalog tool passes the contract lint and the catalog fits its size 
   assert.ok(total <= CATALOG_SIZE_BUDGET, `catalog advertisement is ${total} characters (budget ${CATALOG_SIZE_BUDGET})`);
 });
 
+test("member-list advertises that the default access includes protected members", () => {
+  const listed = productionList.find((tool) => tool.name === "member-list")!;
+  const { access } = listed.inputSchema!.properties as Record<string, Record<string, unknown>>;
+  assert.equal(access.default, "public");
+  assert.match(String(access.description), /public.*includes protected members/i);
+});
+
+test("version-compare advertises the scope of the generated registry report", () => {
+  const listed = productionList.find((tool) => tool.name === "version-compare")!;
+  const { category } = listed.inputSchema!.properties as Record<string, Record<string, unknown>>;
+  assert.equal(category.default, "all");
+  assert.match(String(category.description),
+    /^What to compare; default all\. The registry comparison covers built-in registries.*excludes data pack registries/);
+});
+
 test("every catalog tool names its primary result key, and a detail input comes with its projection", () => {
   for (const spec of CATALOG_TOOL_SPECS) {
     assert.equal(typeof spec.primaryKey, "string", `${spec.name} names its primary result key`);
