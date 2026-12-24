@@ -23,6 +23,7 @@ import type {
   PairRecord
 } from "./mapping/internal-types.js";
 import {
+  addLookupEntries,
   buildSymbolKey,
   createClassSymbolRecord,
   createFieldSymbolRecord,
@@ -186,6 +187,54 @@ function estimateGraphRetainedBytes(graph: LoadedGraph): number {
 
 /* parsers extracted to src/mapping/parsers/{symbol-records,normalize,proguard,tiny}.ts */
 
+
+/** Tiny files leave out most classes and members that Minecraft ships without obfuscation. */
+function completeTinyPairs(graph: LoadedGraph, tiny: Map<PairKey, DirectionIndex>): void {
+  const obfuscated = graph.pairs.get("mojang->obfuscated")?.index;
+  const mojang = graph.pairs.get("obfuscated->mojang")?.index;
+  if (!obfuscated || !mojang) return;
+
+  const sameName = (left: MappingSymbolRecord, right: MappingSymbolRecord) =>
+    left.owner === right.owner && left.name === right.name;
+  // A field and a method can share a key, so compare the kind as well.
+  const targets = (index: DirectionIndex, key: string, kind: MappingSymbolRecord["kind"]) =>
+    [...(index.exact.get(key) ?? [])].map((target) => index.records.get(target)!).filter((target) => target.kind === kind);
+
+  // A member keeps its obfuscated descriptor, which can mention classes that are renamed.
+  const unchanged = new Map<string, MappingSymbolRecord[]>();
+  for (const record of obfuscated.records.values()) {
+    if (!targets(mojang, record.symbol, record.kind).some((named) => sameName(named, record))) continue;
+    const key = `${record.kind} ${record.owner}.${record.name}`;
+    const group = unchanged.get(key);
+    if (group) group.push(record);
+    else unchanged.set(key, [record]);
+  }
+
+  const rows = (index: DirectionIndex, { kind, owner, name }: MappingSymbolRecord) =>
+    targets(index, owner ? `${owner}.${name}` : name, kind);
+  // Intermediary and Yarn each rename a few of these classes and members.
+  const namespacesKeeping = (record: MappingSymbolRecord) => {
+    const keeping: SourceMapping[] = ["obfuscated", "mojang"];
+    for (const next of ["intermediary", "yarn"] as const) {
+      const renamed = keeping.some((known) => {
+        const index = tiny.get(pairKey(known, next));
+        return index && rows(index, record).some((target) => !sameName(target, record));
+      });
+      if (!renamed) keeping.push(next);
+    }
+    return keeping;
+  };
+  for (const records of unchanged.values()) {
+    const first = records[0]!;
+    const ofOwner = first.owner ? namespacesKeeping(createClassSymbolRecord(first.owner)) : undefined;
+    const keeping = namespacesKeeping(first).filter((namespace) => !ofOwner || ofOwner.includes(namespace));
+    for (const from of keeping) for (const to of keeping) {
+      const index = tiny.get(pairKey(from, to));
+      if (!index || rows(index, first).length) continue;
+      for (const record of records) addLookupEntries(index, record, record);
+    }
+  }
+}
 
 function requestedNamespacePath(graph: LoadedGraph, source: SourceMapping, target: SourceMapping) {
   if (graph.mojangFailure && (source === "mojang" || target === "mojang")) throw graph.mojangFailure;
@@ -2064,6 +2113,7 @@ export class MappingService {
         if (tinyLoad.transient) {
           graph.transient = true;
         }
+        completeTinyPairs(graph, tinyLoad.pairs);
         this.mergePairs(graph.pairs, tinyLoad.pairs, source, tinyLoad.mappingArtifact);
         graph.warnings.push(...tinyLoad.warnings);
         if (deferredTinyWarnings.length > 0) {
