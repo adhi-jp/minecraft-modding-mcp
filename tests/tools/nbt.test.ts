@@ -350,6 +350,88 @@ test("nbt-patch reports the operation that breaks list homogeneity even if a lat
   assert.equal(envelope.result, undefined);
 });
 
+test("nbt-patch shows how to correct a float payload at the failing pointer", async () => {
+  const typedJson = { rootName: "", root: { type: "compound", value: { Health: { type: "float", value: 1 } } } };
+  const path = "/root/value/Health/value";
+  const { envelope, isError } = await catalog("nbt-patch", {
+    typedJson,
+    patch: [{ op: "replace", path, value: "20" }]
+  });
+  assert.equal(isError, true);
+  assert.equal(envelope.result, undefined);
+  assert.equal(envelope.error?.code, "ERR_JSON_PATCH_CONFLICT");
+  assert.equal(envelope.error?.status, 409);
+  assert.equal(envelope.error?.detail, "JSON Patch operation produced invalid typed NBT JSON.");
+  const field = envelope.error?.fieldErrors?.[0];
+  assert.equal(field?.path, path);
+  assert.match(field?.message, /patch\[0\].*expected .*number.*received string/i);
+  const hint = envelope.error?.hints?.join(" ") ?? "";
+  assert.doesNotMatch(hint, /did not hold|nbt-decode/);
+  assert.match(hint, /patch\[0\]\.value.*number.*received string/i);
+  assert.match(hint, /20 at \/root\/value\/Health\/value/);
+  assert.match(hint, /\{"type":"float","value":20\} at \/root\/value\/Health\b/);
+  assert.match(hint, /document was not changed.*no need to read it again/i);
+});
+
+const nodeTypes = "byte, short, int, long, float, double, byteArray, string, list, compound, intArray, longArray";
+const byteRange = "an integer from -128 to 127";
+const intRange = "an integer from -2147483648 to 2147483647";
+const entries = [{ type: "int", value: 7 }];
+const setElementType = "Set elementType to the type of the entries";
+
+const invalidEdits: Array<[op: string, path: string, value: unknown, pointer: string, ...advice: string[]]> = [
+  ["replace", "/root/value/bytes/value/0", 200, "/root/value/bytes/value/0", byteRange],
+  ["add", "/root/value/bytes/value/-", 200, "/root/value/bytes/value/3", byteRange],
+  ["replace", "/root/value/bytes/value", [1, 200], "/root/value/bytes/value/1", byteRange],
+  ["replace", "/root/value/ints/value/0", 2147483648, "/root/value/ints/value/0", intRange],
+  ["add", "/root/value/ints/value/-", 0.5, "/root/value/ints/value/3", intRange],
+  ["replace", "/root/value/ints/value", [1, 0.5], "/root/value/ints/value/1", intRange],
+  ["replace", "/root/value/i/type", "string", "/root/value/i/value",
+    "Changing /root/value/i/type alone leaves the old payload", "Replace the whole node at /root/value/i in one operation"],
+  ["replace", "/root/value/list/elementType", "string", "/root/value/list/value/0/type",
+    "Changing /root/value/list/elementType alone leaves the old payload", "Replace the whole node at /root/value/list in one operation"],
+  ["replace", "/root/value/list/elementType", "end", "/root/value/list/value",
+    "leaves the old payload", setElementType, "Replace the whole node at /root/value/list in one operation"],
+  ["add", "/root/value/x", { type: "boolean", value: true }, "/root/value/x/type", nodeTypes, "received an unknown type name"],
+  ["replace", "/root/value/i/type", "integer", "/root/value/i/type", nodeTypes, "received an unknown type name"],
+  ["add", "/root/value/x", { value: 1 }, "/root/value/x/type", nodeTypes],
+  ["add", "/root/value/x", { type: "list", value: [] }, "/root/value/x/elementType", nodeTypes, "end"],
+  ["replace", "/root/value/list/elementType", "integer", "/root/value/list/elementType", nodeTypes, "end", "received an unknown type name"],
+  ["replace", "/root/value/list/value/0/type", "string", "/root/value/list/value/0/type",
+    "For the list element type at /root/value/list/value/0/type, expected compound, received string"],
+  ["replace", "", 7, "typedJson", "rootName", "root", "typed NBT node"],
+  ["replace", "/root/value/empty/value", entries, "/root/value/empty/value",
+    setElementType, "Replace the whole node at /root/value/empty in one operation"],
+  ["add", "/root/value/fresh", { type: "list", elementType: "end", value: entries }, "/root/value/fresh/value", setElementType],
+  ["remove", "/root", undefined, "/root", "required", "replace"],
+  ["remove", "/root/value/i/type", undefined, "/root/value/i/type", "required", "replace"],
+  ["remove", "/root/value/list/elementType", undefined, "/root/value/list/elementType", "required", "replace"]
+];
+
+for (const [op, path, value, pointer, ...advice] of invalidEdits) {
+  test(`nbt-patch explains ${op} ${JSON.stringify(path)}${op === "remove" ? "" : " with " + JSON.stringify(value)}`, async () => {
+    const operation = op === "remove" ? { op, path } : { op, path, value };
+    const patch = [{ op: "replace", path: "/rootName", value: "Changed" }, operation];
+    const { envelope: { error } } = await catalog("nbt-patch", { typedJson: LEVEL_DOCUMENT, patch });
+    assert.ok(error);
+    assert.equal(error.code, "ERR_JSON_PATCH_CONFLICT");
+    assert.equal(error.status, 409);
+    assert.equal(error.detail, "JSON Patch operation produced invalid typed NBT JSON.");
+    assert.equal(error.fieldErrors?.[0]?.path, pointer);
+    const hint = error.hints?.[0] ?? "";
+    for (const word of ["patch[1]", pointer, ...advice]) assert.ok(hint.includes(word), hint);
+    assert.doesNotMatch(hint, /nbt-node-type|nbt-list-element-type|typed-nbt-document|empty-array-for-end-list|int(8|32)-array/);
+    if (op === "remove" || (path !== pointer && /\/(type|elementType)$/.test(path))) {
+      assert.doesNotMatch(hint, /patch\[1\]\.value|Supply a typed node/);
+    }
+    if (advice.includes(nodeTypes)) {
+      assert.doesNotMatch(hint, /old payload/);
+      if (pointer.endsWith("/type")) assert.doesNotMatch(hint, /\bend\b/);
+    }
+    if (advice.includes(setElementType)) assert.doesNotMatch(hint, /\[\]|empty array|patch\[1\]\.value/);
+  });
+}
+
 test("nbt-patch fails like nbt-apply-json-patch on a failing test operation and on an invalid result", async () => {
   const cases: Array<[string, unknown[], string]> = [
     ["failing test", [{ op: "test", path: "/root/value/answer/value", value: 41 }], "ERR_JSON_PATCH_CONFLICT"],
@@ -365,14 +447,12 @@ test("nbt-patch fails like nbt-apply-json-patch on a failing test operation and 
     assert.equal(isError, true, label);
     assertSameFailure(envelope.error, legacy.error, label);
     assert.equal(envelope.error?.code, code, `${label}: positive control`);
+    if (label === "missing path" || label === "failing test") {
+      assert.deepEqual(envelope.error?.hints, [
+        "The document did not hold what the patch expected at that path. Re-read the current document with nbt-decode and rebuild the patch against it."
+      ]);
+    }
   }
-  const conflict = await catalog("nbt-patch", {
-    typedJson: SMALL_DOCUMENT,
-    patch: [{ op: "test", path: "/root/value/answer/value", value: 41 }]
-  });
-  assert.deepEqual(conflict.envelope.error?.hints, [
-    "The document did not hold what the patch expected at that path. Re-read the current document with nbt-decode and rebuild the patch against it."
-  ]);
 });
 
 test("nbt-patch gives a reusable elementType repair only for adds to an end list", async () => {
@@ -396,7 +476,8 @@ test("nbt-patch gives a reusable elementType repair only for adds to an end list
   const mismatch = await catalog("nbt-patch", { typedJson, patch: [add] });
   assert.equal(mismatch.envelope.error?.code, "ERR_JSON_PATCH_CONFLICT");
   assert.deepEqual(mismatch.envelope.error?.hints, [
-    "The document did not hold what the patch expected at that path. Re-read the current document with nbt-decode and rebuild the patch against it."
+    "Correct patch[0].value. For the list element type at /root/value/a~1~0b/value/0/type, expected int, received string. " +
+    "The document was not changed. There is no need to read it again."
   ]);
 });
 

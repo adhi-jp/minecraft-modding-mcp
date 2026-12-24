@@ -147,7 +147,7 @@ test("assertValidTypedNbtDocument rejects out-of-range byteArray values", () => 
 
   assert.throws(
     () => assertValidTypedNbtDocument(input),
-    expectAppErrorCode(ERROR_CODES.NBT_INVALID_TYPED_JSON, { jsonPointer: "/root/value/1" })
+    expectAppErrorCode(ERROR_CODES.NBT_INVALID_TYPED_JSON, { jsonPointer: "/root/value/1", expectedType: "int8" })
   );
 });
 
@@ -162,7 +162,7 @@ test("assertValidTypedNbtDocument rejects out-of-range intArray values", () => {
 
   assert.throws(
     () => assertValidTypedNbtDocument(input),
-    expectAppErrorCode(ERROR_CODES.NBT_INVALID_TYPED_JSON, { jsonPointer: "/root/value/1" })
+    expectAppErrorCode(ERROR_CODES.NBT_INVALID_TYPED_JSON, { jsonPointer: "/root/value/1", expectedType: "int32" })
   );
 });
 

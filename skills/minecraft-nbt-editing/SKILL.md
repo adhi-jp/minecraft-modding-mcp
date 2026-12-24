@@ -148,7 +148,8 @@ The reply of `nbt-patch` carries `typedJson`, `appliedOps`, `testOps`, and
   operation would leave invalid typed NBT. The whole patch is rejected and no
   document is returned. Check `error.fieldErrors[0].path` for the JSON Pointer
   (`typedJson` for the document root) and its message for the zero-based
-  operation index. Re-read the document and fix the patch.
+  operation index. Follow `error.hints` to fix the patch. Read the document
+  again only if a `test` failed or a path does not exist.
 - `ERR_JSON_PATCH_INVALID`: a malformed operation, such as a path without a
   leading `/` or a missing `value`. A path such as `patch.1` refers to the
   second operation.

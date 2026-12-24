@@ -8,7 +8,7 @@ import type {
   TypedNbtValidationIssue
 } from "./types.js";
 
-const NODE_TYPES: NbtNodeType[] = [
+export const NODE_TYPES: readonly NbtNodeType[] = [
   "byte",
   "short",
   "int",
@@ -119,8 +119,8 @@ type ArrayType = "byteArray" | "intArray" | "longArray";
 function validateArrayEntry(type: ArrayType, value: unknown, pointer: string): ValidationResult {
   if (type === "longArray") return validateLongString(value, pointer);
   return type === "byteArray"
-    ? validateIntegerInRange(value, -128, 127, pointer, "int8-array")
-    : validateIntegerInRange(value, -2147483648, 2147483647, pointer, "int32-array");
+    ? validateIntegerInRange(value, -128, 127, pointer, "int8")
+    : validateIntegerInRange(value, -2147483648, 2147483647, pointer, "int32");
 }
 
 function validateArray(type: ArrayType, value: unknown, pointer: string): ValidationResult {
@@ -253,14 +253,14 @@ function validateNode(value: unknown, pointer: string): ValidationResult {
 }
 
 export function validateTypedNbtNode(value: unknown, pointer: string, elementType?: NbtListElementType): ValidationResult {
-  const validation = validateNode(value, pointer);
-  if (validation.ok && elementType !== undefined) {
-    const childType = (value as NbtNode).type;
-    if (childType !== elementType) {
-      return fail(`${pointer}/type`, elementType, childType);
-    }
+  // A list fixes the type of its elements, so a wrong type matters before the payload does.
+  if (elementType !== undefined && isRecord(value) && isNbtNodeType(value.type) && value.type !== elementType) {
+    return {
+      ok: false,
+      issue: { jsonPointer: `${pointer}/type`, expectedType: elementType, actualType: value.type }
+    };
   }
-  return validation;
+  return validateNode(value, pointer);
 }
 
 export function validateTypedNbtDocument(value: unknown): ValidationResult {

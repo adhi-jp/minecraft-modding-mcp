@@ -119,6 +119,59 @@ test("applyJsonPatch enforces typed-json invariants after mutation", () => {
   );
 });
 
+for (const [root, path, value, expected, actual, advice] of [
+  [{ type: "float", value: 1 }, "/root/value", "20", "number-or-non-finite-sentinel", "string", /number.*20 at \/root\/value/],
+  [{ type: "string", value: "a" }, "/root/value", 20, "string", "number", /"20" at \/root\/value/],
+  [{ type: "long", value: "1" }, "/root/value", 20, "int64-decimal-string", "number", /decimal string.*"20" at \/root\/value/],
+  [{ type: "byte", value: 1 }, "/root/value", 128, "int8", "number", /-128.*127/],
+  [{ type: "short", value: 1 }, "/root/value", 32768, "int16", "number", /-32768.*32767/],
+  [{ type: "int", value: 1 }, "/root/value", 0.5, "int32", "number", /-2147483648.*2147483647/],
+  [{ type: "double", value: 1 }, "/root/value", "20", "number-or-non-finite-sentinel", "string", /finite number/],
+  [{ type: "byteArray", value: [] }, "/root/value", 7, "int8-array", "number", /array of integers from -128 to 127/],
+  [{ type: "intArray", value: [] }, "/root/value", 7, "int32-array", "number", /array of integers from -2147483648 to 2147483647/],
+  [{ type: "longArray", value: [] }, "/root/value", 7, "int64-decimal-string-array", "number", /array of signed 64-bit integers as decimal strings/],
+  [{ type: "compound", value: {} }, "/root/value", 7, "object", "number", /expected object/],
+  [{ type: "list", elementType: "int", value: [] }, "/root/value", 7, "nbt-node-array", "number", /array of typed NBT nodes/],
+  [{ type: "int", value: 1 }, "/root", 20, "nbt-node", "number", /typed node.*type.*value/],
+  [{ type: "list", elementType: "int", value: [] }, "/root/value/-", { type: "short", value: 20 },
+    "int", "short", /list element.*int.*short/i]
+] as const) {
+  test(`applyJsonPatch explains an invalid ${root.type} edit at ${path} without asking for a fresh document`, () => {
+    const source = { rootName: "", root } as TypedNbtDocument;
+    const append = path.endsWith("/-");
+    const pointer = append ? "/root/value/0/type" : path;
+    const patch = [
+      { op: "replace", path: "/rootName", value: "Changed" },
+      { op: append ? "add" : "replace", path, value }
+    ];
+    assert.throws(() => applyJsonPatch(source, patch), (error) => {
+      assert.ok(isAppError(error));
+      assert.equal(error.code, ERROR_CODES.JSON_PATCH_CONFLICT);
+      const hint = String(error.details?.nextAction);
+      assert.doesNotMatch(hint, /did not hold|Re-read the current document|nbt-to-json/);
+      assert.match(hint, /patch\[1\]\.value/);
+      assert.ok(hint.includes(pointer), hint);
+      assert.match(hint, advice);
+      assert.match(hint, /document was not changed.*no need to read it again/i);
+      const fields = error.details?.fieldErrors;
+      assert.ok(Array.isArray(fields));
+      assert.equal(fields[0].path, pointer);
+      assert.match(hint, new RegExp(`expected .*received ${actual}`, "i"));
+      assert.match(fields[0].message, new RegExp(`expected ${expected}, received ${actual}`, "i"));
+      if (path === "/root/value") {
+        const examples = [...hint.matchAll(/(?:for example|node with) (\S+) at (\/[^, .]+)/g)];
+        assert.deepEqual(examples.map((match) => match[2]), [path, "/root"]);
+        for (const [, json, target] of examples) {
+          const retry = { op: "replace", path: target, value: JSON.parse(json) };
+          assert.doesNotThrow(() => applyJsonPatch(source, [patch[0], retry]));
+        }
+      }
+      return true;
+    });
+    assert.equal(source.rootName, "");
+  });
+}
+
 test("applyJsonPatch rejects the first operation that changes a nested list element's type", () => {
   const source: TypedNbtDocument = {
     rootName: "Level",
@@ -432,6 +485,21 @@ test("compound entry conflicts preserve escaped JSON pointers for writes and rea
   }
 });
 
+test("an invalid payload inside a new node gets an example at the escaped node path", () => {
+  const source = buildDocument();
+  const path = "/root/value/a~1b~0";
+  const add = { op: "add", path, value: { type: "int", value: "20" } };
+  assert.throws(() => applyJsonPatch(source, [add]), (error) => {
+    assert.ok(isAppError(error));
+    const hint = String(error.details?.nextAction);
+    assert.ok(hint.includes(`{"type":"int","value":20} at ${path}.`), hint);
+    const example = hint.match(/for example (\{.*\}) at (\S+)\./);
+    assert.ok(example);
+    assert.doesNotThrow(() => applyJsonPatch(source, [{ op: "add", path: example[2], value: JSON.parse(example[1]) }]));
+    return true;
+  });
+});
+
 test("an end list needs an explicit element type before the first add in the same patch", () => {
   const source: TypedNbtDocument = { rootName: "", root: { type: "list", elementType: "end", value: [] } };
   const original = structuredClone(source);
@@ -442,9 +510,10 @@ test("an end list needs an explicit element type before the first add in the sam
       assert.ok(isAppError(error));
       assert.equal(error.code, ERROR_CODES.JSON_PATCH_CONFLICT);
       const hint = String(error.details?.nextAction);
-      assert.ok(hint.includes(JSON.stringify({
+      const first = JSON.stringify({
         ...replace, value: value === add.value ? "int" : "<type of the added node>"
-      })), hint);
+      });
+      assert.equal(hint, `This empty list has elementType "end". In one patch, first apply ${first}, then repeat the same add.`);
       return true;
     });
     assert.deepEqual(source, original);

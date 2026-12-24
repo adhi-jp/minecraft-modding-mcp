@@ -6,12 +6,19 @@ import {
   assertValidTypedNbtDocument,
   escapePointerToken,
   isNbtNodeType,
+  NODE_TYPES,
   validateTypedNbtDocument,
   validateTypedNbtEntry,
   validateTypedNbtNode,
   type TypedNbtDocument
 } from "./typed-json.js";
-import type { ApplyJsonPatchResult, JsonPatchOperation, NbtListElementType, NbtNode } from "./types.js";
+import type {
+  ApplyJsonPatchResult,
+  JsonPatchOperation,
+  NbtListElementType,
+  NbtNode,
+  TypedNbtValidationIssue
+} from "./types.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return (
@@ -59,7 +66,8 @@ function unsupportedFeature(message: string, details?: Record<string, unknown>):
 
 function patchConflict(
   message: string,
-  details: { opIndex: number; jsonPointer: string; [key: string]: unknown }
+  details: { opIndex: number; jsonPointer: string; [key: string]: unknown },
+  fieldMessage = message
 ): never {
   throw createError({
     code: ERROR_CODES.JSON_PATCH_CONFLICT,
@@ -67,7 +75,7 @@ function patchConflict(
     details: {
       nextAction: PATCH_CONFLICT_NEXT_ACTION,
       ...details,
-      fieldErrors: [{ path: details.jsonPointer || "typedJson", message: `patch[${details.opIndex}] failed. ${message}` }]
+      fieldErrors: [{ path: details.jsonPointer || "typedJson", message: `patch[${details.opIndex}] failed. ${fieldMessage}` }]
     }
   });
 }
@@ -312,6 +320,86 @@ function readValueAtPath(root: unknown, tokens: string[], opIndex: number): unkn
   return cursor;
 }
 
+function payloadExample(subtree: TypedSubtree, operation: JsonPatchOperation, jsonPointer: string): string {
+  const direct = "node" in subtree && operation.path === `${subtree.pointer}/value`;
+  const pointer = direct ? subtree.pointer : operation.path;
+  const node = direct ? subtree.node : operation.value;
+  if (jsonPointer !== `${pointer}/value` || !isRecord(node) || !isNbtNodeType(node.type)) return "";
+  const { type } = node;
+  let value: unknown = 20;
+  if (type === "string" || type === "long") value = "20";
+  if (type === "compound") value = {};
+  if (type === "list" || type === "byteArray" || type === "intArray" || type === "longArray") value = [];
+  const example = type === "list" ? { type, elementType: node.elementType, value } : { type, value };
+  const wholeNode = `${JSON.stringify(example)} at ${pointer}.`;
+  return direct
+    ? ` Use the bare payload, for example ${JSON.stringify(value)} at ${jsonPointer}, or replace the whole typed node with ${wholeNode}`
+    : ` Supply a whole typed node, for example ${wholeNode}`;
+}
+
+const PAYLOAD_TYPES: Record<string, string> = {
+  int8: "an integer from -128 to 127",
+  int16: "an integer from -32768 to 32767",
+  int32: "an integer from -2147483648 to 2147483647",
+  "int64-decimal-string": "a signed 64-bit integer as a decimal string",
+  "number-or-non-finite-sentinel": 'a finite number or one of "NaN", "Infinity", "-Infinity"',
+  "int8-array": "an array of integers from -128 to 127",
+  "int32-array": "an array of integers from -2147483648 to 2147483647",
+  "int64-decimal-string-array": "an array of signed 64-bit integers as decimal strings",
+  "nbt-node": "a typed NBT node",
+  "nbt-node-type": `one of ${NODE_TYPES.join(", ")}`,
+  "nbt-list-element-type": `one of ${NODE_TYPES.join(", ")}, or end (empty lists only)`,
+  "nbt-node-array": "an array of typed NBT nodes",
+  "typed-nbt-document": "a document with a string rootName and a typed NBT node as root",
+  "empty-array-for-end-list": 'no entries for elementType "end"'
+};
+
+function patchHint(
+  subtree: TypedSubtree,
+  opIndex: number,
+  operation: JsonPatchOperation,
+  { jsonPointer, expectedType, actualType }: TypedNbtValidationIssue
+): string {
+  const endList = expectedType === "empty-array-for-end-list";
+  if (endList && operation.op === "add" && "payloadOf" in subtree && subtree.pointer === jsonPointer) {
+    const type = isRecord(operation.value) ? operation.value.type : undefined;
+    const replace = {
+      op: "replace",
+      path: subtree.pointer.replace(/\/value$/, "/elementType"),
+      value: isNbtNodeType(type) ? type : "<type of the added node>"
+    };
+    return `This empty list has elementType "end". In one patch, first apply ${JSON.stringify(replace)}, ` +
+      "then repeat the same add.";
+  }
+
+  const patch = `patch[${opIndex}]`;
+  const unchanged = " The document was not changed. There is no need to read it again.";
+  if (operation.op === "remove") {
+    return `At ${patch}, ${operation.path} is required. Use replace instead of remove.` + unchanged;
+  }
+
+  const typeChange = "node" in subtree && operation.path !== jsonPointer &&
+    (operation.path === `${subtree.pointer}/type` || operation.path === `${subtree.pointer}/elementType`);
+  const location = jsonPointer.endsWith("/type") && isNbtNodeType(expectedType)
+    ? `For the list element type at ${jsonPointer}`
+    : `At ${jsonPointer || "typedJson"}`;
+  let hint = `Correct ${patch}${typeChange || endList ? "" : ".value"}. `;
+  if (typeChange) hint += `Changing ${operation.path} alone leaves the old payload in place. `;
+  // "string" would read as the NBT type of that name, which the list of types contains.
+  const unknownName = actualType === "string" && (expectedType === "nbt-node-type" || expectedType === "nbt-list-element-type");
+  hint += `${location}, expected ${PAYLOAD_TYPES[expectedType] ?? expectedType}, received ${unknownName ? "an unknown type name" : actualType}.`;
+  if (endList) hint += " Set elementType to the type of the entries.";
+  const fillingList = endList && "node" in subtree && operation.path === jsonPointer;
+  if (typeChange || fillingList) {
+    hint += ` Replace the whole node at ${subtree.pointer} in one operation.`;
+  } else if (expectedType === "nbt-node") {
+    hint += ' Supply a typed node with "type" and "value" at this path.';
+  } else if (!endList) {
+    hint += payloadExample(subtree, operation, jsonPointer);
+  }
+  return hint + unchanged;
+}
+
 function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, operation: JsonPatchOperation): void {
   // Removing a payload entry preserves homogeneity and every remaining
   // sibling. Removing a node property still needs full node validation.
@@ -322,28 +410,13 @@ function assertTypedNbtInvariant(subtree: TypedSubtree, opIndex: number, operati
       ? validateTypedNbtDocument(subtree.root)
       : validateTypedNbtNode(subtree.node, subtree.pointer, subtree.elementType);
   if (!validation.ok) {
-    let nextAction = PATCH_CONFLICT_NEXT_ACTION;
-    if (
-      operation.op === "add" && "payloadOf" in subtree &&
-      subtree.payloadOf.type === "list" && subtree.payloadOf.elementType === "end"
-    ) {
-      const type = isRecord(operation.value) ? operation.value.type : undefined;
-      const replace = {
-        op: "replace",
-        path: subtree.pointer.replace(/\/value$/, "/elementType"),
-        value: isNbtNodeType(type) ? type : "<type of the added node>"
-      };
-      nextAction = `This empty list has elementType "end". In one patch, first apply ${JSON.stringify(replace)}, ` +
-        "then repeat the same add.";
-    }
+    const { expectedType, actualType } = validation.issue;
     patchConflict("JSON Patch operation produced invalid typed NBT JSON.", {
-      nextAction,
+      nextAction: patchHint(subtree, opIndex, operation, validation.issue),
       opIndex,
-      jsonPointer: validation.issue.jsonPointer,
-      expectedType: validation.issue.expectedType,
-      actualType: validation.issue.actualType,
+      ...validation.issue,
       path: operation.path
-    });
+    }, `Expected ${expectedType}, received ${actualType}.`);
   }
 }
 
