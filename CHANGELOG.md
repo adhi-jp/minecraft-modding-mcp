@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Added
+
+- `file-list` accepts `entries: "jar"` to browse every file in the backing JAR, including `assets/` and `data/`, without Java or decompilation. For Minecraft versions before 26.1 the listing shows the client JAR as shipped, with obfuscated class names. The default, `entries: "source"`, still lists indexed Java sources.
+
 ### Fixed
 
 - `source-read` now explains how to handle a batch with missing classes. If an exact lookup fails, `meta.nextActions` can now suggest a `source-search` call with a shorter class name prefix.
@@ -23,6 +27,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - Cleaning up a decompiled source while another process was still decompiling the same JAR could leave an incomplete cache that hid classes from `mod-search`. Such a cache is now rebuilt.
 - An empty Minecraft client or server JAR in the cache is now downloaded again. Previously it could keep that version unusable.
 - When a top-level Minecraft class is gone in the newer version, `class-diff` now offers a `version-compare` call that lists the classes added in its package, to help find a rename or move.
+- When a `file-list` prefix matches no Java source but does match files in the backing JAR, the reply now offers the JAR listing as the next call.
+- `file-list`, `file-read` and `source-search` with a `workspace` target now explain on a miss that the target is the project's Minecraft artifact and where to look for your mod's own files.
+- A Forge or NeoForge `workspace` target that resolves to the vanilla client now warns that the loader's patches are missing. Previously a missing loader hook looked like an ordinary search miss.
+- `file-read` now says when the server's 512 KiB limit cut a JAR entry, so that a larger `maxBytes` would not return more.
 
 ### Performance
 

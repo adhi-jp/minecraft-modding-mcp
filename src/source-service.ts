@@ -273,6 +273,7 @@ export type GetModClassMembersOutput = {
 };
 
 export type ListArtifactFilesInput = {
+  entries?: "source" | "jar";
   artifactId: string;
   prefix?: string;
   limit?: number;
@@ -280,6 +281,7 @@ export type ListArtifactFilesInput = {
 };
 
 export type ListArtifactFilesOutput = {
+  jarPrefixMatch?: true;
   items: string[];
   nextCursor?: string;
   mappingApplied: SourceMapping;
@@ -774,7 +776,7 @@ export class SourceService {
     this.refreshCacheMetrics();
   }
 
-  async resolveArtifact(input: ResolveArtifactInput, purpose?: "members" | "resource"): Promise<ResolveArtifactOutput> {
+  async resolveArtifact(input: ResolveArtifactInput, purpose?: "members" | "resource" | "jar-entries"): Promise<ResolveArtifactOutput> {
     return artifactResolver.resolveArtifact(this, input, purpose);
   }
 

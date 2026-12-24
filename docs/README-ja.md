@@ -271,7 +271,7 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 | `version-list` | Mojang のメタデータから Minecraft バージョンを一覧し、ローカルにキャッシュ済みのものを示す | `list-versions`, `inspect-minecraft` (`versions`) |
 | `artifact-resolve` | バージョン・JAR・座標・ワークスペース・依存関係のターゲットを再利用できるアーティファクトに解決する | `resolve-artifact`, `inspect-minecraft` (`artifact`) |
 | `artifact-index` | アーティファクトのファイル / シンボルのキャッシュ済みインデックスを再構築する | `index-artifact` |
-| `file-list` | アーティファクトのインデックス済み Java ソースのパスをカーソル付きページングで一覧する | `list-artifact-files`, `inspect-minecraft` (`list-files`) |
+| `file-list` | インデックス済みの Java ソースのパス（既定）または `assets/` や `data/` を含む JAR 内の全ファイル（`entries: "jar"`）をページ単位で一覧する | `list-artifact-files`, `inspect-minecraft` (`list-files`) |
 | `file-read` | アーティファクト内の 1 ファイルをバイト上限付きで読む | `get-artifact-file`, `inspect-minecraft` (`file`) |
 | `class-find` | 単純名または完全修飾名から、ネストされた JAR も含めて完全修飾クラス名を探す | `find-class`, `inspect-minecraft` (`class-overview`) |
 | `source-read` | Minecraft・依存関係・Mod の JAR から 1〜50 クラスのソース (アウトライン・行範囲・全文) を読む | `batch-class-source`, `get-class-source`, `decompile-mod-jar`, `get-mod-class-source`, `inspect-minecraft` (`class-source`), `analyze-mod` (`class-source`) |

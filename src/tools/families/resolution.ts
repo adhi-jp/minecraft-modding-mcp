@@ -7,6 +7,7 @@ import {
   resolveBinaryBackedClass,
   type InspectMinecraftDeps
 } from "../../entry-tools/inspect-minecraft/internal.js";
+import { READ_THROUGH_MAX_BYTES } from "../../source/file-access.js";
 import { isQualifiedNonVanillaClassName, type FindClassRequest } from "../../source/class-source.js";
 import {
   defaultNamespaceFailure,
@@ -16,6 +17,7 @@ import {
   withCatalogFieldPaths,
   withMappingApplied,
   withVersionTargetDefaults,
+  WORKSPACE_TARGET_ADVICE,
   type CatalogTarget,
   type DefaultNamespaceRecovery,
   type ResolvedCatalogTarget
@@ -283,6 +285,7 @@ export const artifactIndexSpec: CatalogToolSpec<z.output<typeof artifactIndexInp
 
 const fileListInput = z.strictObject({
   target: targetSchema(ALL_TARGET_KINDS),
+  entries: z.enum(["source", "jar"]).default("source"),
   prefix: nonEmptyString.optional().describe('Path prefix, e.g. "net/minecraft/world/item/".'),
   limit: numericInput(z.number().int().min(1).max(2000)).default(200).describe("Default 200."),
   cursor: nonEmptyString.optional().describe("meta.pagination.nextCursor of the previous page.")
@@ -291,8 +294,8 @@ const fileListInput = z.strictObject({
 export const fileListSpec: CatalogToolSpec<z.output<typeof fileListInput>> = {
   name: "file-list",
   description:
-    "List the Java source paths in the artifact's source index, optionally under a path prefix. Pages with limit; pass " +
-    "meta.pagination.nextCursor as cursor for the next page.",
+    'List indexed Java paths (default) or all files in the backing jar (entries: "jar", including assets/ and data/). ' +
+    "Filter by prefix and page with limit. Pass meta.pagination.nextCursor as cursor for the next page.",
   annotations: { readOnlyHint: true },
   inputSchema: fileListInput,
   examples: [{ target: { kind: "version", version: "1.21.10" }, prefix: "net/minecraft/world/item/" }],
@@ -301,33 +304,36 @@ export const fileListSpec: CatalogToolSpec<z.output<typeof fileListInput>> = {
   handler: async (input, call) => {
     // A prefix names a package, which is spelled differently in obfuscated names.
     const recovery = input.prefix === undefined ? obfuscatedArtifactRetry(input.target) : {};
-    const target = await resolveCatalogTarget(call.services, input.target as CatalogTarget, {}, recovery);
+    const target = await resolveCatalogTarget(
+      call.services, input.target as CatalogTarget, {}, recovery, input.entries === "jar" ? "jar-entries" : undefined
+    );
     const output = await call.services.listArtifactFiles({
       artifactId: target.artifactId,
+      entries: input.entries,
       ...defined({ prefix: input.prefix, cursor: input.cursor }),
       limit: input.limit
     });
-    const nextActions: CatalogNextAction[] =
-      output.nextCursor !== undefined
-        ? [
-            {
-              tool: "file-list",
-              params: {
-                target: { kind: "artifact", artifactId: target.artifactId },
-                ...defined({ prefix: input.prefix }),
-                limit: input.limit,
-                cursor: output.nextCursor
-              },
-              reason: "Read the next page."
-            }
-          ]
-        : [];
+    const nextActions: CatalogNextAction[] = [];
+    if (output.nextCursor !== undefined || output.jarPrefixMatch) {
+      nextActions.push({
+        tool: "file-list",
+        params: {
+          target: { kind: "artifact", artifactId: target.artifactId },
+          ...(input.entries === "jar" || output.jarPrefixMatch ? { entries: "jar" } : {}),
+          ...defined({ prefix: input.prefix, cursor: output.nextCursor }),
+          limit: input.limit
+        },
+        reason: output.jarPrefixMatch ? "List matching files in the backing jar." : "Read the next page."
+      });
+    }
+    const warnings = [...target.warnings, ...output.warnings];
+    if (target.target.kind === "workspace" && output.items.length === 0) warnings.push(WORKSPACE_TARGET_ADVICE);
     return {
       result: {
         files: output.items,
         artifact: withMappingApplied(target.artifact, output.mappingApplied)
       },
-      warnings: [...target.warnings, ...output.warnings],
+      warnings,
       pagination: {
         hasMore: output.nextCursor !== undefined,
         ...(output.nextCursor !== undefined ? { nextCursor: output.nextCursor } : {})
@@ -378,7 +384,21 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
       artifactId: target.artifactId,
       filePath: input.filePath,
       ...defined({ maxBytes: input.maxBytes })
+    }).catch((error: unknown) => {
+      if (target.target.kind !== "workspace" || !isAppError(error) || error.code !== ERROR_CODES.FILE_NOT_FOUND) {
+        throw error;
+      }
+      const existing = error.details?.nextAction;
+      const nextAction = [existing, WORKSPACE_TARGET_ADVICE.message].filter(Boolean).join(" ");
+      throw createError({ code: error.code, message: error.message, details: { ...error.details, nextAction } });
     });
+    const warnings = [...target.warnings];
+    if (
+      output.truncated && output.deliveryMode === "jar-read-through" &&
+      (input.maxBytes ?? call.config.maxContentBytes) >= READ_THROUGH_MAX_BYTES
+    ) {
+      warnings.push("The server capped this jar entry at 512 KiB. A larger maxBytes returns no more content.");
+    }
     const truncation: CatalogTruncation[] = output.truncated ? [{ field: "content", limitedBy: "maxBytes" }] : [];
     return {
       result: {
@@ -388,7 +408,7 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
         ...defined({ deliveryMode: output.deliveryMode, contentOmittedReason: output.contentOmittedReason }),
         artifact: withMappingApplied(target.artifact, output.mappingApplied)
       },
-      warnings: target.warnings,
+      warnings,
       truncation
     };
   }

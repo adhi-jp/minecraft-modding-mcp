@@ -7,6 +7,8 @@ import test from "node:test";
 
 import { ERROR_CODES } from "../../src/errors.ts";
 import { SourceService } from "../../src/source-service.ts";
+import { createJar } from "../helpers/zip.ts";
+import { buildCatalogWarnings } from "../../src/tools/warnings.ts";
 import { createWorkspaceContextCache } from "../../src/workspace-context-cache.ts";
 import { withEnv } from "../helpers/env.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
@@ -506,4 +508,41 @@ test("synthesizeWorkspaceTarget rejects target.kind=workspace when WORKSPACE_TAR
       expectAppErrorCode(ERROR_CODES.INVALID_INPUT)
     );
   });
+});
+
+test("only a Forge or NeoForge workspace served the vanilla client for a loader scope warns about missing patches", async () => {
+  for (const [version, plugin, scope, projectSources, expected] of [
+    ["26.1", "net.neoforged.moddev", undefined, false, true],
+    ["1.21.10", "net.minecraftforge.gradle", "loader", false, true],
+    ["26.2", "net.minecraftforge.gradle", "merged", false, true],
+    ["26.1", "net.neoforged.moddev", "vanilla", false, false],
+    ["26.1", "fabric-loom", "merged", false, false],
+    ["26.1", "org.quiltmc.loom", "loader", false, false],
+    ["1.21.10", "net.neoforged.moddev", "merged", true, false]
+  ] as const) {
+    const projectPath = await makeProject({ minecraft_version: version }, `plugins { id '${plugin}' }`);
+    const service = new SourceService(buildTestConfig(projectPath));
+    const jarPath = join(projectPath, "client.jar");
+    const files = { "net/minecraft/Game.java": "package net.minecraft; public class Game {}" };
+    await createJar(jarPath, files);
+    if (projectSources) {
+      const dir = join(projectPath, ".gradle", "loom-cache");
+      await mkdir(dir, { recursive: true });
+      await createJar(join(dir, `minecraft-merged-${version}-sources.jar`), files);
+    }
+    service.versionService.resolveVersionJar = async () => ({
+      version, jarPath, source: "downloaded", clientJarUrl: "https://example.test/client.jar"
+    });
+    const result = await service.resolveArtifact({
+      target: { kind: "workspace", scope }, projectPath, gradleUserHome: join(projectPath, "gradle-home"),
+      mapping: projectSources ? "mojang" : "obfuscated"
+    });
+    assert.equal(result.resolvedSourceJarPath === jarPath, !projectSources);
+    const warnings = buildCatalogWarnings(result.warnings, "source-search").filter((w) => /patches/.test(w.message));
+    assert.equal(warnings.length, expected ? 1 : 0, `${plugin} ${scope}: ${result.warnings}`);
+    if (expected) {
+      assert.equal(warnings[0]!.severity, "info");
+      assert.match(warnings[0]!.message, /Minecraft without .*patches.*patched jar or sources jar.*build.*target: \{ kind: "jar" \}/);
+    }
+  }
 });

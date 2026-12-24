@@ -14,6 +14,12 @@ import { isUnobfuscatedVersion } from "../version-service.js";
 import type { TargetKind } from "./schemas.js";
 import type { CatalogServices, CatalogWarning } from "./types.js";
 
+export const WORKSPACE_TARGET_ADVICE: CatalogWarning = {
+  code: "workspace-target",
+  severity: "info",
+  message: `A workspace target serves the project's Minecraft artifact. Read mod files from the project folder on disk or the built jar with target: { kind: "jar" }.`
+};
+
 /** A parsed `target` object (the shared target schema has already checked its fields). */
 export type CatalogTarget = {
   kind: TargetKind;
@@ -394,7 +400,7 @@ export async function resolveCatalogTarget(
   requestedTarget: CatalogTarget,
   tuning: ResolveTuning = {},
   recovery: DefaultNamespaceRecovery = {},
-  purpose?: "members" | "resource"
+  purpose?: "members" | "resource" | "jar-entries"
 ): Promise<ResolvedCatalogTarget> {
   if (requestedTarget.kind === "artifact") {
     const row = services.getArtifact(requestedTarget.artifactId!);

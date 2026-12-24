@@ -2022,8 +2022,9 @@ function decompileDeclinedError(input: {
   });
 }
 
-export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput, purpose?: "members" | "resource"): Promise<ResolveArtifactOutput> {
-  const binaryRead = (purpose === "members" || purpose === "resource") && input.target.kind === "jar";
+export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput, purpose?: "members" | "resource" | "jar-entries"): Promise<ResolveArtifactOutput> {
+  const binaryRead = purpose === "jar-entries" ||
+    ((purpose === "members" || purpose === "resource") && input.target.kind === "jar");
   let workspaceProvenance: WorkspaceResolutionProvenance | undefined;
   let dependencyProvenance: DependencyResolutionProvenance | undefined;
   let dependencyOrigin = false;
@@ -2180,6 +2181,11 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
     }
 
     const sourceJarPreSelected = Boolean(versionSourceDiscovery?.selectedSourceJarPath);
+    // A listing describes the paths as shipped. Remapping the client would
+    // change those paths and require Java just to browse the archive.
+    if (purpose === "jar-entries" && kind === "version" && !sourceJarPreSelected && !runtimeNamesUnobfuscated) {
+      effectiveMapping = "obfuscated";
+    }
     const binaryRemapGate = sourceJarPreSelected
       ? { allowBinaryRemap: false, mappingVariant: "pass" as MappingVariant, warnings: [] }
       : await computeBinaryRemapGate(svc, {
@@ -2354,6 +2360,13 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
     });
     if (workspaceProvenance) {
       provenance.workspaceResolution = workspaceProvenance;
+      const loader = workspaceProvenance.detected.loader;
+      if ((loader === "neoforge" || loader === "forge") && scope !== "vanilla" && !sourceJarPreSelected) {
+        const name = loader === "neoforge" ? "NeoForge" : "Forge";
+        warnings.push(
+          `This is Minecraft without ${name} patches. Read a patched jar or sources jar from the project's build with target: { kind: "jar" }.`
+        );
+      }
     }
     if (dependencyProvenance) {
       provenance.dependencyResolution = dependencyProvenance;
@@ -2471,7 +2484,7 @@ export async function resolveArtifact(svc: SourceService, input: ResolveArtifact
       : undefined;
     const deferSourceIndex = binaryRead && resolved.isDecompiled && !!resolved.binaryJarPath
       && !resolved.sourceJarPath && binaryRemapGate.mappingVariant === "pass"
-      && (purpose === "resource" || !resolved.qualityFlags.includes("binary-jar-no-classes"));
+      && (purpose !== "members" || !resolved.qualityFlags.includes("binary-jar-no-classes"));
     await svc.ingestIfNeeded(resolved, decompileDeclined, deferSourceIndex);
 
     let sampleEntries: string[] | undefined;

@@ -14,12 +14,13 @@
  *    workspace fallback tests).
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 
 import { buildClassFile } from "../helpers/classfile.ts";
+import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
 import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
@@ -1568,4 +1569,113 @@ test("a version target with mapping mojang that cannot be remapped offers the sa
     resolved.envelope.meta.nextActions?.map(({ tool, params }) => ({ tool, params })),
     [{ tool: "artifact-resolve", params: { target: { ...approx, scope: "merged" }, mapping: "mojang" } }]
   );
+});
+
+test("file-list pages a cold binary jar without Java when the prefix is omitted", async () => {
+  const binary = join(root, "cold.jar");
+  await createJar(binary, { "assets/b": "", "a/A.class": buildClassFile({ internalName: "a/A" }), "assets/a": "" });
+  const target = { kind: "jar", jarPath: binary };
+  const { envelope } = await catalog("file-list", { target, entries: "jar", limit: 1 });
+  assert.deepEqual(envelope.result?.files, ["a/A.class"], JSON.stringify(envelope.error));
+  const next = envelope.meta.nextActions![0]!;
+  assert.equal(next.params.entries, "jar");
+  assert.equal(next.params.limit, 1);
+  assert.deepEqual((await catalog("file-list", next.params)).envelope.result?.files, ["assets/a"]);
+  const invalid = await catalog("file-list", { target, entries: "resources" });
+  assert.equal(invalid.envelope.error?.code, "ERR_INVALID_INPUT");
+  for (const entries of ["source", "jar"]) {
+    const blank = await catalog("file-list", { target, entries, prefix: "" });
+    assert.equal(blank.envelope.error?.code, "ERR_INVALID_INPUT");
+  }
+});
+
+test("file-list offers a jar retry only for a real prefix match and leaves the alias unchanged", async () => {
+  const binary = join(root, "assets.jar");
+  await createJar(binary, { "assets/a": "", "assets/b": "" });
+  await createJar(join(root, "assets-sources.jar"), { "x/A.java": "package x; public class A {}" });
+  const target = { kind: "jar", jarPath: binary };
+  const { envelope } = await catalog("file-list", { target, prefix: "assets/", limit: 1 });
+  assert.deepEqual(envelope.result?.files, []);
+  const retry = envelope.meta.nextActions?.[0];
+  assert.equal(retry?.params.entries, "jar");
+  assert.equal(retry!.params.prefix, "assets/");
+  assert.equal(retry!.params.limit, 1);
+  assert.match(JSON.stringify(envelope.meta.warnings), /entries.*jar/);
+  assert.deepEqual((await catalog("file-list", retry!.params)).envelope.result?.files, ["assets/a"]);
+  const miss = await catalog("file-list", { target, prefix: "data/", entries: "source" });
+  assert.equal(miss.envelope.meta.nextActions, undefined);
+  const alias = await eightX("list-artifact-files", { artifactId: envelope.result!.artifact.artifactId, prefix: "assets/" });
+  assert.deepEqual(alias.envelope.result?.items, []);
+  assert.deepEqual(alias.envelope.meta.deprecated.replacedBy, ["file-list"]);
+  assert.equal(alias.envelope.meta.nextActions, undefined);
+  assert.deepEqual(alias.envelope.meta.warnings, [
+    "Indexed artifacts currently include Java source only; non-Java resources are not indexed. Any text entry of the backing jar — including archive-root files such as fabric.mod.json and META-INF/** — is served directly by exact path with get-artifact-file (read-through delivery)."
+  ]);
+});
+
+test("file-list reads the vanilla client jar on a cold version target without a remapper or decompiler", async () => {
+  const reply = await catalog("file-list", { target: { kind: "version", version: APPROX_VERSION }, entries: "jar" });
+  assert.deepEqual(reply.envelope.result?.files, ["net/minecraft/world/level/block/Blocks.class"], reply.text);
+  assert.equal(reply.envelope.result?.artifact.mappingApplied, "obfuscated");
+});
+
+test("workspace file misses explain where to look for mod files and preserve existing hints", async () => {
+  const services = recordingServices([]);
+  const runtime = injectedRuntime({
+    ...services,
+    getArtifactFile: async (input) => {
+      if (input.filePath === "found") return services.getArtifactFile(input);
+      throw createError({
+        code: input.filePath === "invalid" ? ERROR_CODES.INVALID_INPUT : ERROR_CODES.FILE_NOT_FOUND,
+        message: "File unavailable", details: { nextAction: "Check nearby paths." }
+      });
+    }
+  });
+  const run = async (name: string, params: object) =>
+    (await runCatalogTool(specOf(name), params, runtime)).structuredContent as Envelope;
+  const advice = /Minecraft.*mod.*project folder.*target: \{ kind: "jar" \}/i;
+  const target = { kind: "workspace", projectPath: "/mod" };
+  const missing = await run("file-read", { target, filePath: "x.accesswidener" });
+  assert.equal(missing.error?.code, "ERR_FILE_NOT_FOUND");
+  assert.match(missing.error!.hints.join(" "), advice);
+  assert.match(missing.error!.hints.join(" "), /Check nearby paths/);
+  const empty = await run("file-list", { target });
+  assert.equal(empty.meta.warnings?.[0]?.severity, "info");
+  assert.match(empty.meta.warnings![0]!.message, advice);
+  const found = await run("file-read", { target, filePath: "found" });
+  assert.ok(found.result);
+  assert.equal(found.meta.warnings, undefined);
+  const version = { kind: "version", version: "26.1" };
+  assert.equal((await run("file-list", { target: version })).meta.warnings, undefined);
+  for (const args of [{ target: version, filePath: "missing" }, { target, filePath: "invalid" }]) {
+    assert.deepEqual((await run("file-read", args)).error?.hints, ["Check nearby paths."]);
+  }
+  const hit = injectedRuntime({ ...services, listArtifactFiles: async (input) => ({
+    ...await services.listArtifactFiles(input), items: ["minecraft/A.java"]
+  }) });
+  const listed = (await runCatalogTool(specOf("file-list"), { target }, hit)).structuredContent as Envelope;
+  assert.deepEqual(listed.result?.files, ["minecraft/A.java"]);
+  assert.equal(listed.meta.warnings, undefined);
+});
+
+test("file-read distinguishes a server cap from the caller's maxBytes and keeps the truncation entry", async () => {
+  const binary = join(root, "large.jar");
+  const cap = 512 * 1024;
+  await createJar(binary, { "large.txt": "x".repeat(cap + 1), "small.txt": "small", "large.png": Buffer.alloc(cap + 1) });
+  const target = { kind: "jar", jarPath: binary };
+  for (const maxBytes of [undefined, cap + 1, cap, 10]) {
+    const { envelope } = await catalog("file-read", { target, filePath: "large.txt", maxBytes });
+    assert.deepEqual(envelope.meta.truncation, [{ field: "content", limitedBy: "maxBytes" }]);
+    const warning = envelope.meta.warnings?.find((w) => /512 KiB/.test(w.message));
+    if (maxBytes === undefined || maxBytes >= cap) {
+      assert.match(warning?.message ?? "", /server.*512 KiB.*larger maxBytes.*no more/i);
+    } else {
+      assert.equal(warning, undefined);
+    }
+  }
+  for (const filePath of ["small.txt", "large.png"]) {
+    const { envelope } = await catalog("file-read", { target, filePath });
+    assert.equal(envelope.meta.truncation, undefined);
+    assert.equal(envelope.meta.warnings?.some((w) => /512 KiB/.test(w.message)) ?? false, false);
+  }
 });

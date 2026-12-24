@@ -132,7 +132,8 @@ function describeTargetKinds(
       return `dependency:${fields} (Fabric API: net.fabricmc.fabric-api,fabric-api; ` +
         "source-search needs one module as name, e.g. fabric-lifecycle-events-v1)";
     }
-    return `${kind}:${[...required, ...optional.map((field) => `${field}?`)].join(",")}`;
+    const fields = [...required, ...optional.map((field) => `${field}?`)].join(",");
+    return `${kind}:${fields}` + (kind === "workspace" ? " (Minecraft only)" : "");
   });
   return `${parts.join("; ")}. No others.`;
 }

@@ -286,7 +286,7 @@ test("the shared target description lists each kind's fields and names the Fabri
   );
   assert.match(withDependency, /\. No others\.$/, "the description says no other field is taken");
   const withoutDependency = targetSchema(["version", "workspace"], { version: [] }).description ?? "";
-  assert.equal(withoutDependency, "version:version; workspace:projectPath,scope?. No others.");
+  assert.equal(withoutDependency, "version:version; workspace:projectPath,scope? (Minecraft only). No others.");
 });
 
 test("the shape lint reports combinators, open control objects and deep nesting", () => {

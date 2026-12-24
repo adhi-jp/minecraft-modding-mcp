@@ -17,7 +17,7 @@ import {
   type SearchHitWithMatches
 } from "../../source/search.js";
 import type { SearchClassSourceOutput, SearchScope } from "../../source-service.js";
-import { resolveCatalogTarget, withMappingApplied, type CatalogTarget } from "../artifact-target.js";
+import { resolveCatalogTarget, withMappingApplied, WORKSPACE_TARGET_ADVICE, type CatalogTarget } from "../artifact-target.js";
 import { defined } from "../items.js";
 import { detailSchema, mappingSchema, nonEmptyString, numericInput, targetSchema } from "../schemas.js";
 import { serviceSentenceId } from "../translation.js";
@@ -510,6 +510,9 @@ export const sourceSearchSpec: CatalogToolSpec<SourceSearchInput> = {
           "The workspace sources omit net.minecraft, so this search cannot find Minecraft classes; " +
           "class-find confirms a Minecraft class in the binary jar."
       });
+    }
+    if (target.kind === "workspace" && hits.length === 0) {
+      warnings.push(WORKSPACE_TARGET_ADVICE);
     }
     if (output.hits.length === 0 && pipeSearchedLiterally(input)) {
       const advice = hasQualifiedSymbolAlternative(input)

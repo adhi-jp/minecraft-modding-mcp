@@ -3,6 +3,8 @@ import { basename } from "node:path";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { ERROR_CODES, createError, isAppError } from "../errors.js";
 import { log } from "../logger.js";
+import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "../page-cursor.js";
+import { isSecureJarEntryPath } from "../path-resolver.js";
 import {
   decodeUtf8OrThrow,
   listJarEntries,
@@ -29,7 +31,7 @@ import { getIndexedArtifact } from "./indexer.js";
 // the mechanism worked. The prefix carries no safety value: the real guards are
 // the traversal-shaped path rejection, the per-file byte cap, and the
 // text/binary classification below, and all three apply to every entry alike.
-const READ_THROUGH_MAX_BYTES = 512 * 1024;
+export const READ_THROUGH_MAX_BYTES = 512 * 1024;
 const READ_THROUGH_TEXT_EXTENSIONS = new Set([
   ".json",
   ".mcmeta",
@@ -368,38 +370,63 @@ async function readFileThroughJar(
   };
 }
 
+function isJarFile(name: string): boolean {
+  return !name.endsWith("/") && !name.includes("\0") && isSecureJarEntryPath(name);
+}
+
 export async function listArtifactFiles(svc: SourceService, input: ListArtifactFilesInput): Promise<ListArtifactFilesOutput> {
   const startedAt = performance.now();
   try {
-    const artifact = await getIndexedArtifact(svc, input.artifactId);
     const limit = clampLimit(input.limit, 200, 2000);
-    const warnings: string[] = [];
     const prefix = input.prefix === undefined ? undefined : normalizePathStyle(input.prefix);
-    const page = svc.filesRepo.listFiles(artifact.artifactId, {
-      limit,
-      cursor: input.cursor,
-      prefix
-    });
+    const warnings: string[] = [];
+    if (input.entries === "jar") {
+      const artifact = svc.getArtifact(input.artifactId);
+      const context = buildPageContextKey([artifact.artifactId, input.entries, prefix]);
+      const { offset, cursorIgnored } = resolveCursorOffset(input.cursor, context);
+      if (cursorIgnored) {
+        throw createError({
+          code: ERROR_CODES.INVALID_INPUT,
+          message: "Invalid pagination cursor.",
+          details: { nextAction: "Use the cursor from the same artifact, entries and prefix, or omit it to start over." }
+        });
+      }
+      const files = artifact.binaryJarPath
+        ? (await listJarEntries(artifact.binaryJarPath)).filter((name) => isJarFile(name) && name.startsWith(prefix ?? "")).sort()
+        : [];
+      if (!artifact.binaryJarPath) warnings.push("This artifact has no backing binary jar to list.");
+      const end = offset + limit;
+      return {
+        items: files.slice(offset, end),
+        nextCursor: end < files.length ? encodeOffsetCursor(end, context) : undefined,
+        mappingApplied: svc.reportedArtifactNamespace(artifact),
+        artifactContents: svc.buildArtifactContentsSummary(artifact),
+        warnings
+      };
+    }
+
+    const artifact = await getIndexedArtifact(svc, input.artifactId);
+    const page = svc.filesRepo.listFiles(artifact.artifactId, { limit, cursor: input.cursor, prefix });
     const normalizedPrefix = normalizeOptionalString(prefix);
-    // A prefix that matched nothing is the exact moment read-through is worth
-    // naming: the index holds Java source only, while EVERY jar entry —
-    // archive-root files such as fabric.mod.json and META-INF/** included — is
-    // reachable by exact path.
+    let jarPrefixMatch = false;
     if (normalizedPrefix && !input.cursor && page.items.length === 0 && artifact.binaryJarPath) {
+      // Only the catalog passes entries. An unavailable companion must not
+      // turn a successful source listing into an error.
+      if (input.entries === "source") {
+        const entries = await listJarEntries(artifact.binaryJarPath).catch(() => []);
+        jarPrefixMatch = entries.some((name) => isJarFile(name) && name.startsWith(normalizedPrefix));
+      }
       warnings.push(
-        "Indexed artifacts currently include Java source only; non-Java resources are not indexed. Any text entry of the backing jar — including archive-root files such as fabric.mod.json and META-INF/** — is served directly by exact path with get-artifact-file (read-through delivery)."
+        "Indexed artifacts currently include Java source only; non-Java resources are not indexed. Any text entry of the backing jar — including archive-root files such as fabric.mod.json and META-INF/** — is served directly by exact path with get-artifact-file (read-through delivery)." +
+        (jarPrefixMatch ? ' List matching paths with file-list and entries: "jar".' : "")
       );
     }
     return {
       items: page.items,
       nextCursor: page.nextCursor,
       mappingApplied: svc.reportedArtifactNamespace(artifact),
-      artifactContents: svc.buildArtifactContentsSummary({
-        origin: artifact.origin,
-        sourceJarPath: artifact.sourceJarPath,
-        isDecompiled: artifact.isDecompiled,
-        qualityFlags: artifact.qualityFlags
-      }),
+      artifactContents: svc.buildArtifactContentsSummary(artifact),
+      ...(jarPrefixMatch ? { jarPrefixMatch: true } : {}),
       warnings
     };
   } finally {

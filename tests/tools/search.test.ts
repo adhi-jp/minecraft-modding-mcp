@@ -1194,7 +1194,12 @@ test("a workspace whose sources omit net.minecraft warns, for a class-like query
   assert.deepEqual(resolveRequests[0]!.target, { kind: "workspace" });
   assert.equal(resolveRequests[0]!.projectPath, "/workspace/mod-only");
   assert.equal(missing.result!.status, "not_found");
-  assert.deepEqual(missing.meta.warnings, [coverageWarning]);
+  const advice = {
+    code: "workspace-target",
+    severity: "info",
+    message: `A workspace target serves the project's Minecraft artifact. Read mod files from the project folder on disk or the built jar with target: { kind: "jar" }.`
+  };
+  assert.deepEqual(missing.meta.warnings, [coverageWarning, advice]);
 
   const modHitOnly = await run({ target: modOnly, query: "LevelData" });
   assert.equal(modHitOnly.result!.status, "ok");
@@ -1203,7 +1208,8 @@ test("a workspace whose sources omit net.minecraft warns, for a class-like query
 
   const modText = await run({ target: modOnly, query: "registerModItems", intent: "text" });
   assert.equal(modText.result!.status, "not_found");
-  assert.equal(modText.meta.warnings?.length, 1, "a text search for mod content: one warning");
+  assert.equal(modText.meta.warnings?.length, 2);
+  assert.deepEqual(modText.meta.warnings?.[1], advice);
   const [emptyTextWarning] = modText.meta.warnings!;
   assert.equal(emptyTextWarning!.code, "general");
   assert.equal(emptyTextWarning!.severity, "info");
@@ -1219,7 +1225,7 @@ test("a workspace whose sources omit net.minecraft warns, for a class-like query
     ["a version target", { target: { kind: "version", version: VERSION }, query: "Item" }]
   ] as const) {
     const reply = await run(args);
-    assert.equal(reply.meta.warnings, undefined, `${label}: no coverage warning`);
+    assert.deepEqual(reply.meta.warnings, label === "a path search" ? [advice] : undefined, `${label}: no coverage warning`);
   }
 });
 

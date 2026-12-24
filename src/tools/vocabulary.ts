@@ -44,6 +44,7 @@ export const CATALOG_PROPERTY_VOCABULARY: ReadonlySet<string> = new Set([
   "strictVersion",
   "force",
   // files and source
+  "entries",
   "prefix",
   "filePath",
   "maxBytes",
