@@ -7,7 +7,7 @@ import fastGlob from "fast-glob";
 import { buildVersionSourceSearchRoots } from "../../gradle-paths.js";
 import type { DirectionIndex, PairKey } from "../internal-types.js";
 import { effectiveLoomSearchProjectPath } from "../lookup.js";
-import { parseTinyMappingsInto } from "../parsers/tiny.js";
+import { parseTinyMappingsInto, type TinyRowSet } from "../parsers/tiny.js";
 import { resolveTinyIndexEntryBudget, selectTinyFiles } from "./tiny-loom-selection.js";
 import type { MappingLoaderResult } from "./types.js";
 
@@ -56,6 +56,7 @@ export async function loadTinyPairsFromLoom(
   const warnings: string[] = [];
   const merged = new Map<PairKey, DirectionIndex>();
   const maxIndexEntries = resolveTinyIndexEntryBudget();
+  const seenRows: TinyRowSet[] | undefined = selection.selected.length > 1 ? [] : undefined;
   const mergedPaths: string[] = [];
   let truncatedAt: string | undefined;
 
@@ -65,7 +66,7 @@ export async function loadTinyPairsFromLoom(
     }
     try {
       const content = await readFile(candidate.path, "utf8");
-      const result = parseTinyMappingsInto(merged, content, { maxIndexEntries });
+      const result = parseTinyMappingsInto(merged, content, { maxIndexEntries, seenRows });
       if (result.parsed) {
         mergedPaths.push(candidate.path);
       }

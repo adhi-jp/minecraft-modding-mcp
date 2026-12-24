@@ -116,6 +116,57 @@ export function countIndexEntries(pairs: Map<PairKey, DirectionIndex>): number {
   return total;
 }
 
+export type TinyRowSet = {
+  namespaces: SourceMapping[];
+  keys: Set<string>;
+};
+
+/**
+ * Tiny columns cannot contain a literal tab or newline. Each key has a
+ * kind/descriptor line and one line per namespace, with owner and name
+ * separated by a tab. Joining copies the data out of input string slices.
+ */
+function repeatedRow(
+  seen: TinyRowSet[],
+  values: Map<SourceMapping, string>,
+  kind: "c" | "f" | "m",
+  descriptor?: string
+): boolean {
+  if (values.size < 2) return false;
+
+  let rows = seen.find(
+    ({ namespaces }) => namespaces.length === values.size && namespaces.every((ns) => values.has(ns))
+  );
+  if (!rows) {
+    // Build a projection only when a row actually uses this subset, in its
+    // first observed column order. Each key comes from one complete row.
+    const namespaces = [...values.keys()];
+    rows = { namespaces, keys: new Set() };
+    for (const previous of seen) {
+      const positions = namespaces.map((ns) => previous.namespaces.indexOf(ns));
+      if (positions.includes(-1)) continue;
+      for (const key of previous.keys) {
+        const parts = key.split("\n");
+        rows.keys.add([parts[0], ...positions.map((i) => parts[i + 1])].join("\n"));
+      }
+    }
+    seen.push(rows);
+  }
+
+  const prefix = `${kind}\t${descriptor ?? ""}`;
+  const keyFor = ({ namespaces }: TinyRowSet) =>
+    [prefix, ...namespaces.map((ns) => values.get(ns))].join("\n");
+  const key = keyFor(rows);
+  if (rows.keys.has(key)) return true;
+  rows.keys.add(key);
+  for (const subset of seen) {
+    if (subset.namespaces.length < values.size && subset.namespaces.every((ns) => values.has(ns))) {
+      subset.keys.add(keyFor(subset));
+    }
+  }
+  return false;
+}
+
 type TinyParseOptions = {
   /**
    * Stop parsing once the target holds this many index slots (see
@@ -123,6 +174,8 @@ type TinyParseOptions = {
    * caches large enough to exhaust the V8 heap. Omit for no bound.
    */
   maxIndexEntries?: number;
+  /** Shared only by files being merged into the same Loom index. */
+  seenRows?: TinyRowSet[];
 };
 
 type TinyParseResult = {
@@ -176,6 +229,8 @@ export function parseTinyMappingsInto(
   }
 
   const currentClassNames = new Map<SourceMapping, string>();
+  const seenRows = options?.seenRows;
+  const row = seenRows ? new Map<SourceMapping, string>() : undefined;
   let sinceBudgetCheck = 0;
 
   for (let lineIndex = headerIndex + 1; lineIndex < lines.length; lineIndex += 1) {
@@ -197,6 +252,7 @@ export function parseTinyMappingsInto(
 
     const columns = line.split("\t");
     if (columns[0] === "c") {
+      row?.clear();
       const classRecords = new Map<SourceMapping, MappingSymbolRecord>();
       for (const namespace of header.columns) {
         const value = columns[namespace.columnIndex]?.trim() ?? "";
@@ -208,38 +264,33 @@ export function parseTinyMappingsInto(
           continue;
         }
         currentClassNames.set(namespace.mapping, value);
+        row?.set(namespace.mapping, value);
         classRecords.set(namespace.mapping, createClassSymbolRecord(value));
       }
+      if (seenRows && repeatedRow(seenRows, row!, "c")) continue;
       addPairRecords(target, classRecords);
       continue;
     }
 
-    if (columns[0] === "" && columns[1] === "f") {
-      const fieldRecords = new Map<SourceMapping, MappingSymbolRecord>();
+    const kind = columns[1];
+    if (columns[0] === "" && (kind === "f" || kind === "m")) {
+      const descriptor = kind === "m" ? columns[2]?.trim() || undefined : undefined;
+      row?.clear();
+      const memberRecords = new Map<SourceMapping, MappingSymbolRecord>();
       for (const namespace of header.columns) {
         const owner = currentClassNames.get(namespace.mapping);
         const value = columns[namespace.columnIndex + 2]?.trim() ?? "";
         if (!owner || !value) {
           continue;
         }
-        fieldRecords.set(namespace.mapping, createFieldSymbolRecord(owner, value));
+        row?.set(namespace.mapping, `${owner}\t${value}`);
+        memberRecords.set(
+          namespace.mapping,
+          kind === "f" ? createFieldSymbolRecord(owner, value) : createMethodSymbolRecord(owner, value, descriptor)
+        );
       }
-      addPairRecords(target, fieldRecords);
-      continue;
-    }
-
-    if (columns[0] === "" && columns[1] === "m") {
-      const descriptor = columns[2]?.trim() || undefined;
-      const methodRecords = new Map<SourceMapping, MappingSymbolRecord>();
-      for (const namespace of header.columns) {
-        const owner = currentClassNames.get(namespace.mapping);
-        const value = columns[namespace.columnIndex + 2]?.trim() ?? "";
-        if (!owner || !value) {
-          continue;
-        }
-        methodRecords.set(namespace.mapping, createMethodSymbolRecord(owner, value, descriptor));
-      }
-      addPairRecords(target, methodRecords);
+      if (seenRows && repeatedRow(seenRows, row!, kind, descriptor)) continue;
+      addPairRecords(target, memberRecords);
     }
   }
 

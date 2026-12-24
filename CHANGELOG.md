@@ -64,6 +64,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - For versions before 26.1, `mixin-validate`, `member-list`, `class-diff` and `access-validate` translate method names in a fraction of the time. Validating a mixin for a large class such as `ServerPlayer` could take several seconds.
 - `class-mappings` lists a class much faster on versions before 26.1. A page of a large class such as `Zombie` could take more than ten seconds.
 - `symbol-map` finds a member of a known class much faster on versions before 26.1. A single Mojang method could take several seconds.
+- When the Gradle cache holds several Fabric Loom mapping files for one Minecraft version, the first name lookup after a server start takes less time. Rows that the files repeat are indexed only once.
 
 ## [9.0.0] - 2026-12-19
 

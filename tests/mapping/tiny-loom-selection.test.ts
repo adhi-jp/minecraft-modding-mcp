@@ -219,6 +219,33 @@ test("loadTinyPairsFromLoom reports the file it actually merged as the mapping a
   }
 });
 
+test("loadTinyPairsFromLoom matches sequential registration of overlapping selected files", async () => {
+  const workspace = await makeWorkspace("tiny-loom-overlap-");
+  try {
+    const bodies = [
+      OFFICIAL_FIRST_TINY + "\n".repeat(64),
+      OFFICIAL_FIRST_TINY + "\n\tf\tI\tc\tfield_2\tOTHER",
+      OFFICIAL_FIRST_TINY.replace("XN", "Y_AXIS"),
+      OFFICIAL_FIRST_TINY,
+      "tiny\t2\t0\tofficial\tintermediary\nc\ta\tnet/minecraft/class_7833\n\tf\tLa;\tb\tfield_40713"
+    ];
+    const expected = new Map<PairKey, DirectionIndex>();
+    for (const [i, body] of bodies.entries()) {
+      await workspace.writeProjectTiny(`${i}.tiny`, body);
+      parseTinyMappingsInto(expected, body);
+    }
+    const result = await loadTinyPairsFromLoom(VERSION, workspace.projectPath, workspace.gradleUserHome);
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(result.pairs, expected);
+    assert.deepEqual(
+      [...result.pairs.get("obfuscated->yarn")!.exact.get("a.b")!],
+      [...expected.get("obfuscated->yarn")!.exact.get("a.b")!]
+    );
+  } finally {
+    await rm(workspace.root, { recursive: true, force: true });
+  }
+});
+
 test("loadTinyPairsFromLoom stops at the index-entry budget and warns instead of growing without bound", async () => {
   const workspace = await makeWorkspace("tiny-loom-budget-");
   const previous = process.env.MCP_LOOM_TINY_MAX_INDEX_ENTRIES;
