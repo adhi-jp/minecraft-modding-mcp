@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -112,6 +112,11 @@ function clampLimit(limit: number | undefined, fallback: number, max: number): n
     return fallback;
   }
   return Math.max(1, Math.min(max, Math.trunc(limit)));
+}
+
+function hasCachedJar(path: string): boolean {
+  // A failed cache unlink can leave a zero-byte file for the next transfer to replace.
+  return (statSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0;
 }
 
 function isVersionManifest(value: unknown): value is VersionManifest {
@@ -329,7 +334,7 @@ export class VersionService {
   private async resolveVersionJarInternal(normalizedVersion: string): Promise<ResolvedVersionJar> {
     const cachedIndex = await this.loadCacheIndex();
     const cachedEntry = cachedIndex.entries.find((entry) => entry.version === normalizedVersion);
-    if (cachedEntry && existsSync(cachedEntry.jarPath)) {
+    if (cachedEntry && hasCachedJar(cachedEntry.jarPath)) {
       return {
         version: normalizedVersion,
         jarPath: cachedEntry.jarPath,
@@ -392,7 +397,7 @@ export class VersionService {
     label: "client" | "server";
   }): Promise<string> {
     const destinationPath = defaultDownloadPath(this.config.cacheDir, opts.url);
-    if (existsSync(destinationPath)) {
+    if (hasCachedJar(destinationPath)) {
       return destinationPath;
     }
 

@@ -20,6 +20,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - The deprecated `manage-cache` now rejects a `jarPath` or `projectPath` that becomes empty after normalization, such as `/`. A cleanup with such a selector could otherwise delete unrelated entries.
 - NBT errors now identify the failing operation, node or byte offset in `error.fieldErrors` when available. JSON Pointers escape `/` and `~` in key names, including in a failed `nbt-patch` test.
 - When you add the first entry to an empty NBT list, `nbt-patch` now shows the exact operation that sets the element type. Previously it suggested reading the unchanged document again.
+- Cleaning up a decompiled source while another process was still decompiling the same JAR could leave an incomplete cache that hid classes from `mod-search`. Such a cache is now rebuilt.
+- An empty Minecraft client or server JAR in the cache is now downloaded again. Previously it could keep that version unusable.
 
 ### Performance
 

@@ -1,4 +1,4 @@
-import { access, constants, lstat, mkdir, open, readFile, rm } from "node:fs/promises";
+import { access, constants, lstat, mkdir, open, readFile, rm, type FileHandle } from "node:fs/promises";
 import { mkdirSync, rmSync, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join, relative, resolve, sep } from "node:path";
@@ -143,16 +143,6 @@ export async function deleteDecompiledFile(cacheDir: string, filePath: string): 
   await rm(filePath, { force: true });
 }
 
-async function markDecompileComplete(outputDir: string, profile: string): Promise<string> {
-  const marker = await open(completionMarkerPath(outputDir), "w");
-  try {
-    await marker.writeFile(profile, "utf8");
-    return markerIdentity(await marker.stat({ bigint: true }));
-  } finally {
-    await marker.close();
-  }
-}
-
 function clearOutputDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
@@ -277,8 +267,6 @@ async function prepareDecompiledFiles<T>(
       }
     }
 
-    clearOutputDir(outputDir);
-
     await assertVineflowerAvailable(options.vineflowerJarPath);
     await javaRunner.assertAvailable();
 
@@ -287,9 +275,9 @@ async function prepareDecompiledFiles<T>(
 
     for (const profile of VINEFLOWER_FLAG_PROFILES) {
       profilesAttempted.push(profile.label);
+      let marker: FileHandle | undefined;
       try {
         if (profilesAttempted.length > 1) {
-          clearOutputDir(outputDir);
           emitDecompileLog("decompile.retry", {
             binaryJarPath: normalizedBinaryJarPath,
             profile: profile.label,
@@ -297,6 +285,10 @@ async function prepareDecompiledFiles<T>(
           });
         }
 
+        clearOutputDir(outputDir);
+        // An empty marker is never a cache hit. If a deleter unlinks it
+        // during this run, writing through the handle cannot recreate it.
+        marker = await open(completionMarkerPath(outputDir), "wx");
         await runVineflower(
           options.vineflowerJarPath,
           normalizedBinaryJarPath,
@@ -321,7 +313,8 @@ async function prepareDecompiledFiles<T>(
 
         const javaFiles = await readFiles(outputDir, javaFileNames);
 
-        const completionIdentity = await markDecompileComplete(outputDir, profile.label);
+        await marker.writeFile(profile.label, "utf8");
+        const completionIdentity = markerIdentity(await marker.stat({ bigint: true }));
 
         emitDecompileLog("decompile.done", {
           durationMs: Math.round(performance.now() - startedAt),
@@ -341,6 +334,8 @@ async function prepareDecompiledFiles<T>(
           throw retryError;
         }
         lastDecompileError = retryError;
+      } finally {
+        await marker?.close();
       }
     }
 
