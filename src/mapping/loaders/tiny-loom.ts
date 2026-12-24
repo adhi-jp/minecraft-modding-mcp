@@ -14,7 +14,8 @@ import type { MappingLoaderResult } from "./types.js";
 export async function loadTinyPairsFromLoom(
   version: string,
   projectPath?: string,
-  gradleUserHome?: string
+  gradleUserHome?: string,
+  official?: DirectionIndex
 ): Promise<MappingLoaderResult> {
   const searchRoots = buildVersionSourceSearchRoots({
     projectPath: effectiveLoomSearchProjectPath(projectPath),
@@ -50,9 +51,7 @@ export async function loadTinyPairsFromLoom(
     };
   }
 
-  // Read headers only, then drop byte-identical copies and descriptor-namespace
-  // conflicts before any file body is loaded. See tiny-loom-selection.ts.
-  const selection = await selectTinyFiles(orderedPaths);
+  const selection = await selectTinyFiles(orderedPaths, official);
   const warnings: string[] = [];
   const merged = new Map<PairKey, DirectionIndex>();
   const maxIndexEntries = resolveTinyIndexEntryBudget();
@@ -66,7 +65,9 @@ export async function loadTinyPairsFromLoom(
     }
     try {
       const content = await readFile(candidate.path, "utf8");
-      const result = parseTinyMappingsInto(merged, content, { maxIndexEntries, seenRows });
+      const result = parseTinyMappingsInto(merged, content, {
+        maxIndexEntries, seenRows, omitNamed: candidate.mojangNamed
+      });
       if (result.parsed) {
         mergedPaths.push(candidate.path);
       }
@@ -90,6 +91,7 @@ export async function loadTinyPairsFromLoom(
   return {
     pairs: merged,
     warnings,
+    mojangNamed: selection.mojangNamed,
     // The richest merged file, not merely the alphabetically first discovered one.
     mappingArtifact: mergedPaths[0] ?? orderedPaths[0]!
   };

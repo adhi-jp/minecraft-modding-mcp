@@ -18,17 +18,13 @@ import {
 import { ensurePairIndex } from "./normalize.js";
 
 function normalizeTinyNamespace(namespace: string): SourceMapping | undefined {
-  const normalized = namespace.trim().toLowerCase();
-  if (normalized === "obfuscated" || normalized === "official") {
+  if (namespace === "obfuscated" || namespace === "official") {
     return "obfuscated";
   }
-  if (normalized === "mojang") {
-    return "mojang";
+  if (namespace === "mojang" || namespace === "intermediary" || namespace === "yarn") {
+    return namespace;
   }
-  if (normalized === "intermediary") {
-    return "intermediary";
-  }
-  if (normalized === "named" || normalized === "yarn") {
+  if (namespace === "named") {
     return "yarn";
   }
   return undefined;
@@ -45,8 +41,9 @@ function normalizeTinyNamespace(namespace: string): SourceMapping | undefined {
  * descriptors. Callers that merge several files into one index must compare this
  * value — see `src/mapping/loaders/tiny-loom-selection.ts`.
  */
-type TinyHeader = {
+export type TinyHeader = {
   descriptorNamespace: SourceMapping | string;
+  namedColumn?: number;
   /** Recognized namespaces paired with their data-column offset, in file order. */
   columns: Array<{ mapping: SourceMapping; columnIndex: number }>;
   /** Distinct recognized namespaces, in file order. */
@@ -57,18 +54,18 @@ type TinyHeader = {
  * Parse only the header line of a tiny v2 file. Returns `undefined` when the line
  * is not a tiny v2 header or declares fewer than two namespaces this server knows,
  * which is exactly when {@link parseTinyMappingsInto} would contribute nothing.
- * Lets callers classify a file without reading its body.
+ * A Loom caller can drop a Mojang `named` column after sampling class rows.
  */
-export function parseTinyHeader(headerLine: string): TinyHeader | undefined {
+export function parseTinyHeader(headerLine: string, omitNamed = false): TinyHeader | undefined {
   const header = headerLine.split("\t");
   if (header.length < 5 || header[0] !== "tiny" || header[1] !== "2") {
     return undefined;
   }
 
-  const columns = header
-    .slice(3)
+  const tokens = header.slice(3).map(token => token.trim().toLowerCase());
+  const columns = tokens
     .map((namespace, index) => ({
-      mapping: normalizeTinyNamespace(namespace),
+      mapping: omitNamed && namespace === "named" ? undefined : normalizeTinyNamespace(namespace),
       columnIndex: index + 1
     }))
     .filter(
@@ -85,9 +82,12 @@ export function parseTinyHeader(headerLine: string): TinyHeader | undefined {
     }
   }
 
-  const rawDescriptorNamespace = header[3]!.trim().toLowerCase();
+  const rawDescriptorNamespace = tokens[0]!;
   return {
-    descriptorNamespace: normalizeTinyNamespace(rawDescriptorNamespace) ?? rawDescriptorNamespace,
+    descriptorNamespace: omitNamed && rawDescriptorNamespace === "named"
+      ? "mojang"
+      : normalizeTinyNamespace(rawDescriptorNamespace) ?? rawDescriptorNamespace,
+    namedColumn: tokens.indexOf("named") + 1 || undefined,
     columns,
     namespaces
   };
@@ -168,6 +168,8 @@ function repeatedRow(
 }
 
 type TinyParseOptions = {
+  /** A layered Loom column that repeats Mojang names cannot supply Yarn. */
+  omitNamed?: boolean;
   /**
    * Stop parsing once the target holds this many index slots (see
    * {@link countIndexEntries}). Guards a single unbounded accumulator against
@@ -218,7 +220,7 @@ export function parseTinyMappingsInto(
     return { parsed: false, truncated: false, indexEntries: countIndexEntries(target) };
   }
 
-  const header = parseTinyHeader(lines[headerIndex]!);
+  const header = parseTinyHeader(lines[headerIndex]!, options?.omitNamed);
   if (!header) {
     return { parsed: false, truncated: false, indexEntries: countIndexEntries(target) };
   }

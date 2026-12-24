@@ -953,12 +953,19 @@ for (const metadataFailure of [
 
       const failed = await findFromObfuscated(service, root, "yarn");
       assert.equal(failed.candidates.length, 0);
-      assert.deepEqual(graphCacheKeysFor(service, MAVEN_VERSION), []);
+      assert.equal(graphCacheKeysFor(service, MAVEN_VERSION).length, 1);
+      const partial = await service["loadGraph"](MAVEN_VERSION, "loom-first", "full", root);
+      assert.ok(partial.pairs.has("obfuscated->intermediary"));
+      assert.equal(partial.pairs.has("intermediary->yarn"), false);
+      assert.equal(calls.filter(url => url === urls.metadata).length, 1);
 
       metadataAvailable = true;
       const recovered = await findFromObfuscated(service, root, "yarn");
       assert.equal(recovered.candidates[0]?.symbol, "yarn.pkg.NamedClass");
       assert.equal(graphCacheKeysFor(service, MAVEN_VERSION).length, 1);
+      assert.equal(await service["loadGraph"](MAVEN_VERSION, "loom-first", "full", root), partial);
+      assert.ok(partial.pairs.has("intermediary->yarn"));
+      assert.equal(calls.filter(url => url === urls.metadata).length, 2);
 
       const callsAfterRecovery = calls.length;
       const cached = await findFromObfuscated(service, root, "yarn", "a.b.D");
@@ -1121,7 +1128,7 @@ const mavenCacheRows: MavenCacheRow[] = [
   },
   {
     label: "the yarn jar answers 503 and no repository serves yarn",
-    cached: false,
+    cached: true,
     sourceRepos: [REPO_A],
     route: (jars) =>
       withOverrides(
@@ -1158,7 +1165,7 @@ const mavenCacheRows: MavenCacheRow[] = [
   },
   {
     label: "the yarn jar request throws a network error",
-    cached: false,
+    cached: true,
     sourceRepos: [REPO_A],
     route: (jars) =>
       withOverrides(

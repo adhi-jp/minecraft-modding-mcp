@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
 
 import { buildSuggestedCall } from "./build-suggested-call.js";
+import { forgetWithinCall, shareWithinCall } from "./call-scope.js";
 import { assertVersionPathSegment } from "./path-resolver.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "./page-cursor.js";
@@ -51,6 +52,7 @@ import {
   collectExactRecordIndex,
   collectTargetRecords,
   effectiveLoomSearchProjectPath,
+  graphModeForMappings,
   inferAmbiguityReasons,
   invalidInputError,
   isExactAtEveryHop,
@@ -69,13 +71,12 @@ import {
   pathToTransformChain,
   pathUsesSource,
   projectLookupCandidateDescriptor,
-  requiresOnlyObfuscatedMojangGraph,
   toLookupCandidate,
   toResolutionCandidate
 } from "./mapping/lookup.js";
 import { loadMojangPairs } from "./mapping/loaders/mojang.js";
 import { loadTinyPairsFromLoom } from "./mapping/loaders/tiny-loom.js";
-import { fetchYarnCoordinates, loadTinyPairsFromMaven } from "./mapping/loaders/tiny-maven.js";
+import { fetchYarnCoordinates, loadTinyPairsFromMaven, parseTinyFromJar } from "./mapping/loaders/tiny-maven.js";
 import type {
   MappingLoaderDeps,
   MappingLoaderResult,
@@ -168,7 +169,7 @@ type MemberHierarchy = {
 
 type CachedGraph = {
   graph: LoadedGraph;
-  /** Retained heap estimated once, when the graph was built. */
+  /** Retained heap estimated whenever the graph gains pairs. */
   estimatedBytes: number;
 };
 
@@ -190,10 +191,11 @@ function estimateGraphRetainedBytes(graph: LoadedGraph): number {
 
 
 /** Tiny files leave out most classes and members that Minecraft ships without obfuscation. */
-function completeTinyPairs(graph: LoadedGraph, tiny: Map<PairKey, DirectionIndex>): void {
+function completeTinyPairs(graph: LoadedGraph): void {
   const obfuscated = graph.pairs.get("mojang->obfuscated")?.index;
-  const mojang = graph.pairs.get("obfuscated->mojang")?.index;
-  if (!obfuscated || !mojang) return;
+  const client = graph.pairs.get("obfuscated->mojang");
+  if (!obfuscated || client?.source !== "mojang-client-mappings") return;
+  const mojang = client.index;
 
   const sameName = (left: MappingSymbolRecord, right: MappingSymbolRecord) =>
     left.owner === right.owner && left.name === right.name;
@@ -218,7 +220,7 @@ function completeTinyPairs(graph: LoadedGraph, tiny: Map<PairKey, DirectionIndex
     const keeping: SourceMapping[] = ["obfuscated", "mojang"];
     for (const next of ["intermediary", "yarn"] as const) {
       const renamed = keeping.some((known) => {
-        const index = tiny.get(pairKey(known, next));
+        const index = graph.pairs.get(pairKey(known, next))?.index;
         return index && rows(index, record).some((target) => !sameName(target, record));
       });
       if (!renamed) keeping.push(next);
@@ -230,11 +232,52 @@ function completeTinyPairs(graph: LoadedGraph, tiny: Map<PairKey, DirectionIndex
     const ofOwner = first.owner ? namespacesKeeping(createClassSymbolRecord(first.owner)) : undefined;
     const keeping = namespacesKeeping(first).filter((namespace) => !ofOwner || ofOwner.includes(namespace));
     for (const from of keeping) for (const to of keeping) {
-      const index = tiny.get(pairKey(from, to));
-      if (!index || rows(index, first).length) continue;
-      for (const record of records) addLookupEntries(index, record, record);
+      const pair = graph.pairs.get(pairKey(from, to));
+      if (!pair || pair.source === "mojang-client-mappings" || rows(pair.index, first).length) continue;
+      for (const record of records) addLookupEntries(pair.index, record, record);
     }
   }
+}
+
+function refreshGraph(graph: LoadedGraph): void {
+  graph.adjacency = buildAdjacency(graph.pairs);
+  graph.recordsByTarget = buildTargetRecordIndex(graph.pairs);
+  graph.pathCache.clear();
+  graph.exactRecordIndex.clear();
+  graph.classProjectionCache.clear();
+}
+
+function suppliesYarn(pairs: Map<PairKey, DirectionIndex>): boolean {
+  return [...pairs.keys()].some(key => key.endsWith("->yarn"));
+}
+
+function tinyFallbackWarning(version: string, source: "maven" | "loom-cache"): string {
+  const label = source === "maven" ? "Maven" : "Loom cache";
+  return `Used ${label} tiny mappings for "${version}" after an earlier source lookup returned no data.`;
+}
+
+function missingYarnWarning(graph: LoadedGraph): string | undefined {
+  if (graph.recordsByTarget.has("yarn")) return undefined;
+  if (graph.mojangNamed) {
+    return `The local Loom cache for Minecraft ${graph.version} holds Mojang names. Yarn could not be loaded.`;
+  }
+  if (graph.recordsByTarget.has("intermediary")) return `Yarn could not be loaded for Minecraft ${graph.version}.`;
+  return undefined;
+}
+
+function missingPathWarning(graph: LoadedGraph, source: SourceMapping, target: SourceMapping): string {
+  const warning = source === "yarn" || target === "yarn" ? missingYarnWarning(graph) : undefined;
+  return warning ?? `No mapping path is available for ${source} -> ${target} on version "${graph.version}".`;
+}
+
+function lookupWarnings(graph: LoadedGraph, source: SourceMapping, target?: SourceMapping): string[] {
+  const warnings = [...graph.warnings];
+  if (source === "yarn" || target === "yarn") {
+    if (graph.yarnWarnings) warnings.push(...graph.yarnWarnings);
+    const missing = missingYarnWarning(graph);
+    if (missing) warnings.push(missing);
+  }
+  return warnings;
 }
 
 function requestedNamespacePath(graph: LoadedGraph, source: SourceMapping, target: SourceMapping) {
@@ -394,7 +437,7 @@ export class MappingService {
     const graph = await this.loadGraph(
       version,
       priority,
-      requiresOnlyObfuscatedMojangGraph(sourceMapping, targetMapping) ? "obfuscated-mojang-only" : "full",
+      graphModeForMappings(sourceMapping, targetMapping),
       input.projectPath,
       input.gradleUserHome
     );
@@ -415,12 +458,12 @@ export class MappingService {
           // path is missing, so the loader's own warnings lead the no-path sentence
           // instead of being replaced by it.
           ...graph.warnings,
-          `No mapping path is available for ${sourceMapping} -> ${targetMapping} on version "${version}".`
+          missingPathWarning(graph, sourceMapping, targetMapping)
         ]
       };
     }
 
-    const warnings = [...graph.warnings];
+    const warnings = lookupWarnings(graph, sourceMapping, targetMapping);
     const { matches, open } = this.qualifiedCandidates(graph, path, queryRecord, Boolean(readHierarchy));
     let rawCandidates = matches;
     const inherited = readHierarchy && queryRecord.kind !== "class" && (open || !matches.length)
@@ -576,7 +619,7 @@ export class MappingService {
     const graph = await this.loadGraph(
       version,
       priority,
-      requiresOnlyObfuscatedMojangGraph(sourceMapping, targetMapping) ? "obfuscated-mojang-only" : "full",
+      graphModeForMappings(sourceMapping, targetMapping),
       input.projectPath,
       input.gradleUserHome
     );
@@ -584,7 +627,7 @@ export class MappingService {
     if (!path) {
       throw createError({
         code: ERROR_CODES.MAPPING_UNAVAILABLE,
-        message: `No mapping path is available for ${sourceMapping} -> ${targetMapping} on version "${version}".`,
+        message: missingPathWarning(graph, sourceMapping, targetMapping),
         details: {
           version,
           sourceMapping,
@@ -604,7 +647,7 @@ export class MappingService {
 
     return {
       transformChain,
-      warnings: [...graph.warnings],
+      warnings: lookupWarnings(graph, sourceMapping, targetMapping),
       provenance
     };
   }
@@ -615,7 +658,7 @@ export class MappingService {
     const { record } = normalizeQuerySymbol({ ...input, kind: "method" });
     const graph = await this.loadGraph(
       input.version.trim(), mappingPriorityFromInput(this.config.mappingSourcePriority, input.sourcePriority),
-      requiresOnlyObfuscatedMojangGraph(sourceMapping, targetMapping) ? "obfuscated-mojang-only" : "full",
+      graphModeForMappings(sourceMapping, targetMapping),
       input.projectPath, input.gradleUserHome
     );
     const path = requestedNamespacePath(graph, sourceMapping, targetMapping);
@@ -757,7 +800,7 @@ export class MappingService {
     const graph = await this.loadGraph(
       version,
       priority,
-      requiresOnlyObfuscatedMojangGraph(sourceMapping, targetMapping) ? "obfuscated-mojang-only" : "full",
+      graphModeForMappings(sourceMapping, targetMapping),
       input.projectPath,
       input.gradleUserHome
     );
@@ -779,7 +822,7 @@ export class MappingService {
           // path is missing, so the loader's own warnings lead the no-path sentence
           // instead of being replaced by it.
           ...graph.warnings,
-          `No mapping path is available for ${sourceMapping} -> ${targetMapping} on version "${version}".`
+          missingPathWarning(graph, sourceMapping, targetMapping)
         ]
       };
     }
@@ -787,7 +830,7 @@ export class MappingService {
     // Seeded from the graph so loader-level warnings (a truncated Loom index, a tiny
     // source that yielded nothing) reach the caller. ensureMappingAvailable,
     // getClassApiMatrix and checkSymbolExists already do this.
-    const warnings = [...graph.warnings];
+    const warnings = lookupWarnings(graph, sourceMapping, targetMapping);
     let hasHierarchy = Boolean(readHierarchy);
     const qualified = this.methodMatches(graph, path, queryRecord, "none", hasHierarchy);
     let declared: MappingLookupCandidate[] | undefined;
@@ -966,9 +1009,9 @@ export class MappingService {
     }
 
     const priority = mappingPriorityFromInput(this.config.mappingSourcePriority, input.sourcePriority);
-    const graph = await this.loadGraph(version, priority, "full", undefined, input.gradleUserHome);
+    const graph = await this.loadGraph(version, priority, "with-yarn", undefined, input.gradleUserHome);
     if (graph.mojangFailure && classNameMapping === "mojang") throw graph.mojangFailure;
-    const warnings = [...graph.warnings];
+    const warnings = lookupWarnings(graph, classNameMapping, "yarn");
     const unobfuscatedRuntime = graph.unobfuscatedRuntime === true;
     const includeKinds = normalizeIncludedKinds(input.includeKinds);
     const classByMapping: Partial<Record<SourceMapping, MappingSymbolRecord>> = {
@@ -1274,14 +1317,15 @@ export class MappingService {
     const graph = await this.loadGraph(
       version,
       priority,
-      sourceMapping === "mojang" && runtimeMapping === "obfuscated" ? "obfuscated-mojang-only" : "full",
+      sourceMapping === "yarn" || runtimeMapping === "yarn" ? "with-yarn" :
+        sourceMapping === "mojang" && runtimeMapping === "obfuscated" ? "obfuscated-mojang-only" : "full",
       input.projectPath,
       input.gradleUserHome
     );
     if (graph.unobfuscatedRuntime) {
       mappingContext.unobfuscatedRuntime = true;
     }
-    const warnings = [...graph.warnings];
+    const warnings = lookupWarnings(graph, sourceMapping, runtimeMapping);
     const records = collectTargetRecords(graph, sourceMapping);
     if (records.length === 0) {
       return {
@@ -1301,7 +1345,14 @@ export class MappingService {
       matched: MappingSymbolRecord[],
       status: SymbolResolutionStatus
     ): SymbolExistenceOutput => {
-      const candidates = matched.map((record) => toResolutionCandidate(toLookupCandidate(record)));
+      const candidates = matched.map((record) => {
+        // An official-first Tiny file stores even intermediary methods with obfuscated descriptors.
+        if (sourceMapping === "intermediary" && record.descriptor) {
+          const descriptor = this.descriptorBetween(graph, "obfuscated", sourceMapping, record.descriptor);
+          record = createMethodSymbolRecord(record.owner!, record.name, descriptor);
+        }
+        return toResolutionCandidate(toLookupCandidate(record));
+      });
       const limitedCandidates = limitResolutionCandidates(candidates, input.maxCandidates);
       if (status === "ambiguous" && limitedCandidates.candidatesTruncated) {
         warnings.push(
@@ -2025,7 +2076,7 @@ export class MappingService {
       graph = await this.loadGraph(
         input.version,
         priority,
-        needsTinyMappings ? "full" : "obfuscated-mojang-only",
+        graphModeForMappings(input.requestedMapping),
         input.projectPath,
         input.gradleUserHome
       );
@@ -2041,19 +2092,15 @@ export class MappingService {
       };
     }
 
-    // Check for mojang-client-mappings pairs
-    let mojangAvailable = false;
-    let tinyAvailable = false;
-    for (const [, record] of graph.pairs) {
-      if (record.source === "mojang-client-mappings") mojangAvailable = true;
-      if (record.source === "loom-cache" || record.source === "maven") tinyAvailable = true;
-    }
+    const mojangAvailable = graph.pairs.get("obfuscated->mojang")?.source === "mojang-client-mappings";
+    const tinyAvailable = !needsTinyMappings || graph.recordsByTarget.has(input.requestedMapping);
 
     if (!mojangAvailable) {
       degradations.push("Mojang client mappings are not available for this version.");
     }
-    if (needsTinyMappings && !tinyAvailable) {
-      degradations.push("No intermediary/yarn tiny mappings were found for this version.");
+    if (!tinyAvailable) {
+      const warning = input.requestedMapping === "yarn" ? missingYarnWarning(graph) : undefined;
+      degradations.push(warning ?? `No ${input.requestedMapping} tiny mappings were found for this version.`);
     }
 
     // Check if member remap path exists (requestedMapping → obfuscated)
@@ -2063,14 +2110,14 @@ export class MappingService {
     } else {
       const path = namespacePath(graph, input.requestedMapping, "obfuscated");
       memberRemapAvailable = path != null && path.length > 1;
-      if (!memberRemapAvailable) {
+      if (tinyAvailable && !memberRemapAvailable) {
         degradations.push(`No mapping path from ${input.requestedMapping} to obfuscated; member remap will fail.`);
       }
     }
 
     return {
       mojangMappingsAvailable: mojangAvailable,
-      tinyMappingsAvailable: needsTinyMappings ? tinyAvailable : true,
+      tinyMappingsAvailable: tinyAvailable,
       memberRemapAvailable,
       degradations
     };
@@ -2079,53 +2126,102 @@ export class MappingService {
   private async loadGraph(
     version: string,
     priority: MappingSourcePriority,
-    mode: GraphLoadMode,
+    request: GraphLoadMode | "with-yarn",
     projectPath?: string,
     gradleUserHome?: string
   ): Promise<LoadedGraph> {
     assertVersionPathSegment(version);
+    // Yarn demand changes the work to do on the graph, never the cache key.
+    const mode = request === "with-yarn" ? "full" : request;
     // Only full graphs read project or Gradle caches. Mojang's client
     // mappings are version-wide, including while a graph is being built.
     const effectiveProjectPath = mode === "full" ? effectiveLoomSearchProjectPath(projectPath) : undefined;
     const effectiveGradleUserHome = mode === "full" ? resolveGradleUserHomePath(gradleUserHome) : undefined;
     const cacheKey = `${version}|${priority}|${mode}|${effectiveProjectPath ?? ""}|${effectiveGradleUserHome ?? ""}`;
-    const cached = this.graphCache.get(cacheKey);
-    if (cached) {
-      this.graphCache.delete(cacheKey);
-      this.graphCache.set(cacheKey, cached);
-      return cached.graph;
-    }
-
-    const existingLock = this.buildLocks.get(cacheKey);
-    if (existingLock) {
-      return existingLock;
-    }
-
-    // The lock is registered before the turn is awaited, so a caller for the
-    // same key joins this build instead of queueing a second one.
-    const buildPromise = this.buildGraphInTurn(version, priority, mode, effectiveProjectPath, effectiveGradleUserHome);
-    this.buildLocks.set(cacheKey, buildPromise);
-    try {
-      const built = await buildPromise;
-      // A graph built around a transient source failure serves this call and
-      // its joined callers only; the next lookup builds it again.
-      if (!built.transient) {
-        this.graphCache.set(cacheKey, { graph: built, estimatedBytes: estimateGraphRetainedBytes(built) });
-        this.trimGraphCache(cacheKey);
+    const workKey = `mapping-graph\0${cacheKey}`;
+    const { graph, cached } = await shareWithinCall(workKey, async () => {
+      const entry = this.graphCache.get(cacheKey);
+      if (entry) {
+        this.graphCache.delete(cacheKey);
+        this.graphCache.set(cacheKey, entry);
+        return { graph: entry.graph, cached: true };
       }
-      return built;
-    } finally {
-      this.buildLocks.delete(cacheKey);
+      let building = this.buildLocks.get(cacheKey);
+      if (!building) {
+        building = this.inGraphBuildTurn(() =>
+          this.buildGraph(version, priority, mode, effectiveProjectPath, effectiveGradleUserHome)
+        ).then(built => {
+          if (!built.transient) {
+            this.graphCache.set(cacheKey, { graph: built, estimatedBytes: estimateGraphRetainedBytes(built) });
+            this.trimGraphCache(cacheKey);
+          }
+          return built;
+        }).finally(() => this.buildLocks.delete(cacheKey));
+        this.buildLocks.set(cacheKey, building);
+      }
+      return { graph: await building, cached: false };
+    });
+
+    const supplement = graph.yarnSupplement;
+    // Remember a cold Maven failure even if the first item only needed intermediary.
+    // Healthy graphs stay subject to the service's eviction and release policy.
+    if (!graph.transient && (cached || !supplement?.retryMaven)) forgetWithinCall(workKey);
+    if (request === "with-yarn" && supplement) {
+      await shareWithinCall(supplement, async () => {
+        const sources: Array<"loom-cache" | "maven"> = [];
+        if (supplement.next) sources.push(supplement.next);
+        if (cached && supplement.retryMaven) sources.push("maven");
+        if (sources.length) {
+          supplement.pending ??= this.supplementYarn(graph, cacheKey, sources, effectiveProjectPath, effectiveGradleUserHome)
+            .finally(() => { supplement.pending = undefined; });
+        }
+        await supplement.pending;
+      });
     }
+    return graph;
   }
 
-  private async buildGraphInTurn(
-    version: string,
-    priority: MappingSourcePriority,
-    mode: GraphLoadMode,
+  private async supplementYarn(
+    graph: LoadedGraph,
+    cacheKey: string,
+    sources: Array<"loom-cache" | "maven">,
     projectPath?: string,
     gradleUserHome?: string
-  ): Promise<LoadedGraph> {
+  ): Promise<void> {
+    const supplement = graph.yarnSupplement!;
+    for (const source of sources) {
+      const maven = source === "maven" ? await this.loadTinyPairsFromMaven(graph.version, graph) : undefined;
+      await this.inGraphBuildTurn(async () => {
+        if (graph.yarnSupplement !== supplement) return;
+        const loaded = maven ?? await this.loadTinyPairsFromLoom(
+          graph.version, projectPath, gradleUserHome, graph.pairs.get("obfuscated->mojang")?.index
+        );
+        supplement.next = undefined;
+        if (loaded.mojangNamed) graph.mojangNamed = true;
+        if (source === "maven") supplement.retryMaven = loaded.yarnTransient;
+        if (!suppliesYarn(loaded.pairs)) return;
+
+        this.mergePairs(graph.pairs, loaded.pairs, source, loaded.mappingArtifact);
+        if (source === "maven") {
+          graph.warnings = graph.warnings.filter(warning => warning !== tinyFallbackWarning(graph.version, "loom-cache"));
+        }
+        graph.yarnWarnings = loaded.warnings;
+        completeTinyPairs(graph);
+        refreshGraph(graph);
+        graph.yarnSupplement = undefined;
+        const cached = this.graphCache.get(cacheKey);
+        if (cached?.graph === graph) {
+          this.clearVersionResolutions(graph.version);
+          cached.estimatedBytes = estimateGraphRetainedBytes(graph);
+          this.trimGraphCache(cacheKey);
+        }
+      });
+      if (graph.yarnSupplement !== supplement) return;
+    }
+    if (!supplement.retryMaven) graph.yarnSupplement = undefined;
+  }
+
+  private async inGraphBuildTurn<T>(build: () => Promise<T>): Promise<T> {
     const previousBuild = this.graphBuildTurn;
     let giveTurnBack!: () => void;
     this.graphBuildTurn = new Promise<void>((resolve) => {
@@ -2133,7 +2229,7 @@ export class MappingService {
     });
     await previousBuild;
     try {
-      return await this.buildGraph(version, priority, mode, projectPath, gradleUserHome);
+      return await build();
     } finally {
       giveTurnBack();
     }
@@ -2196,11 +2292,15 @@ export class MappingService {
       // source answers for leaves the graph cacheable.
       let attemptedTinyTransient = false;
       const deferredTinyWarnings: string[] = [];
-      for (const source of mappingSourceOrder(priority)) {
+      const sources = mappingSourceOrder(priority);
+      let retryMaven = false;
+      for (const [position, source] of sources.entries()) {
         const tinyLoad =
           source === "loom-cache"
-            ? await this.loadTinyPairsFromLoom(version, projectPath, gradleUserHome)
+            ? await this.loadTinyPairsFromLoom(version, projectPath, gradleUserHome, graph.pairs.get("obfuscated->mojang")?.index)
             : await this.loadTinyPairsFromMaven(version);
+        if (tinyLoad.mojangNamed) graph.mojangNamed = true;
+        if (tinyLoad.yarnTransient) retryMaven = true;
         if (tinyLoad.pairs.size === 0) {
           deferredTinyWarnings.push(...tinyLoad.warnings);
           if (tinyLoad.transient) {
@@ -2213,13 +2313,15 @@ export class MappingService {
         if (tinyLoad.transient) {
           graph.transient = true;
         }
-        completeTinyPairs(graph, tinyLoad.pairs);
         this.mergePairs(graph.pairs, tinyLoad.pairs, source, tinyLoad.mappingArtifact);
+        completeTinyPairs(graph);
+        if (!suppliesYarn(tinyLoad.pairs)) {
+          const next = sources[position + 1];
+          if (next || retryMaven) graph.yarnSupplement = { next, retryMaven };
+        }
         graph.warnings.push(...tinyLoad.warnings);
         if (deferredTinyWarnings.length > 0) {
-          graph.warnings.push(
-            `Used ${source === "maven" ? "Maven" : "Loom cache"} tiny mappings for "${version}" after an earlier source lookup returned no data.`
-          );
+          graph.warnings.push(tinyFallbackWarning(version, source));
         }
         break;
       }
@@ -2234,9 +2336,7 @@ export class MappingService {
       }
     }
 
-    graph.adjacency = buildAdjacency(graph.pairs);
-    graph.recordsByTarget = buildTargetRecordIndex(graph.pairs);
-
+    refreshGraph(graph);
     return graph;
   }
 
@@ -2270,13 +2370,20 @@ export class MappingService {
   private async loadTinyPairsFromLoom(
     version: string,
     projectPath?: string,
-    gradleUserHome?: string
+    gradleUserHome?: string,
+    official?: DirectionIndex
   ): Promise<MappingLoaderResult> {
-    return loadTinyPairsFromLoom(version, projectPath, gradleUserHome);
+    return loadTinyPairsFromLoom(version, projectPath, gradleUserHome, official);
   }
 
-  private async loadTinyPairsFromMaven(version: string): Promise<MappingLoaderResult> {
-    return loadTinyPairsFromMaven(this.loaderDeps(), version);
+  private async loadTinyPairsFromMaven(version: string, supplementFor?: LoadedGraph): Promise<MappingLoaderResult> {
+    // Cold builds already hold the turn. Supplements only take it to parse a downloaded jar.
+    return loadTinyPairsFromMaven(
+      this.loaderDeps(),
+      version,
+      supplementFor?.pairs.has("obfuscated->intermediary"),
+      supplementFor ? path => this.inGraphBuildTurn(() => parseTinyFromJar(path)) : undefined
+    );
   }
 
   private loaderDeps(): MappingLoaderDeps {
@@ -2326,7 +2433,11 @@ export class MappingService {
         this.graphCache.delete(key);
       }
     }
-    const resolutionPrefix = `${normalizedVersion}\0`;
+    this.clearVersionResolutions(normalizedVersion);
+  }
+
+  private clearVersionResolutions(version: string): void {
+    const resolutionPrefix = `${version}\0`;
     for (const key of this.resolutionCache.keys()) {
       if (key.startsWith(resolutionPrefix)) {
         this.resolutionCache.delete(key);

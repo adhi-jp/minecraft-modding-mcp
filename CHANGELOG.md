@@ -64,6 +64,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - A `dependency` target now also takes its version from the project's `build.gradle` or `build.gradle.kts`, for example from `"dev.example:lib:${project.lib_version}"`. Previously a version kept under another property name failed with `ERR_DEPENDENCY_VERSION_UNRESOLVED`. If the build scripts disagree or compute the version, the lookup does not guess.
 - `access-validate` and `project-validate` now check an access widener against a complete Minecraft JAR of the requested version. Previously a project's own build output, or a JAR with only the client or only the common classes, could make correct entries look invalid. Without a suitable JAR in the workspace, a Fabric widener is checked against the official client.
 - `access-validate` no longer checks an access transformer against a Forge or NeoForge JAR of another Minecraft version. It now names the JAR it found and the version that JAR is for.
+- In projects that use Mojang names, the server took the Mojang names in the local Loom cache for Yarn names. For that Minecraft version, `mixin-validate`, `symbol-check` and `symbol-map` then reported correct Yarn names as missing, and `class-diff` in Yarn names could list every member as removed and added. The server now recognizes such files and loads Yarn from Maven.
 
 ### Performance
 

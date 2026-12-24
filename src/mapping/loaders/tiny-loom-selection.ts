@@ -1,16 +1,16 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import v8 from "node:v8";
 
 import type { SourceMapping } from "../../types.js";
-import type { PairKey } from "../internal-types.js";
+import type { DirectionIndex, PairKey } from "../internal-types.js";
 import { pairKey } from "../parsers/normalize.js";
-import { parseTinyHeader } from "../parsers/tiny.js";
+import { parseTinyHeader, type TinyHeader } from "../parsers/tiny.js";
 
-/** Upper bound on the bytes read while sniffing a file's header line. */
 const HEADER_PROBE_BYTES = 64 * 1024;
+const CLASS_SAMPLE_SIZE = 32;
 
 /**
  * Conservative bytes per slot based on Minecraft 1.21.10 Loom mappings
@@ -56,6 +56,7 @@ export function resolveTinyIndexEntryBudget(
 type TinyFileCandidate = {
   path: string;
   bytes: number;
+  mojangNamed: boolean;
   /**
    * Normalized first namespace column: the coordinates every descriptor in the file
    * uses. `official` and `obfuscated` normalize to the same value.
@@ -65,6 +66,7 @@ type TinyFileCandidate = {
 };
 
 type TinySelection = {
+  mojangNamed: boolean;
   /** Files to merge, in the order they should be merged. */
   selected: TinyFileCandidate[];
   /** Files whose bytes duplicate an already-selected file exactly. */
@@ -78,39 +80,94 @@ type TinySelection = {
   unsupported: string[];
 };
 
-/**
- * Read just the first line of a tiny file and derive its namespace layout.
- * Returns `undefined` for anything {@link parseTinyHeader} rejects, so the body
- * of an unusable file is never read.
- */
-export async function readTinyFileCandidate(path: string): Promise<TinyFileCandidate | undefined> {
-  let handle;
+/** Read the header and class rows in chunks. Most rows are members and need no parsing. */
+async function* probeLines(path: string): AsyncGenerator<string> {
+  let pending = "";
+  let header = true;
+  for await (const chunk of createReadStream(path, { highWaterMark: HEADER_PROBE_BYTES, encoding: "utf8" })) {
+    const text = pending + chunk;
+    let start = 0;
+    for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n", start)) {
+      if (header || text.startsWith("c\t", start)) yield text.slice(start, end).trimEnd();
+      header = false;
+      start = end + 1;
+    }
+    if (header && Buffer.byteLength(text) >= HEADER_PROBE_BYTES) return;
+    pending = text.slice(start);
+  }
+  if (header || pending.startsWith("c\t")) yield pending.trimEnd();
+}
+
+function officialClassName(index: DirectionIndex | undefined, obfuscated: string): string | undefined {
+  if (!index || !obfuscated) return undefined;
+  for (const key of index.exact.get(obfuscated) ?? []) {
+    const record = index.records.get(key);
+    if (record?.kind === "class") return record.symbol;
+  }
+  return undefined;
+}
+
+async function namedIsMojang(
+  lines: AsyncGenerator<string>,
+  header: TinyHeader,
+  official?: DirectionIndex
+): Promise<boolean> {
+  const named = header.namedColumn;
+  if (!named) return false;
+  const obfuscated = header.columns.find(c => c.mapping === "obfuscated")?.columnIndex;
+  const mojang = header.columns.find(c => c.mapping === "mojang")?.columnIndex;
+  let matches = 0;
+  let compared = 0;
+  while (compared < CLASS_SAMPLE_SIZE) {
+    const line = await lines.next();
+    if (line.done) break;
+    const row = line.value.split("\t");
+    const nameAt = (column: number | undefined) =>
+      column === undefined ? undefined : row[column]?.trim().replaceAll("/", ".");
+    const name = nameAt(named);
+    if (!name) continue;
+    const original = nameAt(obfuscated);
+    const expected = nameAt(mojang) || officialClassName(official, original ?? "");
+    if (expected) {
+      // Unchanged classes also occur in Yarn. A layered project can override
+      // individual names, so let the other renamed classes outvote them.
+      if (expected === original) continue;
+      compared++;
+      if (name === expected) matches++;
+    } else if (!compared) {
+      if (name === "net.minecraft.client.Minecraft" || name === "net.minecraft.server.level.ServerLevel") return true;
+      if (name === "net.minecraft.client.MinecraftClient" || name === "net.minecraft.server.world.ServerWorld") return false;
+    }
+  }
+  return compared > 0 && matches * 3 >= compared * 2;
+}
+
+/** Stop at the header unless Loom's project-specific `named` column needs a sample. */
+export async function readTinyFileCandidate(path: string, official?: DirectionIndex): Promise<TinyFileCandidate | undefined> {
+  const lines = probeLines(path);
   try {
     const info = await stat(path);
     if (!info.isFile() || info.size === 0) {
       return undefined;
     }
-    handle = await open(path, "r");
-    const buffer = Buffer.allocUnsafe(Math.min(HEADER_PROBE_BYTES, info.size));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    const chunk = buffer.subarray(0, bytesRead).toString("utf8");
-    const newlineIndex = chunk.search(/\r?\n/);
-    // A file whose first line does not fit the probe cannot be a tiny header.
-    const headerLine = newlineIndex >= 0 ? chunk.slice(0, newlineIndex) : bytesRead < HEADER_PROBE_BYTES ? chunk : "";
+    const headerLine = (await lines.next()).value ?? "";
     const header = parseTinyHeader(headerLine);
     if (!header) {
       return undefined;
     }
+    const mojangNamed = await namedIsMojang(lines, header, official);
+    const layout = mojangNamed ? parseTinyHeader(headerLine, true) : header;
     return {
       path,
       bytes: info.size,
-      descriptorNamespace: header.descriptorNamespace,
-      namespaces: header.namespaces
+      mojangNamed,
+      descriptorNamespace: layout?.descriptorNamespace ?? header.descriptorNamespace,
+      namespaces: layout?.namespaces ?? []
     };
   } catch {
     return undefined;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await lines.return(undefined);
   }
 }
 
@@ -189,13 +246,15 @@ export function compareCandidates(left: TinyFileCandidate, right: TinyFileCandid
  *    file — a standalone yarn tiny, a cache in another Gradle root — is never
  *    mistaken for a rendering of data already loaded.
  */
-export async function selectTinyFiles(paths: string[]): Promise<TinySelection> {
+export async function selectTinyFiles(paths: string[], official?: DirectionIndex): Promise<TinySelection> {
   const candidates: TinyFileCandidate[] = [];
   const unsupported: string[] = [];
+  let mojangNamed = false;
   for (const path of paths) {
-    const candidate = await readTinyFileCandidate(path);
+    const candidate = await readTinyFileCandidate(path, official);
     if (candidate) {
-      candidates.push(candidate);
+      mojangNamed ||= candidate.mojangNamed;
+      if (candidate.namespaces.length) candidates.push(candidate);
     } else {
       unsupported.push(path);
     }
@@ -270,5 +329,5 @@ export async function selectTinyFiles(paths: string[]): Promise<TinySelection> {
     selected.push(candidate);
   }
 
-  return { selected, duplicateOf, descriptorConflicts, unsupported };
+  return { selected, duplicateOf, descriptorConflicts, unsupported, mojangNamed };
 }

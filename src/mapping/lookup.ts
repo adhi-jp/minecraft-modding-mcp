@@ -5,6 +5,7 @@ import type {
   CandidateAccumulator,
   DirectionIndex,
   ExactRecordIndex,
+  GraphLoadMode,
   LoadedGraph,
   LookupTargets,
   MappingLookupSource,
@@ -166,14 +167,13 @@ export function mappingSourceOrder(priority: MappingSourcePriority): Array<"loom
   return ["loom-cache", "maven"];
 }
 
-export function requiresOnlyObfuscatedMojangGraph(
+export function graphModeForMappings(
   sourceMapping: SourceMapping,
   targetMapping?: SourceMapping
-): boolean {
-  return sourceMapping !== "intermediary" &&
-    sourceMapping !== "yarn" &&
-    targetMapping !== "intermediary" &&
-    targetMapping !== "yarn";
+): GraphLoadMode | "with-yarn" {
+  if (sourceMapping === "yarn" || targetMapping === "yarn") return "with-yarn";
+  if (sourceMapping === "intermediary" || targetMapping === "intermediary") return "full";
+  return "obfuscated-mojang-only";
 }
 
 export function namespacePath(

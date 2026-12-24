@@ -110,7 +110,9 @@ export async function parseTinyFromJar(
 
 export async function loadTinyPairsFromMaven(
   deps: MappingLoaderDeps,
-  version: string
+  version: string,
+  yarnOnly = false,
+  parseJar = parseTinyFromJar
 ): Promise<MappingLoaderResult> {
   const warnings: string[] = [];
   const merged = new Map<PairKey, DirectionIndex>();
@@ -165,7 +167,7 @@ export async function loadTinyPairsFromMaven(
         continue;
       }
       try {
-        const parsed = await parseTinyFromJar(downloaded.path);
+        const parsed = await parseJar(downloaded.path);
         if (parsed.size > 0) {
           return parsed;
         }
@@ -179,7 +181,7 @@ export async function loadTinyPairsFromMaven(
   let intermediaryParsed: Map<PairKey, DirectionIndex> | undefined;
   let yarnParsed: Map<PairKey, DirectionIndex> | undefined;
   for (const { base, outcome } of yarnCoordinatesByRepo) {
-    if (!intermediaryParsed) {
+    if (!yarnOnly && !intermediaryParsed) {
       intermediaryParsed = await tryUrls("intermediary", [
         `${base}/net/fabricmc/intermediary/${version}/intermediary-${version}-v2.jar`,
         `${base}/net/fabricmc/intermediary/${version}/intermediary-${version}.jar`
@@ -196,7 +198,7 @@ export async function loadTinyPairsFromMaven(
       ]);
     }
 
-    if (intermediaryParsed && yarnParsed) {
+    if ((yarnOnly || intermediaryParsed) && yarnParsed) {
       break;
     }
   }
@@ -219,13 +221,14 @@ export async function loadTinyPairsFromMaven(
     warnings.push(`No Maven tiny mappings could be loaded for "${version}".`);
   }
 
-  const yarnMetadataTransient = yarnCoordinatesByRepo.some(({ outcome }) => outcome.transient);
+  const yarnTransient = !yarnParsed &&
+    (transientArtifacts.has("yarn") || yarnCoordinatesByRepo.some(({ outcome }) => outcome.transient));
   return {
     pairs: merged,
     warnings,
     mappingArtifact: attemptedUrls[0] ?? "maven:none",
-    transient:
-      (!intermediaryParsed && transientArtifacts.has("intermediary")) ||
-      (!yarnParsed && (transientArtifacts.has("yarn") || yarnMetadataTransient))
+    yarnTransient,
+    transient: (!intermediaryParsed && transientArtifacts.has("intermediary")) ||
+      (yarnTransient && !intermediaryParsed)
   };
 }

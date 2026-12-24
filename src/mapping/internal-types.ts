@@ -72,6 +72,15 @@ export type CandidateAccumulator = {
 };
 
 export type LoadedGraph = {
+  mojangNamed?: boolean;
+  /** A truncated supplement affects only requests that use its Yarn rows. */
+  yarnWarnings?: string[];
+  /** Remaining work for Yarn callers sharing this graph. */
+  yarnSupplement?: {
+    next?: "loom-cache" | "maven";
+    retryMaven?: boolean;
+    pending?: Promise<void>;
+  };
   /** A shared Tiny graph may still be usable when the client mapping download failed. */
   mojangFailure?: import("../errors.js").AppError;
   version: string;

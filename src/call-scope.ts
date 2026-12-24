@@ -114,7 +114,7 @@ export class CallScope {
   private readonly collected: CallScopeWarning[] = [];
   readonly jarReaders = new JarReaderPool();
   /** Work started once per call and awaited by every part of it that asks, by key. */
-  readonly sharedWork = new Map<string, Promise<unknown>>();
+  readonly sharedWork = new Map<string | object, Promise<unknown>>();
 
   /** Warnings registered so far, in registration order. */
   get warnings(): readonly CallScopeWarning[] {
@@ -186,7 +186,7 @@ export function readJarEntryWithinCall(
  * everything the outcome depends on, and the outcome is shared as it is, so
  * nobody may change it.
  */
-export function shareWithinCall<T>(key: string, task: () => Promise<T>): Promise<T> {
+export function shareWithinCall<T>(key: string | object, task: () => Promise<T>): Promise<T> {
   const scope = storage.getStore();
   if (scope === undefined) return task();
   let shared = scope.sharedWork.get(key) as Promise<T> | undefined;
@@ -195,4 +195,9 @@ export function shareWithinCall<T>(key: string, task: () => Promise<T>): Promise
     scope.sharedWork.set(key, shared);
   }
   return shared;
+}
+
+/** A successful build can move to a bounded cache without the call pinning it there. */
+export function forgetWithinCall(key: string): void {
+  storage.getStore()?.sharedWork.delete(key);
 }

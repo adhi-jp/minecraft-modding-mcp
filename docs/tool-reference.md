@@ -1389,6 +1389,10 @@ The artifact's `provenance` carries `unobfuscatedRuntime: true` as the proof tha
 
 `find-mapping` supports lookup across `obfuscated`, `mojang`, `intermediary`, and `yarn`.
 
+For `mapping: "yarn"`, the server checks class names in each Loom Tiny file. A project using `loom.officialMojangMappings()` writes Mojang names in the `named` column. When the names identify that column as Mojang, the file still supplies intermediary mappings. If the evidence is inconclusive, the server treats `named` as Yarn.
+
+With the default `loom-first` priority, a cache with intermediary mappings can answer intermediary lookups locally. A lookup that also needs Yarn uses a local Yarn file when available and otherwise tries Maven. With `maven-first`, a local Yarn file can fill the same gap. If Yarn cannot be loaded, `symbol-check` and `symbol-map` report `unavailable` and `mixin-validate` marks mapping issues as uncertain. In that case, `class-mappings` with `mapping: "yarn"` returns only the requested class name and a warning, with no rows. For other `mapping` values, it leaves the Yarn entries blank and includes a warning.
+
 Symbol query inputs use `kind` plus `name` plus optional `owner` and `descriptor`:
 
 - class: `kind="class"`, `name="a.b.C"` by default. `find-mapping` also accepts short obfuscated runtime ids such as `dhl` when `sourceMapping="obfuscated"`. For existence checks only, `nameMode="auto"` allows short names such as `Blocks`.
