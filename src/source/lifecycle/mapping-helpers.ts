@@ -5,7 +5,8 @@ import type { SourceService } from "../../source-service.js";
 import type { MappingSourcePriority, SourceMapping } from "../../types.js";
 import { isUnobfuscatedVersion } from "../../version-service.js";
 import { isExactAtEveryHop } from "../../mapping/lookup.js";
-import type { FindMappingOutput } from "../../mapping/types.js";
+import type { FindMappingOutput, ResolveMethodMappingExactInput } from "../../mapping/types.js";
+import { readSymbolHierarchy, type SymbolHierarchyCache } from "./inherited-symbol.js";
 import { rebuildJavaSignature, remapJvmDescriptor } from "../descriptor-utils.js";
 
 /**
@@ -241,6 +242,26 @@ function remappedClassName(mapped: FindMappingOutput): string | undefined {
   return exact.length === 1 ? exact[0]!.name : undefined;
 }
 
+/** Undefined when the hierarchy could not be read completely and gave no name: the name-based fallback then applies. */
+async function overrideNames(
+  svc: SourceService,
+  query: ResolveMethodMappingExactInput,
+  jarPath: string,
+  hierarchy: SymbolHierarchyCache
+): Promise<Set<string> | undefined> {
+  const signature = await readSymbolHierarchy(svc, hierarchy, query.version, query.owner, jarPath).catch(() => undefined);
+  if (!signature) return undefined;
+
+  const names = new Set<string>();
+  for (const parent of signature.methods) {
+    if (parent.ownerFqn === query.owner || (parent.accessFlags & 0x0008) !== 0 ||
+        parent.name !== query.name || parent.jvmDescriptor !== query.descriptor) continue;
+    const match = await svc.mappingService.lookupMethodStrict({ ...query, owner: parent.ownerFqn });
+    if (match.status === "one") names.add(match.candidate.name);
+  }
+  return names.size === 0 && signature.warnings.length > 0 ? undefined : names;
+}
+
 export async function remapSignatureMembers(
   svc: SourceService,
   members: SignatureMember[],
@@ -258,12 +279,14 @@ export async function remapSignatureMembers(
    * callers pass as a Minecraft version; get-class-members passes undefined for a
    * dependency artifact, whose `version` is the library's own.
    */
-  identity: { minecraftVersion: string | undefined } = { minecraftVersion: version }
+  context: { minecraftVersion: string | undefined; jarPath?: string; hierarchy?: SymbolHierarchyCache } = {
+    minecraftVersion: version
+  }
 ): Promise<{ members: SignatureMember[]; failedNames: Set<string> }> {
   const failedNames = new Set<string>();
   if (
     sourceMapping === targetMapping ||
-    isUnobfuscatedIdentityPair(identity.minecraftVersion, sourceMapping, targetMapping)
+    isUnobfuscatedIdentityPair(context.minecraftVersion, sourceMapping, targetMapping)
   ) {
     return { members, failedNames };
   }
@@ -355,6 +378,7 @@ export async function remapSignatureMembers(
     "resolveMethodMappingExact" in svc.mappingService &&
     typeof svc.mappingService.resolveMethodMappingExact === "function";
 
+  const { jarPath, hierarchy = new Map() } = context;
   const memberEntries = [...uniqueMembers.entries()];
   // Collect per-member remap failures and emit a SINGLE aggregated warning each
   // after the loop instead of one line per member. On namespace mismatches a large
@@ -366,28 +390,39 @@ export async function remapSignatureMembers(
   await Promise.all(
     memberEntries.map(async ([key, member]) => {
       const { ownerFqn, name, jvmDescriptor: descriptor } = member;
+      // These names are the same in every namespace; only the descriptor is translated.
+      if (name === "<init>" || name === "<clinit>") return;
       try {
         const targetOwner = ownerToRemapped.get(ownerFqn) ?? ownerFqn;
 
+        const mayOverride = kind === "method" && (member.accessFlags & (0x0002 | 0x0008)) === 0;
         if (canResolveMethodExactly && descriptor) {
+          const query = {
+            version, owner: ownerFqn, name, descriptor, sourceMapping, targetMapping, sourcePriority, projectPath, gradleUserHome
+          };
           try {
-            const exactResult = await svc.mappingService.resolveMethodMappingExact({
-              version,
-              owner: ownerFqn,
-              name: name,
-              descriptor,
-              sourceMapping,
-              targetMapping,
-              sourcePriority,
-              projectPath,
-              gradleUserHome
-            });
-            if (exactResult.resolved && exactResult.resolvedSymbol) {
-              memberKeyToRemapped.set(key, exactResult.resolvedSymbol.name);
-              if (exactResult.resolvedSymbol.descriptor) {
-                memberDescriptorRemapped.set(key, exactResult.resolvedSymbol.descriptor);
-              }
+            const exact = typeof svc.mappingService.lookupMethodStrict === "function"
+              ? await svc.mappingService.lookupMethodStrict(query)
+              : undefined;
+            const own = exact
+              ? exact.candidate
+              : (await svc.mappingService.resolveMethodMappingExact(query)).resolvedSymbol;
+            if (own) {
+              memberKeyToRemapped.set(key, own.name);
+              if (own.descriptor) memberDescriptorRemapped.set(key, own.descriptor);
               return;
+            }
+            if (exact?.status === "none" && mayOverride && jarPath) {
+              const names = await overrideNames(svc, query, jarPath, hierarchy);
+              if (names) {
+                if (names.size === 1) {
+                  memberKeyToRemapped.set(key, [...names][0]!);
+                } else {
+                  unremappedNames.push(name);
+                  failedNames.add(name);
+                }
+                return;
+              }
             }
           } catch (exactError) {
             warnings.push(
@@ -417,9 +452,6 @@ export async function remapSignatureMembers(
             descriptorHint: remappedDescriptorHint
           }
         });
-        // Only virtual methods can inherit a name from their first declaration.
-        const mayOverride = kind === "method" && (member.accessFlags & (0x0002 | 0x0008)) === 0 &&
-          name !== "<init>" && name !== "<clinit>";
         if (mapped.resolved && mapped.resolvedSymbol && (mapped.resolvedSymbol.owner === targetOwner || mayOverride)) {
           memberKeyToRemapped.set(key, mapped.resolvedSymbol.name);
           if (kind === "method" && mapped.resolvedSymbol.descriptor) {

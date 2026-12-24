@@ -149,11 +149,12 @@ export async function diffClassSignatures(svc: SourceService, input: DiffClassSi
   const remapSide = async (
     members: SignatureMember[],
     kind: "field" | "method",
-    version: string
+    version: string,
+    jarPath: string
   ): Promise<SignatureMember[]> =>
     (
       await svc.remapSignatureMembers(
-        members, kind, version, "obfuscated", mapping, input.sourcePriority, warnings, undefined, input.gradleUserHome
+        members, kind, version, "obfuscated", mapping, input.sourcePriority, warnings, undefined, input.gradleUserHome, jarPath
       )
     ).members;
 
@@ -165,12 +166,12 @@ export async function diffClassSignatures(svc: SourceService, input: DiffClassSi
     fromFields,
     toFields
   ] = await Promise.all([
-    remapSide(fromMembers.constructors, "method", fromVersion),
-    remapSide(toMembers.constructors, "method", toVersion),
-    remapSide(fromMembers.methods, "method", fromVersion),
-    remapSide(toMembers.methods, "method", toVersion),
-    remapSide(fromMembers.fields, "field", fromVersion),
-    remapSide(toMembers.fields, "field", toVersion)
+    remapSide(fromMembers.constructors, "method", fromVersion, fromResolved.jarPath),
+    remapSide(toMembers.constructors, "method", toVersion, toResolved.jarPath),
+    remapSide(fromMembers.methods, "method", fromVersion, fromResolved.jarPath),
+    remapSide(toMembers.methods, "method", toVersion, toResolved.jarPath),
+    remapSide(fromMembers.fields, "field", fromVersion, fromResolved.jarPath),
+    remapSide(toMembers.fields, "field", toVersion, toResolved.jarPath)
   ]);
 
   const remappedConstructors = buildMemberDelta(

@@ -1957,6 +1957,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
       : undefined);
     return getClassMembers(svc, input);
   };
+  let signatureJarPath = binaryJarPath;
   const fetchSignature = (jarPath: string) =>
     svc.explorerService.getSignature({
       fqn: lookupClassName,
@@ -1994,7 +1995,8 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
         throw missError;
       }
       nestedJarRedirect = { entryName: match.entryName, shellArtifactId: artifactId };
-      signature = await fetchSignature(match.extractedPath);
+      signatureJarPath = match.extractedPath;
+      signature = await fetchSignature(signatureJarPath);
       warnings.push(
         `Class "${className}" lives in nested jar "${match.entryName}" bundled by the shell jar; members were read from it.`
       );
@@ -2062,6 +2064,7 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
   }
 
   const remapped = await remapAndCountMembers(svc, {
+    jarPath: signatureJarPath,
     signatureConstructors,
     signatureFields,
     signatureMethods,

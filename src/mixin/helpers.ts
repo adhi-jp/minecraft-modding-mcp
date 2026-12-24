@@ -1,4 +1,5 @@
 import type { ParsedMixin } from "../mixin-parser.js";
+import type { SignatureMember } from "../minecraft-explorer-service.js";
 import type {
   ConfidenceBreakdown,
   ConfidencePenalty,
@@ -152,6 +153,16 @@ export function allMethodNames(members: ResolvedTargetMembers): string[] {
 
 export function allFieldNames(members: ResolvedTargetMembers): string[] {
   return members.fields.map((m) => m.name);
+}
+
+// An expanded signature also lists the target itself and inaccessible supertype members.
+export function isInheritedMember(member: SignatureMember, target: string): boolean {
+  const owner = member.ownerFqn;
+  if (owner === target || member.name === "<init>" || member.name === "<clinit>") return false;
+  const access = accessLevelFromFlags(member.accessFlags);
+  if (access === "private") return false;
+  return access !== "package-private" ||
+    owner.substring(0, owner.lastIndexOf(".")) === target.substring(0, target.lastIndexOf("."));
 }
 
 export function accessLevelFromFlags(

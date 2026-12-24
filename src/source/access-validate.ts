@@ -187,7 +187,8 @@ async function loadClassMembers(
             input.sourcePriority,
             warnings,
             input.projectPath,
-            input.gradleUserHome
+            input.gradleUserHome,
+            jarPath
           );
         const [ctorResult, methodResult, fieldResult] = await Promise.all([
           remap(sig.constructors, "method"),

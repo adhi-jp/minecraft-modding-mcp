@@ -37,6 +37,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `mod-inspect` now reads single entrypoints, `access_widener` lists and `any`/`all` version ranges in `quilt.mod.json`.
 - `mod-inspect` now says when a JAR holds further mods or metadata files that it does not describe.
 - `mod-remap` no longer takes the Minecraft version from a range that a mod declares as incompatible.
+- In Yarn and intermediary names, methods that a class overrides could keep their obfuscated names or get the name of an unrelated method. `member-list`, `class-diff` and `access-validate` now show the right names.
+- `symbol-map` with `exact: true` now finds methods with Java types such as `String` in their signature when mapping from intermediary or Yarn names to Mojang names. Previously it reported them as `unavailable`.
 
 ### Performance
 
@@ -47,6 +49,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - Indexing and searching a sources JAR can read several Java files at a time. Repeated class lookups in multi-module JARs such as Fabric API reuse the class lists of bundled modules.
 - `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it. Using both tools could run Java twice and keep two copies of the generated source.
 - `mod-search` reduces the cost of scanning decompiled files. `nbt-patch` avoids rechecking every sibling after each edit to a large list, array or compound.
+- For versions before 26.1, `mixin-validate`, `member-list`, `class-diff` and `access-validate` translate method names in a fraction of the time. Validating a mixin for a large class such as `ServerPlayer` could take several seconds.
 
 ## [9.0.0] - 2026-12-19
 

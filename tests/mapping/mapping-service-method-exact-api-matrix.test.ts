@@ -767,3 +767,28 @@ test("MappingService getClassApiMatrix scopes ambiguity warnings to the returned
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a unique qualified method skips bare names unless a second owner maps to the source alias", async t => {
+  const tiny = [
+    "tiny\t2\t0\tofficial\tintermediary",
+    "c\ta/A\tb/B",
+    "\tm\t()V\tg\ttick",
+    "c\ta/C\tb/D",
+    "\tm\t()V\tg\tmove",
+    "c\ta/E\ta/C",
+    "\tm\t()V\tg\trun"
+  ].join("\n");
+  const { root, service } = await createLoomService("mapping-exact-owner-alias-", tiny);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const query = (owner: string) => service.resolveMethodMappingExact({
+    version: "1.21.10", owner, name: "g", descriptor: "()V", sourceMapping: "obfuscated",
+    targetMapping: "intermediary", projectPath: root
+  });
+  const alias = await query("a.C");
+  assert.equal(alias.status, "ambiguous");
+  assert.deepEqual(alias.candidates.map(c => [c.name, c.confidence]), [["move", 1], ["run", 0.75]]);
+  const graph = await service["loadGraph"]("1.21.10", "loom-first", "full", root);
+  const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
+  assert.equal((await query("a.A")).resolvedSymbol?.name, "tick");
+  assert.equal(simple.mock.calls.some(c => c.arguments[0] === "g"), false);
+});

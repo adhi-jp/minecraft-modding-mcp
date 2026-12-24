@@ -555,6 +555,86 @@ export class MappingService {
     };
   }
 
+  /** Bulk renaming needs only the qualified verdict, without diagnostic candidates. */
+  async lookupMethodStrict(input: ResolveMethodMappingExactInput) {
+    const { sourceMapping, targetMapping } = input;
+    const { record } = normalizeQuerySymbol({ ...input, kind: "method" });
+    const graph = await this.loadGraph(
+      input.version.trim(), mappingPriorityFromInput(this.config.mappingSourcePriority, input.sourcePriority),
+      requiresOnlyObfuscatedMojangGraph(sourceMapping, targetMapping) ? "obfuscated-mojang-only" : "full",
+      input.projectPath, input.gradleUserHome
+    );
+    const path = requestedNamespacePath(graph, sourceMapping, targetMapping);
+    if (!path) return { status: "none" as const };
+    return this.methodMatches(graph, path, record, true).verdict;
+  }
+
+  private methodMatches(graph: LoadedGraph, path: SourceMapping[], queryRecord: MappingSymbolRecord, qualifiedOnly: boolean) {
+    const sourceMapping = path[0]!;
+    const owner = queryRecord.owner!;
+    const descriptor = queryRecord.descriptor!;
+    const descriptorProjection = this.projectMethodDescriptorToTarget(graph, path, descriptor);
+    // A class without a mapping row keeps its name in the projection. That is right for
+    // JDK types, and an unmapped Minecraft class matches no target row.
+    const acceptedDescriptors = this.acceptedDescriptorForms(
+      graph,
+      sourceMapping,
+      descriptor,
+      descriptorProjection.descriptor
+    );
+    const storedCandidates = this
+      .mapCandidatesAlongPath(graph, path, queryRecord, qualifiedOnly ? "none" : "last")
+      .filter((candidate) => candidate.kind === "method");
+    const projection = {
+      source: descriptor,
+      sourceForms: acceptedDescriptors,
+      target: descriptorProjection.hadClassReferences ? descriptorProjection.descriptor : undefined,
+      unprojected: descriptorProjection.unprojected
+    };
+    const projectCandidate = (candidate: MappingLookupCandidate) => projectLookupCandidateDescriptor(candidate, projection);
+    // A direct ProGuard row explicitly pairs the source and target method descriptors.
+    // An exact match to its source triple needs no separate class row for a library type.
+    const directProguard = path.length === 2 && pathUsesSource(graph.pairs, path, "mojang-client-mappings");
+    const storedMatches = storedCandidates.filter((candidate) =>
+      candidate.descriptor !== undefined &&
+      (acceptedDescriptors.has(candidate.descriptor) || (directProguard && isExactAtEveryHop(candidate)))
+    );
+    const descriptorMatched = distinctTargetMethods(storedMatches.map(projectCandidate));
+    const acceptedOwners = this.acceptedOwnersAlongPath(graph, path, owner);
+    const strictCandidates = descriptorMatched.filter(
+      (candidate) => candidate.owner !== undefined && acceptedOwners.has(candidate.owner)
+    );
+    const verdict = strictCandidates.length === 1
+      ? { status: "one" as const, candidate: strictCandidates[0]! }
+      : { status: strictCandidates.length ? "several" as const : "none" as const };
+    return {
+      verdict, strictCandidates, acceptedOwners, storedCandidates, storedMatches,
+      descriptorMatched, descriptorProjection, projectCandidate
+    };
+  }
+
+  private qualifiedMatchIsConclusive(
+    graph: LoadedGraph, path: SourceMapping[], owner: string, match: MappingLookupCandidate, acceptedOwners: Set<string>
+  ): boolean {
+    // Every method row is indexed under owner.name as well as its bare name.
+    // Only the last hop admits bare names. A different owner can contribute
+    // through a many-to-one class mapping or the accepted source-name alias.
+    // Check the reverse class rows, which both parsers emit with the members.
+    const last = path.length - 1;
+    const reverse = graph.pairs.get(pairKey(path[last]!, path[last - 1]!))?.index;
+    const beforeLast = this.hierarchyClassName(graph, path.slice(0, last), owner);
+    if (!reverse || !beforeLast) return false;
+    for (const accepted of acceptedOwners) {
+      for (const key of reverse.exact.get(accepted) ?? []) {
+        const record = reverse.records.get(key);
+        if (record?.kind === "class" && record.symbol !== beforeLast) return false;
+      }
+    }
+    // On a branched path a bare match can outrank a low-confidence product
+    // and change which candidates survive the final limit.
+    return match.confidence > 0.75;
+  }
+
   async resolveMethodMappingExact(
     input: ResolveMethodMappingExactInput
   ): Promise<ResolveMethodMappingExactOutput> {
@@ -651,38 +731,12 @@ export class MappingService {
     // source that yielded nothing) reach the caller. ensureMappingAvailable,
     // getClassApiMatrix and checkSymbolExists already do this.
     const warnings = [...graph.warnings];
-    const descriptorProjection = this.projectMethodDescriptorToTarget(graph, path, descriptor);
-    const projectedDescriptor =
-      descriptorProjection.complete ? descriptorProjection.descriptor : undefined;
-    const strictDescriptor = projectedDescriptor ?? descriptor;
-    const acceptedDescriptors = this.acceptedDescriptorForms(
-      graph,
-      sourceMapping,
-      descriptor,
-      strictDescriptor
-    );
-    const storedCandidates = this
-      .mapCandidatesAlongPath(graph, path, queryRecord, { requireQualifiedIntermediateMembers: true })
-      .filter((candidate) => candidate.kind === "method");
-    const projection = {
-      source: descriptor,
-      sourceForms: acceptedDescriptors,
-      target: descriptorProjection.hadClassReferences ? descriptorProjection.descriptor : undefined,
-      unprojected: descriptorProjection.unprojected
-    };
-    const projectCandidate = (candidate: MappingLookupCandidate) => projectLookupCandidateDescriptor(candidate, projection);
-    // A direct ProGuard row explicitly pairs the source and target method descriptors.
-    // An exact match to its source triple needs no separate class row for a library type.
-    const directProguard = path.length === 2 && pathUsesSource(graph.pairs, path, "mojang-client-mappings");
-    const storedMatches = storedCandidates.filter((candidate) =>
-      candidate.descriptor !== undefined &&
-      (acceptedDescriptors.has(candidate.descriptor) || (directProguard && isExactAtEveryHop(candidate)))
-    );
-    const descriptorMatched = distinctTargetMethods(storedMatches.map(projectCandidate));
-    const acceptedOwners = this.acceptedOwnersAlongPath(graph, path, owner);
-    const strictCandidates = descriptorMatched.filter(
-      (candidate) => candidate.owner !== undefined && acceptedOwners.has(candidate.owner)
-    );
+    const qualified = this.methodMatches(graph, path, queryRecord, true);
+    const single = qualified.verdict.candidate;
+    const { strictCandidates, storedCandidates, storedMatches, descriptorMatched, descriptorProjection, projectCandidate } =
+      single && this.qualifiedMatchIsConclusive(graph, path, owner, single, qualified.acceptedOwners)
+        ? qualified
+        : this.methodMatches(graph, path, queryRecord, false);
     const rejectedByDescriptor = storedCandidates.length - storedMatches.length;
     const rejectedByOwner = descriptorMatched.length - strictCandidates.length;
     if (strictCandidates.length === 1) {
@@ -1267,6 +1321,26 @@ export class MappingService {
     return buildOutput(querySymbol, [], "not_found");
   }
 
+  private hierarchyClassName(graph: LoadedGraph, path: SourceMapping[], fqn: string): string | undefined {
+    // A short runtime name like "a" can share a simple-name bucket with thousands
+    // of unrelated members. Only the exact class key can identify a supertype.
+    let current = fqn;
+    for (let i = 1; i < path.length; i++) {
+      const index = graph.pairs.get(pairKey(path[i - 1]!, path[i]!))?.index;
+      if (!index) return undefined;
+      let next: string | undefined;
+      for (const key of index.exact.get(current) ?? []) {
+        const record = index.records.get(key);
+        if (record?.kind !== "class") continue;
+        if (next !== undefined) return undefined;
+        next = record.symbol;
+      }
+      if (!next) return undefined;
+      current = next;
+    }
+    return current;
+  }
+
   private mapRecordBetweenMappings(
     graph: LoadedGraph,
     sourceMapping: SourceMapping,
@@ -1314,7 +1388,7 @@ export class MappingService {
     graph: LoadedGraph,
     path: SourceMapping[],
     query: MappingSymbolRecord,
-    options: { requireQualifiedIntermediateMembers?: boolean } = {}
+    simpleNames: "all" | "last" | "none" = "all"
   ): MappingLookupCandidate[] {
     const queryKey = buildSymbolKey(query);
     let current = new Map<string, CandidateAccumulator>([
@@ -1338,13 +1412,11 @@ export class MappingService {
         return [];
       }
 
+      const qualifiedOnly = simpleNames === "none" || (simpleNames === "last" && index < path.length - 2);
       const next = new Map<string, CandidateAccumulator>();
       for (const candidate of current.values()) {
-        const mapped = lookupCandidates(record.index, candidate.record);
+        const mapped = lookupCandidates(record.index, candidate.record, qualifiedOnly);
         for (const item of mapped) {
-          // A later exact hop cannot restore a member's identity once a short
-          // name has switched to another class. The final owner is checked separately.
-          if (options.requireQualifiedIntermediateMembers && index < path.length - 2 && item.matchKind === "simple-name") continue;
           const mappedRecord: MappingSymbolRecord = {
             kind: item.kind,
             symbol: item.symbol,
@@ -1424,7 +1496,7 @@ export class MappingService {
     owner: string
   ): Set<string> {
     const accepted = new Set<string>([normalizeMappedSymbolOutput(owner)]);
-    for (const candidate of this.mapCandidatesAlongPath(graph, path, createClassSymbolRecord(owner))) {
+    for (const candidate of this.mapCandidatesAlongPath(graph, path, createClassSymbolRecord(owner), "none")) {
       if (candidate.kind !== "class" || !isExactAtEveryHop(candidate)) {
         continue;
       }
@@ -1503,7 +1575,7 @@ export class MappingService {
       // Minecraft's pathfinding `Path`), so a class without a qualified match is left as
       // written — which is right for JDK and library types — and counts as unprojected.
       const projectedClassCandidates = this
-        .mapCandidatesAlongPath(graph, path, createClassSymbolRecord(internalName.replace(/\//g, ".")))
+        .mapCandidatesAlongPath(graph, path, createClassSymbolRecord(internalName.replace(/\//g, ".")), "none")
         .filter((candidate) => candidate.kind === "class" && isExactAtEveryHop(candidate));
       if (projectedClassCandidates.length !== 1) {
         complete = false;

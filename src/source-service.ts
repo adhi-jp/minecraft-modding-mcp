@@ -1067,9 +1067,14 @@ export class SourceService {
     sourcePriority: MappingSourcePriority | undefined,
     warnings: string[],
     projectPath?: string,
-    gradleUserHome?: string
+    gradleUserHome?: string,
+    jarPath?: string,
+    hierarchy?: lifecycle.SymbolHierarchyCache
   ): Promise<{ members: SignatureMember[]; failedNames: Set<string> }> {
-    return lifecycle.remapSignatureMembers(this, members, kind, version, sourceMapping, targetMapping, sourcePriority, warnings, projectPath, gradleUserHome);
+    return lifecycle.remapSignatureMembers(
+      this, members, kind, version, sourceMapping, targetMapping, sourcePriority, warnings,
+      projectPath, gradleUserHome, { minecraftVersion: version, jarPath, hierarchy }
+    );
   }
 
   async validateAccessWidener(input: ValidateAccessWidenerInput): Promise<ValidateAccessWidenerOutput> {

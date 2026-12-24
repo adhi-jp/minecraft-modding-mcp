@@ -17,6 +17,7 @@ type RemappedMembers = {
 };
 
 type RemapMembersInput = {
+  jarPath: string;
   signatureConstructors: SignatureMember[];
   signatureFields: SignatureMember[];
   signatureMethods: SignatureMember[];
@@ -57,7 +58,7 @@ export async function remapAndCountMembers(
       input.warnings,
       undefined,
       input.gradleUserHome,
-      { minecraftVersion: input.minecraftVersion }
+      { minecraftVersion: input.minecraftVersion, jarPath: input.jarPath }
     );
     return result.members;
   };

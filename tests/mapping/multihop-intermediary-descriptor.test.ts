@@ -136,6 +136,28 @@ test("an exact obfuscated method with mixed JDK and Minecraft types returns its 
   }
 });
 
+test("an exact lookup into Mojang names keeps JDK types that no mapping lists", async () => {
+  const { service, root } = await createSplitMappingService("jdk-descriptor-");
+  try {
+    for (const [sourceMapping, owner, name, pos] of [
+      ["intermediary", "net.minecraft.class_1937", "method_1726", "net/minecraft/class_2338"],
+      ["yarn", "net.minecraft.world.World", "renameAt", "net/minecraft/util/math/BlockPos"]
+    ] as const) {
+      const query = { version: "1.21.10", sourceMapping, targetMapping: "mojang", projectPath: root, owner, name } as const;
+      const mapped = await service.resolveMethodMappingExact({ ...query, descriptor: `(Ljava/lang/String;L${pos};)Z` });
+      assert.equal(mapped.status, "resolved", JSON.stringify(mapped.warnings));
+      assert.equal(mapped.resolvedSymbol?.name, "rename");
+      assert.equal(mapped.resolvedSymbol?.descriptor, "(Ljava/lang/String;Lnet/minecraft/core/BlockPos;)Z");
+      const strict = await service.lookupMethodStrict({ ...query, descriptor: `(Ljava/lang/String;L${pos};)Z` });
+      assert.equal(strict.candidate?.name, "rename");
+      const wrong = await service.resolveMethodMappingExact({ ...query, descriptor: `(Ljava/lang/Object;L${pos};)Z` });
+      assert.equal(wrong.status, "mapping_unavailable");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const MOJANG_DESCRIPTOR = "(Lnet/minecraft/core/BlockPos;)Z";
 
 async function createSplitMappingService(prefix: string) {

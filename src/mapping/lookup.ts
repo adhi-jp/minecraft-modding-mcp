@@ -70,7 +70,7 @@ function addCandidates(
   }
 }
 
-export function lookupCandidates(index: DirectionIndex, query: MappingSymbolRecord): MappingLookupCandidate[] {
+export function lookupCandidates(index: DirectionIndex, query: MappingSymbolRecord, qualifiedOnly = false): MappingLookupCandidate[] {
   const trimmedQuery = query.symbol.trim();
   const collected = new Map<string, CandidateAccumulator>();
 
@@ -100,20 +100,22 @@ export function lookupCandidates(index: DirectionIndex, query: MappingSymbolReco
     }
   }
 
-  const simpleKeys = new Set<string>();
-  const shortName = simpleName(trimmedQuery);
-  if (shortName) {
-    simpleKeys.add(shortName);
-  }
-  if (query.kind !== "class") {
-    simpleKeys.add(query.name);
-  }
-  if (query.kind === "method" && query.descriptor) {
-    simpleKeys.add(`${query.name}${query.descriptor}`);
-  }
+  if (!qualifiedOnly) {
+    const simpleKeys = new Set<string>();
+    const shortName = simpleName(trimmedQuery);
+    if (shortName) {
+      simpleKeys.add(shortName);
+    }
+    if (query.kind !== "class") {
+      simpleKeys.add(query.name);
+    }
+    if (query.kind === "method" && query.descriptor) {
+      simpleKeys.add(`${query.name}${query.descriptor}`);
+    }
 
-  for (const key of simpleKeys) {
-    addCandidates(collected, index, index.simple.get(key), "simple-name", 0.75);
+    for (const key of simpleKeys) {
+      addCandidates(collected, index, index.simple.get(key), "simple-name", 0.75);
+    }
   }
 
   return [...collected.values()]
