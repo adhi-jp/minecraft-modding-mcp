@@ -152,7 +152,34 @@ test("synthesizeDependencyTarget refuses to pick when modules-2 has multiple cac
   });
 });
 
-test("synthesizeDependencyTarget throws ERR_DEPENDENCY_VERSION_UNRESOLVED when neither source has the dependency", async () => {
+test("dependency errors explain how to resolve missing and ambiguous versions from the available sources", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "org.demo", name: "lib" } as const;
+  await withGradleUserHome(home, async () => {
+    const checkError = () => assert.rejects(
+      service.synthesizeDependencyTarget({ projectPath, target }, target),
+      (error: Error & { details: { nextAction: string } }) => {
+        for (const message of [error.message, error.details.nextAction]) {
+          assert.match(message, /gradle\.properties/);
+          assert.match(message, /build\.gradle/);
+          assert.match(message, /modules-2/);
+          assert.doesNotMatch(message, /detectDependencyVersion/);
+        }
+        return true;
+      }
+    );
+    await checkError();
+    for (const version of ["1.0", "2.0"]) {
+      await mkdir(join(home, "caches/modules-2/files-2.1/org.demo/lib", version), { recursive: true });
+    }
+    await checkError();
+  });
+});
+
+test("synthesizeDependencyTarget throws ERR_DEPENDENCY_VERSION_UNRESOLVED when no source has the dependency", async () => {
   const fakeGradleHome = await mkdtemp(join(tmpdir(), "fake-gradle-empty-dep-"));
   const project = await mkdtemp(join(tmpdir(), "dep-target-unresolved-"));
   const host = await makeHost();
@@ -1091,4 +1118,46 @@ test("synthesizeDependencyTarget trims an explicit version before validating it"
     "1.14 Pre-Release 1+build.10",
     "the coordinate this route synthesises must survive the parser it is handed to"
   );
+});
+
+test("a cached property reference tracks overrides between the script and the root", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  const client = join(projectPath, "client");
+  const nested = join(client, "nested");
+  await mkdir(nested, { recursive: true });
+  await mkdir(join(home, "caches/modules-2/files-2.1/org.demo/lib/3.0"), { recursive: true });
+  await writeFile(join(projectPath, "gradle.properties"), "release=1.0\n");
+  await writeFile(join(nested, "build.gradle.kts"), 'implementation("org.demo:lib:${release}")');
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "org.demo", name: "lib" } as const;
+  const lookup = () => service.synthesizeDependencyTarget({ projectPath, target }, target);
+  await withGradleUserHome(home, async () => {
+    for (const dir of [client, nested]) {
+      assert.equal((await lookup()).target.value, "org.demo:lib:1.0");
+      assert.equal((await lookup()).provenance.cacheHit, true);
+      const file = join(dir, "gradle.properties");
+      await writeFile(file, "release=2.0\n");
+      assert.equal((await lookup()).target.value, "org.demo:lib:3.0");
+      await writeFile(file, "unrelated=2.0\n");
+      assert.equal((await lookup()).target.value, "org.demo:lib:1.0");
+    }
+  });
+});
+
+test("a subproject repeating the root property still supplies the declared version", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const client = join(projectPath, "client");
+  await mkdir(client);
+  await writeFile(join(projectPath, "gradle.properties"), "deps.lib=1.0\n");
+  await writeFile(join(client, "gradle.properties"), "deps.lib: 1.0\n");
+  await writeFile(join(client, "build.gradle.kts"), 'implementation("org.demo:lib:${property("deps.lib")}")');
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "org.demo", name: "lib" } as const;
+  await withGradleUserHome(join(projectPath, ".gradle"), async () => {
+    const result = await service.synthesizeDependencyTarget({ projectPath, target }, target);
+    assert.equal(result.target.value, "org.demo:lib:1.0");
+  });
 });

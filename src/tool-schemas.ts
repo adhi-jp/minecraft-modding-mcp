@@ -136,7 +136,7 @@ const dependencyTargetSchema = z.object({
   group: nonEmptyString.describe('Maven group, e.g. "net.fabricmc.fabric-api" or "dev.architectury".'),
   name: nonEmptyString.describe('Maven artifact name, e.g. "fabric-api" or "architectury".'),
   version: z.string().trim().min(1).optional().describe("Explicit version; omit and set versionFromProject to resolve it from the workspace."),
-  versionFromProject: z.boolean().optional().describe("Resolve the version from the project's gradle.properties / gradle cache (requires projectPath).")
+  versionFromProject: z.boolean().optional().describe("Check gradle.properties, then build.gradle or build.gradle.kts declarations, then the Gradle modules-2 cache (requires projectPath).")
 });
 
 export const resolveArtifactTargetSchema = z.discriminatedUnion("kind", [

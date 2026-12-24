@@ -6,6 +6,9 @@ import fastGlob from "fast-glob";
 
 import { mapWithConcurrencyLimit } from "./concurrency.js";
 import { createError, ERROR_CODES } from "./errors.js";
+import {
+  dependencyVersion, gradleDependencyVersions, type GradleString, retainReadOnlyProperties
+} from "./gradle-dependency-version.js";
 import { resolveGradleUserHomePath } from "./gradle-paths.js";
 import { isSafeMavenSegment, isSafeMavenVersionToken } from "./maven-token.js";
 import { PROJECT_TREE_GLOB_OPTIONS } from "./source/shared-utils.js";
@@ -115,8 +118,14 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
   // The scanner skips comments and literal contents before looking for the call.
   const dependencyCall = /(?:["']mappings["']\s*\(|mappings(?:\s*\(|[ \t]+["'\w$])|add\s*\(\s*["']mappings["']\s*,)/y;
   const possibleCalls: number[] = [];
+  const strings: GradleString[] = [];
+  const expressions: string[] = [];
   let output = "";
   let index = 0;
+  function escaped(closer: string): boolean {
+    if (closer === "/$") return content[index] === "$" && (content[index + 1] === "$" || content[index + 1] === "/");
+    return content[index] === "\\" && !(closer.length === 3 && scriptKind === "kotlin");
+  }
   while (index < content.length) {
     const char = content[index]!;
     if (char === "/" && content[index + 1] === "/") {
@@ -147,51 +156,58 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
       }
       continue;
     }
-    // Groovy dollar-slashy literal: `$/ ... /$`, whose only escapes are `$$` and `$/`.
     // The plain slashy form `/.../` is deliberately NOT recognized — `/` is also the
     // division operator, so `a / b / c` is indistinguishable from a literal without
     // parsing expressions, and mistaking code for a literal would hide real comments.
-    if (scriptKind === "groovy" && char === "$" && content[index + 1] === "/") {
-      output += "$/";
-      index += 2;
-      while (index < content.length) {
-        if (content[index] === "$" && (content[index + 1] === "$" || content[index + 1] === "/")) {
-          output += content.slice(index, index + 2);
-          index += 2;
-          continue;
-        }
-        if (content[index] === "/" && content[index + 1] === "$") {
-          output += "/$";
-          index += 2;
-          break;
-        }
-        output += content[index];
-        index += 1;
-      }
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      // Triple-quoted Groovy/Kotlin blocks close only on the matching triple.
+    const dollarSlashy = scriptKind === "groovy" && char === "$" && content[index + 1] === "/";
+    if (dollarSlashy || char === '"' || char === "'") {
       if (content.startsWith(char + "mappings" + char, index)) possibleCalls.push(output.length);
-      const tripled = content.startsWith(char.repeat(3), index);
-      const quote = tripled ? char.repeat(3) : char;
-      const honorsEscapes = !(tripled && scriptKind === "kotlin");
-      output += quote;
-      index += quote.length;
-      while (index < content.length) {
-        if (honorsEscapes && content[index] === "\\") {
-          output += content.slice(index, index + 2);
+      const start = output.length;
+      const delimiter = dollarSlashy ? "$/" : content.startsWith(char.repeat(3), index) ? char.repeat(3) : char;
+      const quote = dollarSlashy ? "/$" : delimiter;
+      const closers = [quote];
+      const from = index;
+      let expressionStart = 0;
+      index += delimiter.length;
+      // Quotes inside an interpolation belong to the outer string. Only
+      // property-use checks need to inspect the enclosed code separately.
+      while (index < content.length && closers.length) {
+        const closer = closers.at(-1)!;
+        const current = content[index]!;
+        // A one-line literal cannot hold a line break: this quote opened none.
+        if (content.startsWith(closer, index)) {
+          if (closer === "}" && closers.length === 2) expressions.push(content.slice(expressionStart, index));
+          closers.pop();
+          index += closer.length;
+        } else if (closer === "}") {
+          if (current === "{") closers.push("}");
+          if (current === '"' || current === "'") closers.push(current);
+          index += 1;
+        } else if (escaped(closer)) {
           index += 2;
-          continue;
+        } else if (!closer.startsWith("'") && content.startsWith("${", index)) {
+          if (closers.length === 1) expressionStart = index + 2;
+          closers.push("}");
+          index += 2;
+        } else {
+          index += 1;
         }
-        if (content.startsWith(quote, index)) {
-          output += quote;
-          index += quote.length;
-          break;
-        }
-        output += content[index];
-        index += 1;
       }
+      // An ambiguous interpolation (e.g. a quote in a slashy regex) must
+      // not swallow later comments. Retry with plain string delimiters.
+      if (closers.length && expressionStart) {
+        index = from + delimiter.length;
+        while (index < content.length && !content.startsWith(quote, index)) {
+          index += escaped(quote) ? 2 : 1;
+        }
+        if (index < content.length) {
+          if (expressionStart < index && closers.length > 1) expressions.push(content.slice(expressionStart, index));
+          index += quote.length;
+          closers.length = 0;
+        }
+      }
+      output += content.slice(from, index);
+      if (!closers.length) strings.push({ start, end: output.length, delimiter });
       continue;
     }
     if ((content.startsWith("mappings", index) || content.startsWith("add", index)) &&
@@ -205,7 +221,7 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
     dependencyCall.lastIndex = offset;
     return dependencyCall.test(output);
   });
-  return { content: output, hasMappingsCall };
+  return { content: output, hasMappingsCall, strings, expressions, scriptKind };
 }
 
 function detectMappingsFromContent(content: string): MappingDetection[] {
@@ -339,13 +355,14 @@ function readPomDependencyVersion(
 // When modules-2 caches several versions of a submodule, the cached umbrella
 // POM (modules-2/files-2.1/<group>/<umbrella>/<version>/<hash>/<umbrella>-<version>.pom)
 // is the only local evidence of which one the declared umbrella version maps
-// to. Adoption is fail-closed: no umbrella property, no readable POM, no
+// to. Adoption is fail-closed: no umbrella version, no readable POM, no
 // matching <dependency> entry, or a POM version absent from the cached
 // candidates all leave the resolution unresolved instead of guessing.
 async function adoptSubmoduleVersionFromUmbrellaPom(args: {
   group: string;
   name: string;
   propsContent: string | undefined;
+  scriptDeclaration: (name: string) => { version: string; filePath: string } | undefined;
   candidates: string[];
   candidatesSeen: string[];
   attempts: string[];
@@ -369,6 +386,7 @@ async function adoptSubmoduleVersionFromUmbrellaPom(args: {
       }
     }
   }
+  umbrellaVersion ??= args.scriptDeclaration(groupSegment)?.version;
   if (!umbrellaVersion) {
     return undefined;
   }
@@ -431,6 +449,15 @@ function readPropertyValue(content: string, key: string): string | undefined {
   }
   const value = match[1]?.trim();
   return value && value.length > 0 ? value : undefined;
+}
+
+function scriptProperties(content: string): Map<string, string> {
+  const properties = new Map<string, string>();
+  for (const line of content.split(/\r?\n/)) {
+    const match = line.match(/^[ \t\f]*([^#!\s=:][^\s=:]*)[ \t\f]*(?:[=:][ \t\f]*)?(.*)$/);
+    if (match) properties.set(match[1]!, match[2]!.trim());
+  }
+  return properties;
 }
 
 function compareSemverDescending(left: string, right: string): number {
@@ -499,7 +526,7 @@ function detectLoadersFromContent(rawContent: string, scriptKind: GradleScriptKi
 
 const GRADLE_PROJECT_GLOB_IGNORE = ["**/.git/**", "**/.gradle/**", "**/build/**", "**/out/**", "**/node_modules/**"];
 
-/** The build.gradle(.kts) files scanned under `root` for compile-mapping and loader detection, sorted. */
+/** The build.gradle(.kts) files scanned under `root` for workspace detection, sorted. */
 async function listCompileMappingBuildScripts(root: string): Promise<string[]> {
   return (await fastGlob.glob(["build.gradle", "build.gradle.kts", "**/build.gradle", "**/build.gradle.kts"], {
     ...PROJECT_TREE_GLOB_OPTIONS,
@@ -713,6 +740,77 @@ export class WorkspaceMappingService {
       }
     }
 
+    const names = [name, lastGroupSegment(group)];
+    const properties = scriptProperties(propsContent ?? "");
+    const rootScripts = ["build.gradle", "build.gradle.kts"];
+    for (const file of rootScripts) opts?.onProbe?.(resolve(root, file));
+    const files = (await fastGlob.glob(["**/build.gradle", "**/build.gradle.kts", "**/gradle.properties"], {
+      ...PROJECT_TREE_GLOB_OPTIONS,
+      cwd: root,
+      ignore: [...GRADLE_PROJECT_GLOB_IGNORE, "**/buildSrc/**", "**/src/**"]
+    })).filter((file) => file !== "gradle.properties").sort((a, b) => a.localeCompare(b));
+    const probed = new Set([...rootScripts, ...files]);
+    const declarations = (await mapWithConcurrencyLimit(
+      files,
+      WORKSPACE_FILE_READ_CONCURRENCY,
+      async (file) => {
+        const filePath = resolve(root, file);
+        if (!rootScripts.includes(file)) opts?.onProbe?.(filePath);
+        let content: string;
+        try {
+          content = await readFile(filePath, "utf8");
+        } catch {
+          return [];
+        }
+        if (file.endsWith("/gradle.properties")) {
+          for (const [key, value] of scriptProperties(content)) {
+            if (properties.get(key) !== value) properties.delete(key);
+          }
+          return [];
+        }
+        const script = scanGradleScript(content, gradleScriptKind(filePath));
+        const entries = gradleDependencyVersions(script, group, names);
+        if (properties.size) {
+          const parts = [script];
+          for (const part of parts) {
+            retainReadOnlyProperties(part, properties, part !== script);
+            for (const code of part.expressions) parts.push(scanGradleScript(code, script.scriptKind));
+          }
+        }
+        // Also fingerprint missing properties files along a referencing script's relative path.
+        if (opts?.onProbe && entries.some((entry) => entry.key)) {
+          for (const slash of file.matchAll(/\//g)) {
+            const path = file.slice(0, slash.index + 1) + "gradle.properties";
+            if (!probed.has(path)) opts.onProbe(resolve(root, path));
+            probed.add(path);
+          }
+        }
+        return entries.map((entry) => ({ entry, filePath }));
+      }
+    )).flat();
+    const scriptDeclaration = (artifact: string) => {
+      let first: { filePath: string; version: string } | undefined;
+      let unreadableOrConflicting = false;
+      for (const { entry, filePath } of declarations) {
+        if (entry.name !== artifact) continue;
+        const version = dependencyVersion(entry, properties);
+        attempts.push(`build-script:${filePath}:${group}:${artifact}:${version ?? entry.text}`);
+        if (!version || (first && version !== first.version)) unreadableOrConflicting = true;
+        else first ??= { filePath, version };
+      }
+      return unreadableOrConflicting ? undefined : first;
+    };
+    const declaration = scriptDeclaration(name);
+    if (declaration) {
+      return {
+        resolved: true,
+        version: declaration.version,
+        source: `build-script:${declaration.filePath}`,
+        candidatesSeen,
+        attempts
+      };
+    }
+
     const modulesDir = resolve(
       resolveGradleUserHomePath(),
       "caches",
@@ -754,6 +852,7 @@ export class WorkspaceMappingService {
         group,
         name,
         propsContent,
+        scriptDeclaration,
         candidates: sorted,
         candidatesSeen,
         attempts,

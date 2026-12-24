@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { SourceService } from "../../src/source-service.ts";
 import {
   computeWorkspaceContextFingerprint,
   createWorkspaceContextCache,
   type WorkspaceContext
 } from "../../src/workspace-context-cache.ts";
+import { withGradleUserHome } from "../helpers/env.ts";
+import { buildTestConfig } from "../helpers/test-config.ts";
 
 function makeContext(overrides: Partial<WorkspaceContext> = {}): WorkspaceContext {
   return {
@@ -149,6 +152,30 @@ test("createWorkspaceContextCache read() misses once a fingerprinted file's cont
   }
 });
 
+test("a cached dependency is invalidated when a scanned subproject build script changes", async (t) => {
+  const projectPath = await mkdtemp(join(tmpdir(), "wcc-dependency-"));
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  await mkdir(join(home, "caches/modules-2/files-2.1/org.demo/lib/1.0"), { recursive: true });
+  await mkdir(join(projectPath, "client"));
+  const build = join(projectPath, "client", "build.gradle.kts");
+  await writeFile(build, "dependencies {}");
+  const workspaceContextCache = createWorkspaceContextCache();
+  const service = new SourceService(buildTestConfig(projectPath), undefined, { workspaceContextCache });
+  const target = { kind: "dependency", group: "org.demo", name: "lib" } as const;
+  const lookup = () => service.synthesizeDependencyTarget({ projectPath, target }, target);
+  await withGradleUserHome(home, async () => {
+    assert.equal((await lookup()).target.value, "org.demo:lib:1.0");
+    assert.equal((await lookup()).provenance.cacheHit, true);
+    await writeFile(build, 'dependencies { implementation("org.demo:lib:2.0") }');
+    assert.equal(workspaceContextCache.read(projectPath), undefined);
+    assert.equal((await lookup()).target.value, "org.demo:lib:2.0");
+    assert.equal(workspaceContextCache.read(projectPath)?.dependencyVersions.get("org.demo:lib"), "2.0");
+    await writeFile(build, 'dependencies { implementation("org.demo:lib:3.0.1") }');
+    assert.equal((await lookup()).target.value, "org.demo:lib:3.0.1");
+  });
+});
+
 test("createWorkspaceContextCache read() hits when every fingerprinted file is unchanged", async () => {
   const root = await mkdtemp(join(tmpdir(), "wcc-fingerprint-stable-"));
   try {
@@ -225,4 +252,50 @@ test("computeWorkspaceContextFingerprint records size/mtime for an existing file
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("creating either root build script invalidates a cached modules-2 choice", async (t) => {
+  const projectPath = await mkdtemp(join(tmpdir(), "wcc-dependency-root-"));
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  await mkdir(join(home, "caches/modules-2/files-2.1/org.demo/lib/1.0"), { recursive: true });
+  const workspaceContextCache = createWorkspaceContextCache();
+  const service = new SourceService(buildTestConfig(projectPath), undefined, { workspaceContextCache });
+  const target = { kind: "dependency", group: "org.demo", name: "lib" } as const;
+  const lookup = () => service.synthesizeDependencyTarget({ projectPath, target }, target);
+  await withGradleUserHome(home, async () => {
+    for (const name of ["build.gradle", "build.gradle.kts"]) {
+      assert.equal((await lookup()).target.value, "org.demo:lib:1.0");
+      assert.equal((await lookup()).provenance.cacheHit, true);
+      const script = join(projectPath, name);
+      await writeFile(script, 'implementation("org.demo:lib:2.0")');
+      assert.equal((await lookup()).target.value, "org.demo:lib:2.0", name);
+      await rm(script);
+    }
+  });
+});
+
+test("a root declaration tracks subproject properties even in directories without scripts", async (t) => {
+  const projectPath = await mkdtemp(join(tmpdir(), "wcc-subproject-properties-"));
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  await mkdir(join(home, "caches/modules-2/files-2.1/org.demo/lib/3.0"), { recursive: true });
+  await writeFile(join(projectPath, "gradle.properties"), "release=1.0\n");
+  await writeFile(join(projectPath, "build.gradle"), 'subprojects { implementation "org.demo:lib:${project.release}" }');
+  const dir = join(projectPath, "versions/1.21");
+  await mkdir(dir, { recursive: true });
+  const properties = join(dir, "gradle.properties");
+  await writeFile(properties, "release=2.0\n");
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "org.demo", name: "lib" } as const;
+  const lookup = () => service.synthesizeDependencyTarget({ projectPath, target }, target);
+  await withGradleUserHome(home, async () => {
+    assert.equal((await lookup()).target.value, "org.demo:lib:3.0");
+    assert.equal((await lookup()).provenance.cacheHit, true);
+    await writeFile(properties, "release = 1.0\n");
+    assert.equal((await lookup()).target.value, "org.demo:lib:1.0");
+    assert.equal((await lookup()).provenance.cacheHit, true);
+    await rm(properties);
+    assert.equal((await lookup()).provenance.cacheHit, false);
+  });
 });

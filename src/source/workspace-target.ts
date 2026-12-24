@@ -399,11 +399,12 @@ export async function synthesizeDependencyTarget(
   if (!result.resolved) {
     const ambiguous = result.candidatesSeen.length > 1;
     const message = ambiguous
-      ? `Multiple cached versions for ${group}:${name} in ~/.gradle/caches/modules-2 (${result.candidatesSeen.join(", ")}); refusing to pick without project-specific evidence.`
-      : `Could not resolve a version for dependency ${group}:${name} from gradle.properties or modules-2 cache.`;
-    const nextAction = ambiguous
-      ? `Set ${name}_version (or another supported gradle.properties key) so the project's intended version is unambiguous, pass an explicit version on the dependency target, or declare the umbrella version property so the cached umbrella POM can supply the submodule version.`
-      : "Provide an explicit version on the dependency target, or add a property to gradle.properties so detectDependencyVersion can find it.";
+      ? `Multiple cached versions for ${group}:${name} in the modules-2 cache (${result.candidatesSeen.join(", ")}). Neither gradle.properties nor build.gradle(.kts) identified a single version.`
+      : `Could not resolve a version for dependency ${group}:${name} from gradle.properties, build.gradle(.kts), or the modules-2 cache.`;
+    const nextAction = `Pass an explicit version on the dependency target, set ${name}_version in gradle.properties, or make sure every ${group}:${name} declaration in build.gradle(.kts) specifies the same readable version.` +
+      (ambiguous
+        ? " For a submodule, declaring the umbrella version can also select a cached version through its POM in modules-2."
+        : " If relying on the modules-2 cache, check that it contains a single release version.");
     throw createError({
       code: ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED,
       message,
@@ -428,7 +429,7 @@ export async function synthesizeDependencyTarget(
                 },
                 projectPath
               },
-              reason: "Replace <your-version> with the dependency version, or declare it in gradle.properties."
+              reason: "Replace <your-version> with the dependency version, or declare it in gradle.properties or build.gradle(.kts)."
             }
           ]
         })

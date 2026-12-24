@@ -208,8 +208,8 @@ export function toResolveArtifactRequest(
       serviceTarget = { kind: "workspace", ...(target.scope !== undefined ? { scope: target.scope } : {}) };
       break;
     case "dependency":
-      // An explicit dependencyVersion wins; otherwise projectPath means "read
-      // the version from the project".
+      // Without dependencyVersion the resolver checks gradle.properties,
+      // build.gradle(.kts) declarations and finally the modules-2 cache.
       serviceTarget = {
         kind: "dependency",
         group: target.group!,

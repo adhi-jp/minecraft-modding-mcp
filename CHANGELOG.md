@@ -61,6 +61,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - With `autoRemap`, the deprecated `verify-mixin-target` now translates the overload that the given descriptor names. Previously an overloaded method could fail to translate.
 - `symbol-map`, `symbol-check` and `class-mappings` now know the intermediary and Yarn names of classes that Minecraft ships without obfuscation, such as `RenderSystem`, and of their members. Previously they could report them as not found.
 - When several servers that share a cache start at the same moment, the first call of one of them no longer fails with `database is locked`.
+- A `dependency` target now also takes its version from the project's `build.gradle` or `build.gradle.kts`, for example from `"dev.example:lib:${project.lib_version}"`. Previously a version kept under another property name failed with `ERR_DEPENDENCY_VERSION_UNRESOLVED`. If the build scripts disagree or compute the version, the lookup does not guess.
 
 ### Performance
 
