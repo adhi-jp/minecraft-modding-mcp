@@ -10,17 +10,17 @@ export function readSymbolHierarchy(
   cache: SymbolHierarchyCache,
   version: string,
   fqn: string,
-  jarPath?: string
+  jarPath?: string,
+  includeSynthetic = jarPath !== undefined
 ): Promise<GetSignatureOutput> {
   const key = jarPath ? `${jarPath}\0${fqn}` : fqn;
   const cached = cache.get(key);
   if (cached) return cached;
 
   const read = async () => {
-    // Remapping and mixin hints use the supplied jar and include synthetic declarations.
     const signature = await svc.explorerService.getSignature({
       fqn, jarPath: jarPath ?? (await svc.versionService.resolveVersionJar(version)).jarPath,
-      access: "all", includeInherited: true, includeSynthetic: jarPath !== undefined
+      access: "all", includeInherited: true, includeSynthetic
     });
     // The explorer returns the owner, its superclass chain, then interfaces.
     // Private declarations on the owner itself still count.

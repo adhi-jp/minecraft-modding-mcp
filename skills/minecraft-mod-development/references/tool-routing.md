@@ -195,14 +195,14 @@ are in `references/failure-handling.md`.
   `ambiguityReasons[]`), `unavailable` (the mapping data cannot answer; a
   `mapping-fetch-failed` warning means its download failed and a later retry
   can work), `invalid`, `error`.
-- `symbol-map` with `exact: true`, and a `workspace` target without
-  `toMapping`, match methods strictly by owner, name, and full descriptor:
-  send the declaring class's FQCN as `className`, plus `memberName` and
-  `descriptor`. When the queried owner inherits rather than declares the
-  method, the item is `not_found` with a warning naming the declaring classes;
-  query one of them, or use `symbol-map` with `toMapping` and without `exact`
-  for an owner-agnostic lookup. Mapping files carry no class hierarchy, so
-  confirm the inheritance yourself.
+- `symbol-map` with `exact: true`, or with a `workspace` target and no
+  `toMapping`, finds methods the class declares, including overrides.
+  Pass the fully qualified `className`, `memberName` and full JVM
+  `descriptor`. You can include classes and fields in the same call.
+  Between namespaces, the server checks the client JAR only for classes
+  listed in the mappings. An inherited method gives `not_found`. A warning
+  names the declaring class only if it is another Minecraft class.
+  To include inherited methods, supply `toMapping` and omit `exact`.
 - `symbol-trace` scans up to `maxVersions` (default 120, newest kept) from
   `fromVersion`, or from the oldest listed version without it. Bound the range
   you mean; a cut range is reported in `meta.truncation` on `lifecycle.range`.

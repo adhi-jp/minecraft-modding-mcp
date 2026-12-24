@@ -18,6 +18,7 @@ import {
   MappingService,
   type ClassApiMatrixInput as MappingClassApiMatrixInput,
   type ClassApiMatrixOutput as MappingClassApiMatrixOutput,
+  type ClassApiMatrixRow,
   type FindMappingInput as MappingFindMappingInput,
   type FindMappingOutput as MappingFindMappingOutput,
   type ResolveMethodMappingExactInput as MappingResolveMethodMappingExactInput,
@@ -972,24 +973,28 @@ export class SourceService {
     return this.modSearchService.searchModSource(input);
   }
 
-  private symbolHierarchyReader(version: string, hierarchy?: lifecycle.SymbolHierarchyCache) {
+  private symbolHierarchyReader(version: string, hierarchy?: lifecycle.SymbolHierarchyCache, includeSynthetic = false) {
     return hierarchy && !isUnobfuscatedVersion(version)
-      ? (fqn: string) => lifecycle.readSymbolHierarchy(this, hierarchy, version.trim(), fqn)
+      ? (fqn: string) => lifecycle.readSymbolHierarchy(this, hierarchy, version.trim(), fqn, undefined, includeSynthetic)
       : undefined;
   }
 
   async findMapping(input: FindMappingInput, hierarchy?: lifecycle.SymbolHierarchyCache): Promise<FindMappingOutput> {
-    return this.mappingService.findMapping(input, this.symbolHierarchyReader(input.version, hierarchy));
+    return this.mappingService.findMapping(input, this.symbolHierarchyReader(input.version, hierarchy, true));
   }
 
   async resolveMethodMappingExact(
-    input: ResolveMethodMappingExactInput
+    input: ResolveMethodMappingExactInput,
+    hierarchy?: lifecycle.SymbolHierarchyCache
   ): Promise<ResolveMethodMappingExactOutput> {
-    return this.mappingService.resolveMethodMappingExact(input);
+    return this.mappingService.resolveMethodMappingExact(input, this.symbolHierarchyReader(input.version, hierarchy, true));
   }
 
-  async getClassApiMatrix(input: GetClassApiMatrixInput): Promise<GetClassApiMatrixOutput> {
-    return this.mappingService.getClassApiMatrix(input);
+  async getClassApiMatrix(
+    input: GetClassApiMatrixInput,
+    sourceDescriptors?: Map<ClassApiMatrixRow, string>
+  ): Promise<GetClassApiMatrixOutput> {
+    return this.mappingService.getClassApiMatrix(input, sourceDescriptors);
   }
 
   async checkSymbolExists(

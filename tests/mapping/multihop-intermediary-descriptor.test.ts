@@ -498,3 +498,50 @@ test("a method keeps its overload on every hop", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("without a hierarchy a listed bridge rules out an overload but a plain override can still match", async () => {
+  const { service, root } = await createSplitMappingService("bridge-hops-", [
+    "net.minecraft.Task -> b:",
+    "    1:1:void handle(net.minecraft.Child) -> h",
+    "    2:2:void handle(net.minecraft.Parent) -> h",
+    "    3:3:void start(net.minecraft.Child) -> p",
+    "    4:4:void stop(net.minecraft.Parent) -> p",
+    "    5:5:void start(net.minecraft.Parent) -> q",
+    "    6:6:void register(net.minecraft.Child) -> s",
+    "    7:7:void addPlayer(net.minecraft.Parent) -> s",
+    "net.minecraft.Child -> c:",
+    "net.minecraft.Parent -> d:"
+  ].join("\n"));
+  const gradleUserHome = join(root, "user-home");
+  try {
+    // The bridge of run(Child) is q. No bridge of register(Child) competes with addPlayer(Parent).
+    await writeFabricLoomTinyCache(gradleUserHome, [
+      "tiny\t2\t0\tofficial\tintermediary\tnamed",
+      "c\tb\tnet/minecraft/class_1\tyarn/Task",
+      "\tm\t(Lc;)V\th\tmethod_1\tapply",
+      "\tm\t(Lc;)V\tp\tmethod_2\trun",
+      "\tm\t(Lc;)V\ts\tmethod_3\taddPlayer",
+      "c\tc\tnet/minecraft/class_2\tyarn/Child",
+      "c\td\tnet/minecraft/class_3\tyarn/Parent"
+    ].join("\n"));
+    const unreadable = async () => { throw new Error("offline"); };
+    for (const [name, expected] of [["apply", "handle"], ["addPlayer", "addPlayer"], ["run", undefined]] as const) {
+      const query = {
+        version: "1.21.10", sourceMapping: "yarn", targetMapping: "mojang",
+        owner: "yarn.Task", name, descriptor: "(Lyarn/Parent;)V", gradleUserHome
+      } as const;
+      for (const reader of [undefined, unreadable]) {
+        const strict = await service.resolveMethodMappingExact(query, reader);
+        const ordinary = await service.findMapping({ ...query, kind: "method", signatureMode: "exact" }, reader);
+        assert.equal(strict.resolvedSymbol?.name, expected, `strict ${name}`);
+        assert.equal(ordinary.resolvedSymbol?.name, expected, `default ${name}`);
+        if (reader && name === "addPlayer") {
+          assert.ok(strict.warnings.some(w => w.includes("offline")));
+          assert.ok(ordinary.warnings.some(w => w.includes("offline")));
+        }
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -43,7 +43,7 @@ import { translateServiceSuggestedCall } from "../../src/tools/translation.ts";
 import type { CatalogRuntime, CatalogServices } from "../../src/tools/types.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { withEnv } from "../helpers/env.ts";
-import { TEST_MOJANG_CLIENT_MAPPINGS, TEST_TINY } from "../helpers/mapping-service-fixtures.ts";
+import { createVersionServiceStub, TEST_MOJANG_CLIENT_MAPPINGS, TEST_TINY } from "../helpers/mapping-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 import { startCatalogSession, type CatalogSession, type SessionFrame } from "./catalog-session.ts";
@@ -66,13 +66,74 @@ const JARLESS_VERSION = "1.21.8";
 const HELD_VERSION = "1.21.7";
 const UNOBFUSCATED_VERSION = "26.1";
 const clientJars = new Map<string, Buffer>();
+const overrideDescriptor = "(La/b/P;)La/b/K;";
+const attack = { name: "attack", descriptor: overrideDescriptor, accessFlags: 1 };
+const attackSymbol = {
+  kind: "method", className: "com.mojang.Fighter", memberName: "hit",
+  descriptor: "(Lcom/mojang/Parent;)Lcom/mojang/Child;"
+};
+const taskMethods = ["p", "q"].map(name => ({ name, descriptor: "(La/b/P;)V", accessFlags: 1 }));
+const bufferMethods = [
+  { name: "readByte", descriptor: "()B", accessFlags: 1 },
+  { name: "close", descriptor: "()V", accessFlags: 1 },
+  { name: "clear", descriptor: "()La/b/N;", accessFlags: 1 },
+  { name: "clear", descriptor: "()Lio/netty/buffer/ByteBuf;", accessFlags: 0x1041 },
+  { name: "write", descriptor: "(La/b/M;Ljava/lang/String;)V", accessFlags: 2 }
+];
+const overrideTiny = [
+  "c\ta/b/N\tinter/Buffer\tyarn/Buffer",
+  "c\ta/b/M\tinter/Mode\tyarn/Mode",
+  "c\ta/b/K\tinter/Child\tyarn/Child",
+  "c\ta/b/P\tinter/Parent\tyarn/Parent",
+  "c\ta/b/F\tinter/Fighter\tyarn/Fighter",
+  "c\ta/b/A\tinter/Creature\tyarn/Creature",
+  `\tm\t${overrideDescriptor}\tattack\tmethod_1\tstrike`,
+  "c\ta/b/U\tinter/BaseTask\tyarn/BaseTask",
+  "\tm\t(La/b/P;)V\tq\tmethod_4\trun",
+  "\tm\t(La/b/P;)V\tp\tmethod_5\tfinish",
+  "c\ta/b/T\tinter/Task\tyarn/Task",
+  "\tm\t(La/b/K;)V\tp\tmethod_6\trun",
+  "\tm\t(La/b/K;)V\tq\tmethod_7\tfinish",
+  "c\ta/b/G\tinter/Gaps\tyarn/Gaps",
+  "c\ta/b/R\tinter/Requested\tyarn/Requested",
+  "\tm\t()V\tstart\tmethod_3",
+  ...Array.from({ length: 220 }, (_, i) => `c\ta/b/D${i}\tinter/D${i}\tyarn/D${i}\n\tm\t(I)V\tbusy\tunrelated\tother`),
+  "c\ta/b/Z\tinter/Z\tyarn/Z",
+  "\tm\t(J)V\tbusy\tuseful\tuseful"
+].join("\n");
 /** The parent declares a field and Big has more rows than the default page holds. */
 const EXTRA_CLASS_MAPPINGS = [
+  "com.mojang.Buffer -> a.b.N:",
+  "    byte readByte() -> readByte",
+  "    void close() -> close",
+  "    com.mojang.Buffer clear() -> clear",
+  "    io.netty.buffer.ByteBuf clear() -> clear",
+  "    void write(com.mojang.Mode,java.lang.String) -> write",
+  "com.mojang.Mode -> a.b.M:",
+  "    com.mojang.Mode[] values() -> values",
   "com.mojang.Child -> a.b.K:",
   "com.mojang.Parent -> a.b.P:",
   "    int inherited -> y",
   "    void move(int) -> u",
   "    void move(long) -> v",
+  "com.mojang.Fighter -> a.b.F:",
+  "    com.mojang.Child hit(com.mojang.Parent) -> attack",
+  "    void <init>() -> <init>",
+  "    void <clinit>() -> <clinit>",
+  "com.mojang.Creature -> a.b.A:",
+  "    com.mojang.Child hit(com.mojang.Parent) -> attack",
+  "com.mojang.BaseTask -> a.b.U:",
+  "    void start(com.mojang.Parent) -> q",
+  "    void stop(com.mojang.Parent) -> p",
+  "com.mojang.Task -> a.b.T:",
+  "    void start(com.mojang.Child) -> p",
+  "    void stop(com.mojang.Child) -> q",
+  "    void start(com.mojang.Parent) -> q",
+  "    void stop(com.mojang.Parent) -> p",
+  "com.mojang.Gaps -> a.b.G:",
+  ...Array.from({ length: 52 }, (_, i) => `    void method${i}() -> gap${i}`),
+  "com.mojang.Unlisted -> a.b.Unlisted:",
+  "    void task() -> job",
   "com.mojang.Big -> a.b.B:",
   ...Array.from({ length: 25 }, (_, index) => `    int field${index} -> f${index}`)
 ].join("\n");
@@ -164,6 +225,25 @@ before(async () => {
   ] as const) {
     const path = join(root, `client-${version}.jar`);
     await createJar(path, {
+      "a/b/N.class": buildClassFile({
+        internalName: "a/b/N", superInternalName: "io/netty/buffer/ByteBuf",
+        interfaceInternalNames: ["java/lang/AutoCloseable"], methods: bufferMethods
+      }),
+      "a/b/M.class": buildClassFile({
+        internalName: "a/b/M", superInternalName: "java/lang/Enum", accessFlags: 0x4011,
+        methods: [{ name: "values", descriptor: "()[La/b/M;", accessFlags: 9 }]
+      }),
+      "a/b/F.class": buildClassFile({ internalName: "a/b/F", superInternalName: "a/b/A", methods: [attack] }),
+      "a/b/R.class": buildClassFile({ internalName: "a/b/R", methods: [{ name: "start", descriptor: "()V" }] }),
+      "a/b/A.class": buildClassFile({ internalName: "a/b/A", methods: [attack] }),
+      "a/b/U.class": buildClassFile({ internalName: "a/b/U", methods: taskMethods }),
+      "a/b/T.class": buildClassFile({
+        internalName: "a/b/T", superInternalName: "a/b/U",
+        methods: [
+          ...taskMethods.map(method => ({ ...method, descriptor: "(La/b/K;)V" })),
+          ...taskMethods.map(method => ({ ...method, accessFlags: 0x1041 }))
+        ]
+      }),
       "a/b/K.class": buildClassFile({ internalName: "a/b/K", superInternalName: "a/b/P" }),
       "a/b/P.class": buildClassFile({
         internalName: "a/b/P",
@@ -210,7 +290,7 @@ before(async () => {
   clientJars.set(UNOBFUSCATED_VERSION, readFileSync(unobfuscatedJar));
   const loomCache = join(root, "gradle-home", "caches", "fabric-loom", VERSION);
   mkdirSync(loomCache, { recursive: true });
-  writeFileSync(join(loomCache, "mappings.tiny"), `${TEST_TINY}\n`, "utf8");
+  writeFileSync(join(loomCache, "mappings.tiny"), `${TEST_TINY}\n${overrideTiny}\n`, "utf8");
 
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, "gradle.properties"), `minecraft_version=${VERSION}\n`, "utf8");
@@ -222,7 +302,7 @@ before(async () => {
   writeFileSync(join(olderWorkspace, "build.gradle"), "dependencies {\n  mappings loom.officialMojangMappings()\n}\n", "utf8");
   const projectLoomCache = join(projectLoomWorkspace, ".gradle", "loom-cache", OLDER_VERSION);
   mkdirSync(projectLoomCache, { recursive: true });
-  writeFileSync(join(projectLoomCache, "mappings.tiny"), `${TEST_TINY}\n`, "utf8");
+  writeFileSync(join(projectLoomCache, "mappings.tiny"), `${TEST_TINY}\n${overrideTiny}\n`, "utf8");
   writeFileSync(join(projectLoomWorkspace, "gradle.properties"), `minecraft_version=${OLDER_VERSION}\n`, "utf8");
   writeFileSync(
     join(projectLoomWorkspace, "build.gradle"),
@@ -1208,9 +1288,9 @@ test("every symbol tool validates its examples and rejects unknown, misspelled a
         mapping: "obfuscated",
         toMapping: "intermediary",
         exact: true,
-        symbols: [{ kind: "field", className: "a.b.C", memberName: "d" }]
+        symbols: [{ kind: "field", className: "a.b.C", memberName: "d", descriptor: "I" }]
       },
-      ["symbols.0.kind"]
+      ["symbols.0.descriptor"]
     ],
     ["symbol-map", { target: versionTarget(), mapping: "obfuscated", symbols: [{ kind: "class", className: "a.b.C" }] }, ["toMapping"]],
     [
@@ -1744,5 +1824,250 @@ test("symbol-map reads one hierarchy per class per call for inherited members", 
     const reply = (await runCatalogTool(specOf("symbol-map"), request, injectedRuntime(service))).structuredContent as Envelope;
     assert.equal(read.mock.callCount(), count, JSON.stringify(reply));
     assert.deepEqual(reply.result!.items!.map(item => item.match.memberName), ["y", "u"]);
+  }
+});
+
+test("strict symbol-map finds a declared override in a mixed batch and shares the hierarchy on both routes", async t => {
+  const { sourceService } = await import("../../src/index.ts");
+  const read = t.mock.method(sourceService.explorerService, "getSignature");
+  const symbols = [
+    { kind: "class", className: "a.b.C" },
+    { kind: "field", className: "a.b.C", memberName: "d" },
+    { kind: "method", className: "a.b.C", memberName: "e", descriptor: "(I)V" }
+  ];
+  for (const route of [
+    { target: versionTarget(), toMapping: "intermediary", owner: "inter.Creature", name: "method_1", prefix: "inter" },
+    { target: { kind: "workspace", projectPath: projectLoomWorkspace }, owner: "yarn.Creature", name: "strike", prefix: "yarn" }
+  ]) {
+    const request = { target: route.target, toMapping: route.toMapping, mapping: "obfuscated", symbols };
+    const ordinary = await catalog("symbol-map", request);
+    const count = read.mock.callCount();
+    const mixed = await catalog("symbol-map", { ...request, exact: true });
+    assert.equal(mixed.envelope.error, undefined);
+    assert.deepEqual(statusesOf(mixed), ["ok", "ok", "ok"]);
+    assert.deepEqual(mixed.envelope.result!.items, ordinary.envelope.result!.items);
+    assert.equal(read.mock.callCount(), count, "direct matches need no jar");
+    const override = { kind: "method", className: "a.b.F", memberName: "attack", descriptor: overrideDescriptor };
+    const many = await catalog("symbol-map", {
+      ...request, exact: route.toMapping !== undefined, symbols: Array(50).fill(override)
+    });
+    assert.deepEqual(statusesOf(many), Array(50).fill("ok"));
+    assert.deepEqual(many.envelope.result!.items![0]!.match, {
+      kind: "method", className: route.owner, memberName: route.name,
+      descriptor: `(L${route.prefix}/Parent;)L${route.prefix}/Child;`
+    });
+    assert.equal(read.mock.callCount(), count + 1);
+  }
+});
+
+test("Yarn to Mojang keeps the bridge name when the concrete overloads swap obfuscated names", async t => {
+  const { sourceService } = await import("../../src/index.ts");
+  const read = t.mock.method(sourceService.explorerService, "getSignature");
+  for (const type of ["Child", "Parent"]) {
+    const descriptor = `(Lyarn/${type};)V`;
+    const expectedDescriptor = `(Lcom/mojang/${type};)V`;
+    const symbols = ["run", "finish"].map(memberName => ({ kind: "method", className: "yarn.Task", memberName, descriptor }));
+    const expected = ["start", "stop"].map(memberName => ({
+      kind: "method", className: "com.mojang.Task", memberName, descriptor: expectedDescriptor
+    }));
+    const request = { target: versionTarget(), mapping: "yarn", toMapping: "mojang", symbols };
+    for (const reply of [await catalog("symbol-map", request), await catalog("symbol-map", { ...request, exact: true })]) {
+      assert.deepEqual(reply.envelope.result!.items!.map(item => item.match), expected);
+    }
+    for (const [i, symbol] of symbols.entries()) {
+      const query = {
+        version: VERSION, sourceMapping: "yarn", targetMapping: "mojang",
+        owner: symbol.className, name: symbol.memberName, descriptor
+      } as const;
+      const cache = new Map();
+      const strict = await sourceService.resolveMethodMappingExact(query, cache);
+      const ordinary = await sourceService.findMapping({ ...query, kind: "method", signatureMode: "exact" }, cache);
+      assert.equal(strict.resolvedSymbol?.symbol, `com.mojang.Task.${expected[i].memberName}${expectedDescriptor}`);
+      assert.deepEqual(ordinary.resolvedSymbol, strict.resolvedSymbol);
+    }
+    if (type === "Child") assert.equal(read.mock.callCount(), 0, "concrete overloads map directly");
+  }
+});
+
+test("class-mappings suggestions resolve unchanged declarations, library types and enum values like default symbol-map", async () => {
+  for (const [className, expected] of [
+    ["Buffer", [
+      "clear()Linter/Buffer;", "clear()Lio/netty/buffer/ByteBuf;", "close()V", "readByte()B",
+      "write(Linter/Mode;Ljava/lang/String;)V"
+    ]],
+    ["Mode", ["values()[Linter/Mode;"]]
+  ] as const) {
+    const matrix = await catalog("class-mappings", {
+      version: VERSION, mapping: "mojang", className: `com.mojang.${className}`, kinds: ["method"]
+    });
+    const notice = matrix.envelope.meta.warnings!.find(w => w.code === "missing-method-mapping")!;
+    assert.match(notice.message, /unchanged/);
+    const action = matrix.envelope.meta.nextActions!.find(a => a.tool === "symbol-map")!;
+    assert.equal(action.params.exact, true);
+    assert.equal(action.params.symbols.length, expected.length);
+    const strict = await catalog(action.tool, { ...action.params, detail: "full" });
+    const ordinary = await catalog(action.tool, { ...action.params, exact: false, detail: "full" });
+    assert.deepEqual(statusesOf(strict), expected.map(() => "ok"));
+    assert.deepEqual(strict.envelope.result, ordinary.envelope.result);
+    assert.deepEqual(strict.envelope.meta.warnings, ordinary.envelope.meta.warnings);
+    const matches = strict.envelope.result!.items!.map(item => item.match);
+    assert.ok(matches.every(m => m.className === `inter.${className}`));
+    assert.deepEqual(matches.map(m => m.memberName + m.descriptor).sort(), expected);
+  }
+});
+
+test("workspace compile names include unchanged declarations and their bridges", async () => {
+  const request = {
+    target: { kind: "workspace", projectPath: projectLoomWorkspace }, mapping: "obfuscated",
+    symbols: bufferMethods.map(({ name, descriptor }) => ({
+      kind: "method", className: "a.b.N", memberName: name, descriptor
+    }))
+  };
+  const workspace = await catalog("symbol-map", request);
+  const ordinary = await catalog("symbol-map", { ...request, toMapping: "yarn" });
+  assert.deepEqual(statusesOf(workspace), bufferMethods.map(() => "ok"));
+  assert.deepEqual(workspace.envelope.result!.items, ordinary.envelope.result!.items);
+});
+
+test("a Mojang rename rules out keeping the runtime name when Tiny lacks the intermediary row", async () => {
+  for (const [mapping, className, memberName] of [
+    ["obfuscated", "a.b.P", "u"], ["mojang", "com.mojang.Parent", "move"]
+  ]) {
+    const request = {
+      target: versionTarget(), mapping, toMapping: "intermediary",
+      symbols: [{ kind: "method", className, memberName, descriptor: "(I)V" }]
+    };
+    assert.deepEqual(statusesOf(await catalog("symbol-map", request)), ["not_found"], mapping);
+    const strict = await catalog("symbol-map", { ...request, exact: true });
+    assert.deepEqual(statusesOf(strict), ["not_found"], mapping);
+    assert.deepEqual(strict.envelope.meta.warnings?.map(w => w.message), [
+      `"${className}" declares ${memberName}(I)V, but the intermediary mappings give no name for it.`
+    ]);
+  }
+});
+
+test("an intermediary rename rules out keeping the runtime name when Yarn omits the method", async () => {
+  const query = {
+    target: versionTarget(), mapping: "obfuscated",
+    symbols: [{ kind: "method", className: "a.b.R", memberName: "start", descriptor: "()V" }]
+  };
+  const intermediary = await catalog("symbol-map", { ...query, toMapping: "intermediary", exact: true });
+  assert.equal(intermediary.envelope.result!.items![0].match.memberName, "method_3");
+  const yarn = { ...query, toMapping: "yarn" };
+  assert.deepEqual(statusesOf(await catalog("symbol-map", yarn)), ["not_found"]);
+  const strict = await catalog("symbol-map", { ...yarn, exact: true });
+  assert.deepEqual(statusesOf(strict), ["not_found"]);
+  assert.deepEqual(strict.envelope.meta.warnings?.map(w => w.message), [
+    '"a.b.R" declares start()V, but the yarn mappings give no name for it.'
+  ]);
+});
+
+test("strict symbol-map warns about inheritance in the query namespace", async () => {
+  const { envelope } = await catalog("symbol-map", {
+    target: versionTarget(), mapping: "mojang", toMapping: "obfuscated", exact: true,
+    symbols: [{ kind: "method", className: "com.mojang.Child", memberName: "move", descriptor: "(I)V" }]
+  });
+  assert.equal(envelope.result!.items![0].status, "not_found");
+  assert.ok(envelope.meta.warnings?.some(w => /com\.mojang\.Parent/.test(w.message) && /exact/.test(w.message)));
+});
+
+test("strict misses count and truncate only same-owner or same-descriptor candidates", async () => {
+  const { envelope } = await catalog("symbol-map", {
+    target: versionTarget(), mapping: "obfuscated", toMapping: "intermediary", exact: true, maxCandidates: 1,
+    symbols: ["(J)V", "(D)V", "(I)V"].map(descriptor => ({
+      kind: "method", className: "a.b.R", memberName: "busy", descriptor
+    }))
+  });
+  const [one, none, many] = envelope.result!.items!;
+  assert.equal(one.status, "not_found");
+  assert.equal(one.candidateCount, 1);
+  assert.equal(one.candidates[0].className, "inter.Z");
+  assert.equal(none.candidateCount, 0);
+  assert.equal(many.candidates.length, 1);
+  assert.ok(many.candidateCount > 1);
+  assert.deepEqual(envelope.meta.truncation, [{ field: "items[2].candidates", limitedBy: "maxCandidates" }]);
+});
+
+test("class-mappings offers a runnable strict lookup for gaps on this page without reading the jar", async t => {
+  const { sourceService } = await import("../../src/index.ts");
+  const read = t.mock.method(sourceService.explorerService, "getSignature");
+  const query = { version: VERSION, className: attackSymbol.className, mapping: "mojang", kinds: ["method"] };
+  const { envelope } = await catalog("class-mappings", query);
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal(envelope.result!.rows.find(r => r.mojang.name === "hit").intermediary, undefined);
+  const notices = envelope.meta.warnings?.filter(w => w.code === "missing-method-mapping");
+  assert.equal(notices?.length, 1);
+  assert.equal(notices![0].severity, "info");
+  assert.match(notices![0].message, /overrid.*class or interface.*first declares/i);
+  const action = envelope.meta.nextActions!.find(a => a.tool === "symbol-map")!;
+  assert.deepEqual(action.params, {
+    target: versionTarget(), mapping: "mojang", toMapping: "intermediary", exact: true, symbols: [attackSymbol]
+  });
+  const mapped = await catalog(action.tool, action.params);
+  assert.deepEqual(statusesOf(mapped), ["ok"]);
+  assert.deepEqual(mapped.envelope.result!.items![0].match, {
+    kind: "method", className: "inter.Creature", memberName: "method_1", descriptor: "(Linter/Parent;)Linter/Child;"
+  });
+
+  for (const page of [
+    { ...query, className: "com.mojang.Creature" },
+    { ...query, className: "com.mojang.Unlisted" },
+    { ...query, limit: 1 },
+    { ...query, className: "com.mojang.NamedClass", version: UNOBFUSCATED_VERSION }
+  ]) {
+    const { envelope } = await catalog("class-mappings", page);
+    assert.ok(!envelope.meta.warnings?.some(w => w.code === "missing-method-mapping"));
+    assert.ok(!envelope.meta.nextActions?.some(a => a.tool === "symbol-map"));
+  }
+});
+
+test("class-mappings gives no notice or action when only Yarn names are missing", async () => {
+  const { envelope } = await catalog("class-mappings", {
+    version: VERSION, className: "inter.Requested", mapping: "intermediary", kinds: ["method"]
+  });
+  assert.equal(envelope.result!.classIdentity.yarn, "yarn.Requested");
+  assert.ok(envelope.result!.rows.length);
+  assert.ok(envelope.result!.rows.every(row => row.intermediary && !row.yarn));
+  assert.ok(!envelope.meta.warnings?.some(w => w.code === "missing-method-mapping"));
+  assert.ok(!envelope.meta.nextActions?.some(a => a.tool === "symbol-map"));
+});
+
+test("class-mappings suggests at most 50 gaps after the next page", async () => {
+  const { envelope } = await catalog("class-mappings", {
+    version: VERSION, className: "com.mojang.Gaps", mapping: "mojang", kinds: ["method"], limit: 51
+  });
+  assert.deepEqual(envelope.meta.nextActions?.map(a => a.tool), ["class-mappings", "symbol-map"]);
+  const symbols = envelope.meta.nextActions![1].params.symbols;
+  assert.equal(symbols.length, 50);
+  assert.deepEqual(symbols.map(s => s.memberName), envelope.result!.rows.slice(0, 50).map(r => r.mojang.name));
+  assert.equal(envelope.meta.warnings?.filter(w => w.code === "missing-method-mapping").length, 1);
+});
+
+test("catalog fallback notices name both mapping sources and retain info severity", async () => {
+  const { MappingService } = await import("../../src/mapping-service.ts");
+  const jar = join(root, "intermediary.jar");
+  await createJar(jar, { "mappings/mappings.tiny": TEST_TINY });
+  for (const [priority, message] of [
+    ["loom-first", 'The local Loom cache has no mappings for "1.21.10". Used the mapping files from Maven.'],
+    ["maven-first", 'Could not load mappings for "1.21.10" from Maven. Used the mapping files from the local Loom cache.']
+  ] as const) {
+    const config = buildTestConfig(join(root, priority), {
+      sourceRepos: ["https://repo.test"], mappingSourcePriority: priority
+    });
+    const service = new MappingService(config, createVersionServiceStub(), async url =>
+      priority === "loom-first" && String(url).endsWith(".jar")
+        ? new Response(readFileSync(jar)) : new Response("missing", { status: 404 })
+    );
+    const services = {
+      findMapping: input => service.findMapping({
+        ...input, gradleUserHome: priority === "loom-first" ? join(root, "empty") : process.env.GRADLE_USER_HOME
+      })
+    } as CatalogServices;
+    const reply = await runCatalogTool(specOf("symbol-map"), {
+      target: versionTarget(), mapping: "obfuscated", toMapping: "intermediary", symbols: [{ kind: "class", className: "a.b.C" }]
+    }, injectedRuntime(services));
+    const envelope = reply.structuredContent as Envelope;
+    assert.equal(envelope.result!.items![0].status, "ok");
+    assert.deepEqual(envelope.meta.warnings?.filter(w => /Loom|Maven/.test(w.message)), [{ code: "general", severity: "info", message }]);
   }
 });

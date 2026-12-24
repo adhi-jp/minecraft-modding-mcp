@@ -11,6 +11,7 @@ import {
   CATALOG_TOOL_NAMES,
   aliasDeprecation
 } from "../../src/tools/inventory.ts";
+import { createVersionServiceStub, writeFabricLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
 import {
   MODERN_META,
   legacyHandshake,
@@ -127,6 +128,58 @@ test("a successful alias reply keeps its 8.x envelope and adds meta.deprecated i
     assert.equal(typeof envelope.meta.requestId, "string");
     assert.deepEqual(envelope.meta.deprecated, { replacedBy: ["server-metrics"], removeIn: "10.0.0" });
   }
+});
+
+test("8.x symbol aliases retain file-only misses, unrelated candidates and unannotated matrix rows", async t => {
+  const { sourceService } = await import("../../src/index.ts");
+  const version = "1.21.10";
+  await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tofficial\tintermediary\tnamed",
+    "c\ta/C\ti/Child\ty/Child",
+    "\tm\t(I)V\tx\tmethod_1",
+    "c\ta/B\ti/Base\ty/Base",
+    "\tm\t(I)V\tx\tmethod_1\trun",
+    "c\ta/D\ti/Other\ty/Other",
+    "\tm\t(J)V\tx\tmethod_2\tother"
+  ].join("\n"), version);
+  t.mock.method(sourceService.versionService, "resolveVersionMappings", createVersionServiceStub().resolveVersionMappings);
+  const jar = t.mock.method(sourceService.versionService, "resolveVersionJar", async () => { throw new Error("unexpected read"); });
+  t.mock.method(sourceService.workspaceMappingService, "detectCompileMapping", async () => ({
+    resolved: true, mappingApplied: "yarn", evidence: [], warnings: []
+  }));
+  const common = { version, gradleUserHome: root, sourceMapping: "obfuscated" };
+  const method = { owner: "a.C", name: "x", descriptor: "(I)V" };
+  const invoke = async (tool: string, args: Record<string, unknown>) => {
+    const { envelope } = await call("legacy", tool, args);
+    assert.equal(envelope.error, undefined);
+    return envelope as { result: Record<string, any>; meta: Record<string, any> };
+  };
+  const exact = await invoke("resolve-method-mapping-exact", { ...common, ...method, targetMapping: "yarn" });
+  const workspace = await invoke("resolve-workspace-symbol", { ...common, ...method, projectPath: root, kind: "method" });
+  const analysis = await invoke("analyze-symbol", {
+    ...common, targetMapping: "yarn", task: "exact-map", subject: { kind: "method", ...method }
+  });
+  for (const reply of [exact, workspace]) {
+    assert.equal(reply.result.status, "not_found");
+    assert.equal(reply.result.candidateCount, 2);
+    assert.deepEqual(reply.result.candidates.map(c => c.symbol), ["y.Base.run(I)V", "y.Other.other(J)V"]);
+  }
+  assert.equal(analysis.result.summary.status, "not_found");
+  assert.deepEqual(analysis.result.summary.counts, { candidates: 2 });
+  assert.deepEqual(analysis.meta.warnings, exact.meta.warnings);
+  assert.deepEqual(workspace.meta.warnings, exact.meta.warnings);
+  assert.ok(exact.meta.warnings.some(w => w.includes("use find-mapping")));
+  const matrix = await invoke("get-class-api-matrix", {
+    version, gradleUserHome: root, className: "a.C", classNameMapping: "obfuscated", includeKinds: "method"
+  });
+  assert.deepEqual(matrix.result.rows, [{
+    kind: "method", descriptor: "(I)V", completeness: false,
+    obfuscated: { symbol: "a.C.x(I)V", owner: "a.C", name: "x", descriptor: "(I)V" },
+    intermediary: { symbol: "i.Child.method_1(I)V", owner: "i.Child", name: "method_1", descriptor: "(I)V" }
+  }]);
+  assert.deepEqual(matrix.meta.warnings, ['Minecraft version "1.21.10" does not expose client mappings URL.']);
+  assert.equal(matrix.meta.nextActions, undefined);
+  assert.equal(jar.mock.callCount(), 0);
 });
 
 test("an alias error reply adds meta.deprecated, narrowed to the task's tool when the call names a known task", async () => {

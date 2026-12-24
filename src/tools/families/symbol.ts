@@ -3,7 +3,7 @@ import { z } from "zod";
 import { mapWithConcurrencyLimit } from "../../concurrency.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
-import type { SymbolReference, SymbolResolutionOutput } from "../../mapping/types.js";
+import type { ClassApiMatrixRow, SymbolReference, SymbolResolutionOutput } from "../../mapping/types.js";
 import type { CheckSymbolExistsInput, CheckSymbolExistsOutput, ResolveWorkspaceSymbolOutput } from "../../source-service.js";
 import type { SymbolHierarchyCache } from "../../source/lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "../../source/lifecycle/mapping-helpers.js";
@@ -43,6 +43,7 @@ const SYMBOL_TARGET_KINDS = ["version", "workspace"] as const;
 
 /** Symbols looked up at the same time within one call. */
 const ITEM_CONCURRENCY = 4;
+const MAX_SYMBOLS = 50;
 
 /** A class, field or method as the catalog writes it in requests and replies. */
 type CatalogSymbol = z.output<typeof symbolSchema>;
@@ -56,7 +57,7 @@ type SymbolTarget = {
 const symbolsSchema = z
   .array(symbolSchema)
   .min(1)
-  .max(50)
+  .max(MAX_SYMBOLS)
   .describe("1-50 classes, fields or methods.");
 
 const requiredMapping = mappingSchema.describe("Namespace the names are written in.");
@@ -266,6 +267,13 @@ function mappingFetchFailedWarning(warning: string): CatalogWarning | undefined 
 function catalogServiceWarnings(warnings: readonly string[], tool: SymbolTool): Array<string | CatalogWarning> {
   const kept: Array<string | CatalogWarning> = [];
   for (const warning of warnings) {
+    const fallback = /^Used (Maven|Loom cache) tiny mappings for "(.+)" after an earlier source lookup returned no data\.$/.exec(warning);
+    if (fallback) {
+      kept.push(fallback[1] === "Maven"
+        ? `The local Loom cache has no mappings for "${fallback[2]}". Used the mapping files from Maven.`
+        : `Could not load mappings for "${fallback[2]}" from Maven. Used the mapping files from the local Loom cache.`);
+      continue;
+    }
     const fetchFailed = mappingFetchFailedWarning(warning);
     if (fetchFailed !== undefined) {
       kept.push(fetchFailed);
@@ -521,7 +529,7 @@ const symbolMapInput = z
     exact: z
       .boolean()
       .default(false)
-      .describe("Methods only: match owner, name and full descriptor strictly."),
+      .describe("Require methods to be declared on the given class with the full descriptor. Classes and fields map as usual."),
     nameMode: nameModeSchema,
     signatureMode: signatureModeSchema,
     maxCandidates: maxCandidatesSchema,
@@ -537,25 +545,13 @@ const symbolMapInput = z
         message: '"toMapping" is required with a version target; only a workspace target defaults it.'
       });
     }
-    if (value.exact) {
-      value.symbols.forEach((symbol, index) => {
-        if (symbol.kind !== "method") {
-          ctx.addIssue({
-            code: "custom",
-            path: ["symbols", index, "kind"],
-            message: 'exact: true maps methods only; use kind "method".'
-          });
-        }
-      });
-      requireMethodDescriptors(value.symbols, ctx, "with exact: true");
-      return;
-    }
     if (value.target.kind === "workspace" && value.toMapping === undefined) {
       requireMethodDescriptors(value.symbols, ctx, "to map to the workspace's compile names");
       requireQualifiedClasses(value.symbols, ctx, "to map to the workspace's compile names");
       return;
     }
-    if (value.signatureMode === "exact") requireMethodDescriptors(value.symbols, ctx, 'with signatureMode "exact"');
+    if (value.exact) requireMethodDescriptors(value.symbols, ctx, "with exact: true");
+    else if (value.signatureMode === "exact") requireMethodDescriptors(value.symbols, ctx, 'with signatureMode "exact"');
     if (value.nameMode === "fqcn") requireQualifiedClasses(value.symbols, ctx, 'with nameMode "fqcn"');
   });
 
@@ -564,9 +560,8 @@ type SymbolMapInput = z.output<typeof symbolMapInput>;
 export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
   name: "symbol-map",
   description:
-    "Map 1-50 class, field or method names from mapping to toMapping for a Minecraft version. exact: true maps " +
-    "methods strictly by owner, name and descriptor. A workspace target without toMapping maps to the names the " +
-    "project compiles against. " +
+    "Map 1-50 classes, fields or methods from mapping to toMapping. exact: true matches methods declared on the class " +
+    "by name and full descriptor, including overrides. Classes and fields map as usual. Omit toMapping for workspace compile names. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"mapping":"obfuscated","toMapping":"mojang","symbols":[{"kind":"class","className":"dhl"}]}',
   annotations: { readOnlyHint: true },
   inputSchema: symbolMapInput,
@@ -607,8 +602,9 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
     // Without toMapping, a workspace target maps to the project's compile names; that lookup
     // already matches methods strictly by owner, name and descriptor, with or without exact.
     const toWorkspaceNames = target.kind === "workspace" && input.toMapping === undefined;
+    const hierarchy: SymbolHierarchyCache = new Map();
     const workspaceContext = toWorkspaceNames
-      ? createWorkspaceSymbolContext(projectPath!, call.services.workspaceMappingService)
+      ? createWorkspaceSymbolContext(projectPath!, call.services.workspaceMappingService, hierarchy)
       : undefined;
     // Source and destination name the same names (equal namespaces, or obfuscated
     // and mojang on a version that ships Mojang names): the mapping is the
@@ -617,7 +613,6 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
       input.toMapping !== undefined &&
       (input.mapping === input.toMapping || isUnobfuscatedIdentityPair(version, input.mapping, input.toMapping));
 
-    const hierarchy: SymbolHierarchyCache = new Map();
     const outcomes = await lookUpEach(
       input.symbols,
       call,
@@ -629,7 +624,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
             version,
             mapping: input.mapping,
             nameMode: input.nameMode,
-            signatureMode: input.exact ? "exact" : effectiveSignatureMode(symbol, input.signatureMode),
+            signatureMode: input.exact && symbol.kind === "method" ? "exact" : effectiveSignatureMode(symbol, input.signatureMode),
             maxCandidates: input.maxCandidates,
             projectPath
           }).then((output) => ({
@@ -646,7 +641,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
             maxCandidates: input.maxCandidates
           }, workspaceContext);
         }
-        if (input.exact) {
+        if (input.exact && symbol.kind === "method") {
           return call.services.resolveMethodMappingExact({
             version,
             owner: query.owner!,
@@ -656,7 +651,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
             targetMapping: input.toMapping!,
             maxCandidates: input.maxCandidates,
             ...defined({ projectPath })
-          });
+          }, hierarchy);
         }
         return call.services.findMapping({
           version,
@@ -768,12 +763,13 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
     const kinds = input.kinds === undefined ? undefined : SYMBOL_KINDS.filter((kind) => input.kinds!.includes(kind));
     const includeKinds = kinds !== undefined && kinds.length < SYMBOL_KINDS.length ? kinds : undefined;
     await requireListedVersion(call.services, input.version);
+    const sourceDescriptors = new Map<ClassApiMatrixRow, string>();
     const output = await call.services.getClassApiMatrix({
       version: input.version,
       className: input.className,
       classNameMapping: input.mapping,
       ...defined({ includeKinds, maxRows: input.limit, cursor: input.cursor })
-    });
+    }, sourceDescriptors);
     const warnings: Array<string | CatalogWarning> = catalogServiceWarnings(output.warnings, "class-mappings");
     const nextActions: CatalogNextAction[] = [];
     if (output.unobfuscatedRuntime === true && output.rowCount === 0) {
@@ -818,6 +814,35 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
         },
         reason: "Read the next page."
       });
+    }
+    const missing = output.rows.filter(row => {
+      const entry = row[input.mapping];
+      return row.kind === "method" && !row.intermediary && entry && entry.name !== "<init>" && entry.name !== "<clinit>";
+    });
+    if (output.classIdentity.intermediary && missing.length) {
+      warnings.push({
+        code: "missing-method-mapping",
+        severity: "info",
+        message: "Mapping files may list an overriding method only on the class or interface that first declares it. " +
+          "They may also omit unchanged method names."
+      });
+      const symbols: CatalogSymbol[] = [];
+      for (const row of missing) {
+        const entry = row[input.mapping]!;
+        const descriptor = sourceDescriptors.get(row);
+        if (!entry.owner || !descriptor) continue;
+        symbols.push({ kind: "method", className: entry.owner, memberName: entry.name, descriptor });
+        if (symbols.length === MAX_SYMBOLS) break;
+      }
+      if (symbols.length) {
+        nextActions.push({
+          tool: "symbol-map",
+          params: {
+            target: { kind: "version", version: output.version }, mapping: input.mapping, toMapping: "intermediary", exact: true, symbols
+          },
+          reason: "Check the class hierarchy for missing intermediary method names."
+        });
+      }
     }
     return {
       result: {

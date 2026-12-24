@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test";
 
 import { SourceService } from "../../src/source-service.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
-import { createLoomService, installGradleUserHomeIsolation } from "../helpers/mapping-service-fixtures.ts";
+import { createLoomService, installGradleUserHomeIsolation, writeFabricLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -16,10 +16,13 @@ const tiny = [
   "c\te\tnet/minecraft/Player",
   "c\ta\tnet/minecraft/Child",
   "\tm\t()V\tz\town",
+  "\tm\t()V\tamb\tone",
+  "\tm\t()V\tamb\ttwo",
   "\tm\t()V\t<init>\t<init>",
   "c\tb\tnet/minecraft/Parent",
   "c\tp/c\tnet/minecraft/Base",
   "\tm\t()V\tg\ttick",
+  "\tm\t(Ljava/lang/String;)V\tprint\tshow",
   "\tm\t(La;)Lb;\tm\tmove",
   "\tm\t()Lb;\tv\tcreate",
   "\tm\t()V\ts\tshared",
@@ -28,11 +31,16 @@ const tiny = [
   "\tm\t()V\td\tfirst",
   "\tm\t()D\tx\tgetX",
   "\tm\t()V\ty\tupdate",
+  "\tm\t()V\tprivateMethod\tvirtualOne",
+  "\tm\t()V\tstaticMethod\tvirtualTwo",
   "\tf\tI\tf\tcount",
   "c\tq\tnet/minecraft/Leaf",
   "c\ti\tnet/minecraft/Face",
   "\tm\t()V\td\tsecond",
   "\tm\t()V\tr\trun",
+  "\tm\t()V\tconflict\tleft",
+  "c\tj\tnet/minecraft/OtherFace",
+  "\tm\t()V\tconflict\tright",
   "c\tu\tnet/minecraft/Other",
   "\tm\t()V\tg\totherTick",
   "\tm\t(La;)Lb;\tm\totherMove",
@@ -54,13 +62,14 @@ async function fixture(t: TestContext) {
       internalName: "e", superInternalName: "b", methods: [method("g"), method("m", "(La;)Lb;", 0x1041)]
     }),
     "a.class": buildClassFile({
-      internalName: "a", superInternalName: "b", interfaceInternalNames: ["i"], fields,
+      internalName: "a", superInternalName: "b", interfaceInternalNames: ["i", "j"], fields,
       methods: [
-        method("g"), method("m", "(La;)Lb;", 0x1041), method("r"), method("v", "()La;"),
+        method("g"), method("m", "(La;)Lb;", 0x1041), method("r"), method("v", "()La;"), method("print", "(Ljava/lang/String;)V"),
         method("s"), method("h"), method("k"), method("d"), method("w"), method("z"),
-        method("privateMethod", "()V", 2), method("staticMethod", "()V", 9),
+        method("privateMethod", "()V", 2), method("staticMethod", "()V", 9), method("conflict"),
         method("<init>", "(Lb;)V"), method("<init>", "()V"), method("<clinit>", "()V", 8),
-        method("close"), method("close", "(J)V"), method("compareTo", "(La;)I")
+        method("close"), method("close", "(J)V"), method("compareTo", "(La;)I"), method("get", "()Lb;"),
+        method("clone", "()La;"), method("clone", "()Ljava/lang/Object;", 0x1041)
       ]
     }),
     "b.class": buildClassFile({ internalName: "b", superInternalName: "p/c", methods: [method("g"), method("y")] }),
@@ -68,12 +77,16 @@ async function fixture(t: TestContext) {
       internalName: "p/c", fields,
       methods: [
         method("g"), method("m", "(La;)Lb;"), method("v", "()Lb;"), method("s", "()V", 9),
-        method("h", "()V", 2), method("k", "()V", 0), method("d"), method("x", "()D"), method("y"), method("close")
+        method("h", "()V", 2), method("k", "()V", 0), method("d"), method("x", "()D"), method("y"), method("close"),
+        method("privateMethod"), method("staticMethod"), method("print", "(Ljava/lang/String;)V")
       ]
     }),
     "q.class": buildClassFile({ internalName: "q", superInternalName: "n" }),
     "n.class": buildClassFile({ internalName: "n", superInternalName: "p/c", methods: [method("y"), method("<init>"), method("<clinit>", "()V", 8)] }),
-    "i.class": buildClassFile({ internalName: "i", accessFlags: 0x0601, methods: [method("r"), method("d")] }),
+    "i.class": buildClassFile({
+      internalName: "i", accessFlags: 0x0601, methods: [method("r"), method("d"), method("conflict"), method("get", "()Lb;")]
+    }),
+    "j.class": buildClassFile({ internalName: "j", accessFlags: 0x0601, methods: [method("conflict")] }),
     "closing.class": buildClassFile({
       internalName: "closing", interfaceInternalNames: ["java/lang/AutoCloseable"], methods: [method("w")]
     }),
@@ -296,6 +309,58 @@ test("symbol mapping projects kept names and owner-only initializers", async t =
   assert.deepEqual(reverse.candidates.map(c => c.symbol).sort(), ["a.close()V", "a.close(J)V"]);
 });
 
+test("Yarn renames an interface method kept and omitted by intermediary on a class that declares it", async t => {
+  const { service, root } = await fixture(t);
+  await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tofficial\tmojang",
+    "c\ta\tmojang/Child",
+    "\tm\t()Lb;\tget\tget",
+    "c\ti\tmojang/Face",
+    "\tm\t()Lb;\tget\tget",
+    "c\tb\tmojang/Parent"
+  ].join("\n"));
+  await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tintermediary\tnamed",
+    "c\tnet/minecraft/Child\tyarn/Child",
+    "\tm\t()V\tr\tunrelated",
+    "c\tnet/minecraft/Face\tyarn/Face",
+    "\tm\t()Lnet/minecraft/Parent;\tget\tgetName",
+    "c\tnet/minecraft/Parent\tyarn/Parent"
+  ].join("\n"), version, "yarn-mappings.tiny");
+  const cache = new Map();
+  for (const [sourceMapping, owner, descriptor] of [
+    ["obfuscated", "a", "()Lb;"], ["mojang", "mojang.Child", "()Lmojang/Parent;"]
+  ] as const) {
+    const query = {
+      version, sourceMapping, targetMapping: "yarn", owner, name: "get", descriptor, projectPath: root, gradleUserHome: root
+    } as const;
+    for (const result of [
+      await service.resolveMethodMappingExact(query, cache),
+      await service.findMapping({ ...query, kind: "method", signatureMode: "exact" }, cache)
+    ]) {
+      assert.equal(result.resolvedSymbol?.symbol, "yarn.Face.getName()Lyarn/Parent;", sourceMapping);
+    }
+  }
+  const renamed = await service.resolveMethodMappingExact({
+    version, sourceMapping: "obfuscated", targetMapping: "yarn", owner: "a", name: "r", descriptor: "()V",
+    projectPath: root, gradleUserHome: root
+  }, cache);
+  assert.equal(renamed.status, "not_found", "the interface renames r to run in intermediary");
+
+  // Without the project's official-to-intermediary file, the runtime path goes through Mojang first.
+  await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tmojang\tintermediary",
+    "c\tmojang/Child\tnet/minecraft/Child",
+    "c\tmojang/Face\tnet/minecraft/Face",
+    "c\tmojang/Parent\tnet/minecraft/Parent"
+  ].join("\n"), version, "intermediary.tiny");
+  const longer = await service.resolveMethodMappingExact({
+    version, sourceMapping: "obfuscated", targetMapping: "yarn", owner: "a", name: "get", descriptor: "()Lb;",
+    gradleUserHome: root, projectPath: join(root, "other")
+  }, cache);
+  assert.equal(longer.resolvedSymbol?.symbol, "yarn.Face.getName()Lyarn/Parent;");
+});
+
 test("symbol check finds a method that Tiny omits by its own obfuscated name", async t => {
   const { service, root } = await fixture(t);
   const check = (descriptor: string) => service.checkSymbolExists({
@@ -304,4 +369,153 @@ test("symbol check finds a method that Tiny omits by its own obfuscated name", a
   }, new Map());
   assert.equal((await check("()V")).resolvedSymbol?.symbol, "a.close()V");
   assert.equal((await check("(D)V")).status, "not_found");
+});
+
+test("strict lookup checks only misses and maps declared overrides and unchanged names", async t => {
+  const { service, root, reads } = await fixture(t);
+  const cache = new Map();
+  const map = (name: string, descriptor = "()V") => service.resolveMethodMappingExact({
+    version, owner: "a", name, descriptor, sourceMapping: "obfuscated", targetMapping: "intermediary",
+    projectPath: root, gradleUserHome: root
+  }, cache);
+  assert.equal((await map("z")).resolvedSymbol?.name, "own");
+  assert.equal((await map("amb")).status, "ambiguous");
+  assert.equal((await map("<init>", "(Lb;)V")).status, "not_found");
+  assert.equal((await map("<clinit>")).status, "not_found");
+  assert.equal(reads().length, 0);
+
+  await service.findMapping({
+    version, owner: "a", name: "f", kind: "field", sourceMapping: "obfuscated", targetMapping: "intermediary",
+    projectPath: root, gradleUserHome: root
+  }, cache);
+  assert.equal((await map("g")).resolvedSymbol?.symbol, "net.minecraft.Base.tick()V");
+  assert.equal((await map("r")).resolvedSymbol?.symbol, "net.minecraft.Face.run()V");
+  assert.equal((await map("m", "(La;)Lb;")).resolvedSymbol?.symbol,
+    "net.minecraft.Base.move(Lnet/minecraft/Child;)Lnet/minecraft/Parent;", "the bridge declares this descriptor");
+  assert.equal((await map("print", "(Ljava/lang/String;)V")).resolvedSymbol?.symbol, "net.minecraft.Base.show(Ljava/lang/String;)V");
+  const conflict = await map("conflict");
+  assert.equal(conflict.status, "ambiguous");
+  assert.deepEqual(conflict.candidates.map(c => c.name), ["left", "right"]);
+  assert.ok(conflict.ambiguityReasons?.length);
+  for (const name of ["s", "h", "privateMethod", "staticMethod", "k", "w", "close"]) {
+    assert.equal((await map(name)).resolvedSymbol?.symbol, `net.minecraft.Child.${name}()V`, name);
+  }
+  assert.equal((await map("v", "()La;")).resolvedSymbol?.symbol, "net.minecraft.Child.v()Lnet/minecraft/Child;");
+  const inherited = await map("v", "()Lb;");
+  assert.equal(inherited.status, "not_found", "the child declares a different return type");
+  assert.ok(inherited.warnings.some(w => w.includes('inherits v()Lb; from "p.c"')));
+  assert.equal((await map("absent")).status, "not_found");
+  assert.equal((await map("g", "(Lmissing/Type;)V")).status, "not_found");
+  assert.equal(reads().length, 1);
+});
+
+test("a strict miss with a library type is conclusive only after reading the hierarchy", async t => {
+  const { service, root } = await fixture(t);
+  const query = {
+    version, owner: "net.minecraft.Leaf", name: "show", descriptor: "(Ljava/lang/String;)V",
+    sourceMapping: "intermediary", targetMapping: "obfuscated", projectPath: root, gradleUserHome: root
+  } as const;
+  const inherited = await service.resolveMethodMappingExact(query, new Map());
+  assert.equal(inherited.status, "not_found");
+  assert.ok(inherited.warnings.some(w => w.includes('inherits show(Ljava/lang/String;)V from "net.minecraft.Base"')));
+  assert.ok(!inherited.warnings.some(w => w.includes("exact resolution is unavailable")));
+  assert.ok(!inherited.warnings.some(w => w.includes("declares show")), "the child only inherits it");
+
+  t.mock.method(service.versionService, "resolveVersionJar", async () => { throw new Error("offline"); });
+  for (const cache of [new Map(), undefined]) {
+    const unchecked = await service.resolveMethodMappingExact(query, cache);
+    assert.equal(unchecked.status, "mapping_unavailable");
+    assert.ok(unchecked.warnings.some(w => w.includes("exact resolution is unavailable")));
+  }
+});
+
+test("strict and default mapping agree on every method the child declares", async t => {
+  const { service, root, jarPath } = await fixture(t);
+  const { methods } = await service.explorerService.getSignature({
+    fqn: "a", jarPath, access: "all", includeSynthetic: true
+  });
+  const cache = new Map();
+  for (const { name, jvmDescriptor: descriptor } of methods) {
+    if (name === "<clinit>") continue;
+    const query = {
+      version, owner: "a", name, descriptor, sourceMapping: "obfuscated", targetMapping: "intermediary",
+      projectPath: root, gradleUserHome: root
+    } as const;
+    const ordinary = await service.findMapping({ ...query, kind: "method", signatureMode: "exact" }, cache);
+    const strict = await service.resolveMethodMappingExact(query, cache);
+    assert.equal(strict.status, ["d", "conflict"].includes(name) ? "ambiguous" : "resolved", name + descriptor);
+    assert.equal(strict.status, ordinary.status, name + descriptor);
+    assert.deepEqual(strict.resolvedSymbol, ordinary.resolvedSymbol, name + descriptor);
+    assert.deepEqual(strict.candidates, ordinary.candidates, name + descriptor);
+    assert.deepEqual(strict.ambiguityReasons, ordinary.ambiguityReasons, name + descriptor);
+  }
+});
+
+test("a strict bridge lookup and a name-only covariant method share one hierarchy without ambiguity", async t => {
+  const { service, root, reads } = await fixture(t);
+  const query = {
+    version, owner: "a", name: "clone", sourceMapping: "obfuscated", targetMapping: "intermediary",
+    projectPath: root, gradleUserHome: root
+  } as const;
+  const cache = new Map();
+  const bridge = await service.resolveMethodMappingExact({ ...query, descriptor: "()Ljava/lang/Object;" }, cache);
+  assert.equal(bridge.resolvedSymbol?.symbol, "net.minecraft.Child.clone()Ljava/lang/Object;");
+  const ordinary = await service.findMapping({ ...query, kind: "method" }, cache);
+  assert.equal(ordinary.status, "resolved");
+  assert.equal(ordinary.resolvedSymbol?.symbol, "net.minecraft.Child.clone()Lnet/minecraft/Child;");
+  assert.equal(reads().length, 1);
+});
+
+test("a resolved override skips the bare-name search used for diagnostic candidates", async t => {
+  const { service, root } = await fixture(t);
+  const graph = await service.mappingService["loadGraph"](version, "loom-first", "full", root, root);
+  const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
+  const query = {
+    version, owner: "a", name: "g", descriptor: "()V", sourceMapping: "obfuscated", targetMapping: "intermediary",
+    projectPath: root, gradleUserHome: root
+  } as const;
+  assert.equal((await service.resolveMethodMappingExact(query, new Map())).resolvedSymbol?.symbol, "net.minecraft.Base.tick()V");
+  assert.equal(simple.mock.callCount(), 0);
+  const fileOnly = await service.resolveMethodMappingExact(query);
+  assert.equal(fileOnly.status, "not_found");
+  assert.ok(simple.mock.calls.some(call => call.arguments[0] === "g"));
+});
+
+test("strict lookup distinguishes an override from inheritance even when only a base has a source name", async t => {
+  const { service, root } = await fixture(t);
+  const query = {
+    version, owner: "net.minecraft.Child", descriptor: "()V",
+    sourceMapping: "intermediary" as const, targetMapping: "obfuscated" as const,
+    projectPath: root, gradleUserHome: root
+  };
+  const cache = new Map();
+  const own = await service.resolveMethodMappingExact({ ...query, name: "tick" }, cache);
+  assert.equal(own.resolvedSymbol?.symbol, "a.g()V", "the runtime name belongs to the class itself");
+  const ordinary = await service.findMapping({ ...query, kind: "method", name: "tick", signatureMode: "exact" }, cache);
+  assert.deepEqual(own.resolvedSymbol, ordinary.resolvedSymbol);
+  assert.equal((await service.resolveMethodMappingExact({ ...query, name: "g" }, cache)).status, "not_found");
+  const inherited = await service.resolveMethodMappingExact({ ...query, name: "update" }, cache);
+  assert.equal(inherited.status, "not_found");
+  assert.ok(inherited.warnings.some(w => /net\.minecraft\.Parent/.test(w) && /exact/.test(w)), inherited.warnings.join("\n"));
+  for (const name of ["close", "privateMethod", "staticMethod"]) {
+    assert.equal((await service.resolveMethodMappingExact({ ...query, name }, cache)).resolvedSymbol?.symbol, `a.${name}()V`);
+  }
+});
+
+test("strict lookup keeps the file verdict and the ordinary hierarchy warning on a failed read", async t => {
+  const { service, root } = await fixture(t);
+  const jar = t.mock.method(service.versionService, "resolveVersionJar", async () => { throw new Error("offline"); });
+  const query = {
+    version, owner: "a", name: "g", descriptor: "()V",
+    sourceMapping: "obfuscated" as const, targetMapping: "intermediary" as const,
+    projectPath: root, gradleUserHome: root
+  };
+  const cache = new Map();
+  const strict = await service.resolveMethodMappingExact(query, cache);
+  assert.equal(strict.status, "not_found");
+  const warning = 'Inherited members of "a" could not be checked: offline';
+  assert.ok(strict.warnings.includes(warning));
+  const ordinary = await service.findMapping({ ...query, kind: "method", signatureMode: "exact" }, cache);
+  assert.ok(ordinary.warnings.includes(warning));
+  assert.equal(jar.mock.callCount(), 1);
 });

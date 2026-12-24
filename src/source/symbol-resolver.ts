@@ -7,14 +7,16 @@ import type {
 } from "../source-service.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
 import type { WorkspaceCompileMappingOutput, WorkspaceMappingService } from "../workspace-mapping-service.js";
+import type { SymbolHierarchyCache } from "./lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "./lifecycle/mapping-helpers.js";
 import { runUnobfuscatedRuntimeCheck } from "./lifecycle/runtime-check.js";
 
 /** Lazy workspace preparation shared only by the symbols in one catalog request. */
-export function createWorkspaceSymbolContext(projectPath: string, service: WorkspaceMappingService) {
+export function createWorkspaceSymbolContext(projectPath: string, service: WorkspaceMappingService, hierarchy?: SymbolHierarchyCache) {
   let detection: Promise<WorkspaceCompileMappingOutput> | undefined;
   let readableBuild: Promise<boolean> | undefined;
   return {
+    hierarchy,
     detectCompileMapping: () => detection ??= Promise.resolve().then(() => service.detectCompileMapping({ projectPath })),
     hasReadableBuildScript: () => readableBuild ??= Promise.resolve().then(() => service.hasReadableBuildScript(projectPath))
   };
@@ -259,7 +261,7 @@ export async function resolveWorkspaceSymbol(
   if (kind === "method") {
     const methodOwner = owner as string;
     const methodDescriptor = descriptor as string;
-    const exact = await svc.mappingService.resolveMethodMappingExact({
+    const exact = await svc.resolveMethodMappingExact({
       version,
       owner: methodOwner,
       name,
@@ -270,7 +272,7 @@ export async function resolveWorkspaceSymbol(
       projectPath,
       gradleUserHome: input.gradleUserHome,
       maxCandidates: input.maxCandidates
-    });
+    }, workspace.hierarchy);
 
     return {
       ...exact,
