@@ -4,7 +4,7 @@ import test from "node:test";
 
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
-import { StdioSupervisor } from "../../src/stdio-supervisor.ts";
+import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 
 /**
  * Per-request era carriage — the supervisor captures the admission-time era
@@ -457,9 +457,10 @@ test("captured context never leaks into worker-exit synthesis or queue-limit rep
 
   // Queue-limit reply: worker down, fill the queue, then overflow with a
   // context-carrying modern call.
-  supervisor.handleClientMessage(modernCall(11, sentinel));
-  supervisor.handleClientMessage(modernCall(12, sentinel));
-  assert.equal(supervisor.queuedRequests.length, 2, "precondition: the supervisor queue must be full");
+  for (let i = 0; i < MAX_SUPERVISOR_QUEUE; i++) {
+    supervisor.handleClientMessage(modernCall(100 + i, sentinel));
+  }
+  assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE, "precondition: the supervisor queue must be full");
   supervisor.handleClientMessage(modernCall(13, sentinel));
   const limitReply = outbound.find((message) => (message as { id?: unknown }).id === 13);
   assert.ok(limitReply, "the overflow modern call must receive a queue-limit reply");

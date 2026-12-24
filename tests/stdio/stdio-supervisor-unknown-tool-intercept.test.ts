@@ -8,7 +8,7 @@ import test from "node:test";
 import { z } from "zod";
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
-import { StdioSupervisor } from "../../src/stdio-supervisor.ts";
+import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 import {
   clearRegisteredToolsForTest,
   registerToolSchema
@@ -490,10 +490,10 @@ test("white-box: a queue-overflow legacy registry-miss keeps the queue-limit env
   const { supervisor, outbound } = createHarness({ workerReady: false });
   legacyHandshakeFrames(supervisor);
 
-  // Two registered calls fill the queue while the worker is down.
-  supervisor.handleClientMessage(claimlessCall(81, "list-versions"));
-  supervisor.handleClientMessage(claimlessCall(82, "list-versions"));
-  assert.equal(supervisor.queuedRequests.length, 2, "precondition: the supervisor queue is full");
+  for (let i = 0; i < MAX_SUPERVISOR_QUEUE; i++) {
+    supervisor.handleClientMessage(claimlessCall(100 + i, "list-versions"));
+  }
+  assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE, "precondition: the supervisor queue is full");
 
   supervisor.handleClientMessage(claimlessCall(83, "batch-class-source"));
 

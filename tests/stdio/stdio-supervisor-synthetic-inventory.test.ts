@@ -7,7 +7,7 @@ import test from "node:test";
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
 import { validateProjectSchema } from "../../src/entry-tools/validate-project-service.ts";
-import { StdioSupervisor } from "../../src/stdio-supervisor.ts";
+import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 import { getToolSchema, registerToolSchema } from "../../src/tool-schema-registry.ts";
 import { emptySchema } from "../../src/tool-schemas.ts";
 import { assertDeprecationCarried, stripDeprecation } from "../aliases/deprecation.ts";
@@ -61,7 +61,12 @@ if (getToolSchema("validate-project") === undefined) {
 }
 
 function readFixture(name: string): Record<string, unknown> {
-  return JSON.parse(readFileSync(join(FIXTURES_DIR, name), "utf8")) as Record<string, unknown>;
+  // The capture predates the larger FIFO. Update only its two counts in both
+  // normalized text and structuredContent, leaving the recorded replies intact.
+  return JSON.parse(readFileSync(join(FIXTURES_DIR, name), "utf8"), (key, value) =>
+    name === "overflow-toolscall.json" && (key === "maxQueued" || key === "queuedCount")
+      ? MAX_SUPERVISOR_QUEUE : value
+  );
 }
 
 /**
@@ -316,7 +321,7 @@ function repliesFor(outbound: JSONRPCMessage[], id: number | string): JSONRPCMes
   return outbound.filter((message) => "id" in message && message.id === id);
 }
 
-/** Drives the overflow session exactly as the capture harness did (ids 1-6). */
+/** Keep ids 5 and 6 for the captured overflow replies in both eras. */
 function driveOverflowSession(era: "legacy" | "modern"): ReturnType<typeof createHarness> {
   const harness = createHarness(1);
   const { supervisor, children } = harness;
@@ -326,11 +331,12 @@ function driveOverflowSession(era: "legacy" | "modern"): ReturnType<typeof creat
   if (era === "legacy") {
     legacyHandshake(supervisor, children[0]);
   }
-  // R1 occupies the worker (pending); V arms the validate barrier from the
-  // queue; N1 fills the queue to MAX_SUPERVISOR_QUEUE=2; id 5 overflows.
+  // The queued validate barrier occupies the first slot while id 2 runs.
   supervisor.handleClientMessage(call(2, "get-runtime-metrics"));
   supervisor.handleClientMessage(call(3, "validate-project", { projectPath: "/workspace/example-mod" }));
-  supervisor.handleClientMessage(call(4, "get-runtime-metrics"));
+  for (let i = 1; i < MAX_SUPERVISOR_QUEUE; i++) {
+    supervisor.handleClientMessage(call(1000 + i, "get-runtime-metrics"));
+  }
   supervisor.handleClientMessage(call(5, "get-runtime-metrics"));
   const other = era === "legacy"
     ? ({ jsonrpc: "2.0", id: 6, method: "resources/list", params: {} } as JSONRPCRequest)
@@ -438,7 +444,7 @@ function assertLateResponseDiscarded(
 // Legacy byte-compat guard: fixture-identical shapes
 // ---------------------------------------------------------------------------
 
-test("legacy overflow replies stay byte-identical to the premigration overflow fixtures", () => {
+test("legacy overflow replies match the premigration fixtures with the current queue capacity", () => {
   const harness = driveOverflowSession("legacy");
   const overflowFixture = readFixture("overflow-toolscall.json");
   const otherFixture = readFixture("overflow-other.json");

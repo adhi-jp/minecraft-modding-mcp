@@ -253,7 +253,7 @@ are in `references/failure-handling.md`.
   generator): a second first-time decompile, remap, or registry generation
   waits for the first.
 - `project-validate`, and `mixin-validate` with `discover: true`, run alone
-  under a 120-second deadline that includes queue time; up to two more wait,
+  under a 120-second deadline that includes queue time. Up to 32 more wait,
   and a further one fails with `ERR_LIMIT_EXCEEDED` (`meta.queue`).
   `mixin-validate` with `source`, `paths`, or `configPaths` and
   `access-validate` have no deadline.

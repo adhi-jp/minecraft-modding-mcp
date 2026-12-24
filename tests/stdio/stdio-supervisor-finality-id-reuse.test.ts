@@ -3,7 +3,7 @@ import test from "node:test";
 
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
-import { StdioSupervisor } from "../../src/stdio-supervisor.ts";
+import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 
 /**
  * Finality entitlement under client-side id reuse.
@@ -134,16 +134,16 @@ test("a queue-limit reply for a reused live id must not settle the live validate
     "validate-project must be forwarded to the worker"
   );
 
-  // Two requests queue behind the barrier (MAX_SUPERVISOR_QUEUE = 2)...
-  supervisor.handleClientMessage(claimlessCall(8, "list-versions"));
-  supervisor.handleClientMessage(claimlessCall(9, "list-versions"));
+  for (let i = 0; i < MAX_SUPERVISOR_QUEUE; i++) {
+    supervisor.handleClientMessage(claimlessCall(8 + i, "list-versions"));
+  }
   assert.equal(
     workerWrites.some((frame) => frame.includes('"id":8')),
     false,
     "id 8 must be queued behind the validate barrier"
   );
 
-  // ...and a THIRD request REUSING the live id 7 overflows the queue. The
+  // A request reusing the live id 7 overflows the queue. The
   // queue-limit reply answers the duplicate id 7 — that is fine — but it must
   // not touch the live validate-project entry that shares the id.
   supervisor.handleClientMessage(claimlessCall(7, "list-versions"));

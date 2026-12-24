@@ -256,6 +256,7 @@ async function managedSupervisor(): Promise<{
 }
 
 test("in the legacy era a queue-overflow reply to a switched-off alias equals the one to an unknown tool", async () => {
+  const { MAX_SUPERVISOR_QUEUE } = await import("../../src/stdio-supervisor.ts");
   const { supervisor, workers, outbound } = await managedSupervisor();
   supervisor.handleClientMessage({
     jsonrpc: "2.0",
@@ -271,11 +272,11 @@ test("in the legacy era a queue-overflow reply to a switched-off alias equals th
   supervisor.handleClientMessage({ jsonrpc: "2.0", method: "notifications/initialized" } as JSONRPCMessage);
   const call = (id: number, name: string, args: Record<string, unknown> = {}) =>
     supervisor.handleClientMessage({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } } as JSONRPCMessage);
-  // One running call, a queued long-running barrier and one more queued call
+  // One running call, then a queued long-running barrier and queued calls that
   // fill the queue, so the next two calls overflow before any name check.
   call(2, CATALOG_PROBE);
   call(3, "project-validate", { projectPath: "/workspace/example-mod" });
-  call(4, CATALOG_PROBE);
+  for (let i = 1; i < MAX_SUPERVISOR_QUEUE; i++) call(100 + i, CATALOG_PROBE);
   call(5, "validate-project", { task: "mixin" });
   call(6, "no-such-tool");
 

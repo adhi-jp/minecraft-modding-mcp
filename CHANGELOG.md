@@ -71,6 +71,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `project-validate` no longer reports an error for `minecraft.artifact.resolved` only because the names of the client JAR could not be confirmed.
 - When Minecraft sources are not available in Yarn or intermediary names, the reply now offers steps that work: resolve the version in Mojang names, then pass its `artifactId` together with the names you use.
 - `mod-remap` now warns that mixins keep some names of the input JAR, such as `@Shadow` members and the names in the refmap.
+- Up to 32 calls can now wait while `project-validate`, or `mixin-validate` with `discover: true`, is running. Previously the third waiting call failed with `ERR_LIMIT_EXCEEDED`. A call that reaches its deadline while it waits now says that it never started.
 
 ### Performance
 

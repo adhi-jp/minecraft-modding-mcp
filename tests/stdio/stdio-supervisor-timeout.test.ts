@@ -11,6 +11,7 @@ import { compareMinecraftSchema } from "../../src/entry-tools/compare-minecraft-
 import { validateProjectSchema } from "../../src/entry-tools/validate-project-service.ts";
 import { encodeJsonRpcMessage, JsonRpcFrameReader, type ConcreteFramingMode } from "../../src/json-rpc-framing.ts";
 import {
+  MAX_SUPERVISOR_QUEUE,
   buildSupervisorQueueLimitReply,
   buildSyntheticCallToolResult,
   buildValidateProjectTimeoutReply,
@@ -141,38 +142,29 @@ for (const framing of ["line", "content-length"] as const) test(`running timeout
     method: "tools/call",
     params: { name: "validate-project", arguments: { task: "project-summary", subject: { kind: "project", path: "." } } }
   }, framing);
+  const overflowId = 3 + MAX_SUPERVISOR_QUEUE;
+  for (let id = 3; id <= overflowId; id++) {
+    send(child, {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "list-versions", arguments: {} }
+    }, framing);
+  }
   send(child, {
     jsonrpc: "2.0",
-    id: 3,
-    method: "tools/call",
-    params: { name: "list-versions", arguments: {} }
-  }, framing);
-  send(child, {
-    jsonrpc: "2.0",
-    id: 4,
-    method: "tools/call",
-    params: { name: "list-versions", arguments: {} }
-  }, framing);
-  send(child, {
-    jsonrpc: "2.0",
-    id: 5,
-    method: "tools/call",
-    params: { name: "list-versions", arguments: {} }
-  }, framing);
-  send(child, {
-    jsonrpc: "2.0",
-    id: 6,
+    id: overflowId + 1,
     method: "resources/read",
     params: { uri: "mc://versions" }
   }, framing);
 
-  const overflow = await replies.next(5, 2_000);
+  const overflow = await replies.next(overflowId, 2_000);
   const overflowResult = overflow.result as { structuredContent?: { error?: { code?: string }; meta?: { queue?: { queuedCount?: number } } } };
   assert.equal(overflowResult.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
-  assert.equal(overflowResult.structuredContent?.meta?.queue?.queuedCount, 2);
-  assert.deepEqual(await replies.next(6, 2_000), {
+  assert.equal(overflowResult.structuredContent?.meta?.queue?.queuedCount, MAX_SUPERVISOR_QUEUE);
+  assert.deepEqual(await replies.next(overflowId + 1, 2_000), {
     jsonrpc: "2.0",
-    id: 6,
+    id: overflowId + 1,
     error: { code: -32000, message: "MCP supervisor request queue is full." }
   });
 
@@ -529,7 +521,7 @@ test("project-validate and a project-wide mixin-validate get the deadline, and t
 
   type TimeoutReply = {
     structuredContent?: {
-      error?: { code?: string; detail?: string; suggestedCall?: unknown };
+      error?: { code?: string; detail?: string; hints?: string[]; suggestedCall?: unknown };
       meta?: { timeout?: { tool?: string; phase?: string; workerRestartInitiated?: boolean } };
     };
   };
@@ -545,7 +537,8 @@ test("project-validate and a project-wide mixin-validate get the deadline, and t
   // and its own deadline ran out in the queue.
   const queued = (await replies.next(82, 5_000)).result as TimeoutReply;
   assert.equal(queued.structuredContent?.error?.code, "ERR_TOOL_TIMEOUT");
-  assert.equal(queued.structuredContent?.error?.detail, "mixin-validate exceeded its 10000 ms deadline.");
+  assert.equal(queued.structuredContent?.error?.detail, "mixin-validate waited behind other calls until its 10000 ms deadline and did not start.");
+  assert.deepEqual(queued.structuredContent?.error?.hints, ["Retry after the earlier calls have answered."]);
   assert.equal(queued.structuredContent?.meta?.timeout?.tool, "mixin-validate");
   assert.equal(queued.structuredContent?.meta?.timeout?.phase, "queue");
   assert.equal(queued.structuredContent?.meta?.timeout?.workerRestartInitiated, false);

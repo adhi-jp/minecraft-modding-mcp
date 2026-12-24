@@ -4,7 +4,7 @@ import test from "node:test";
 
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
-import { StdioSupervisor } from "../../src/stdio-supervisor.ts";
+import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 import { skipWithoutCapability } from "../helpers/runtime-capabilities.ts";
 
 type Harness = {
@@ -213,13 +213,19 @@ const ORDINARY_MIXIN_VALIDATE_ARGS: ReadonlyArray<readonly [label: string, args:
   ["no input form", {}]
 ];
 
+function fillQueue(supervisor: Harness): void {
+  for (let i = supervisor.queuedRequests.length; i < MAX_SUPERVISOR_QUEUE; i++) {
+    supervisor.handleClientMessage(modernCall(100 + i, "list-versions"));
+  }
+  assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE);
+}
+
 for (const [label, tool, args] of LONG_RUNNING_CALLS) {
-  test(`running ${label} barrier queues two requests, forwards notifications, and overflows the third`, (t) => {
+  test(`running ${label} barrier queues requests to capacity, forwards notifications, and rejects overflow`, (t) => {
     const { supervisor, outbound, workerWrites } = createHarness();
     t.after(() => clearHarnessTimers(supervisor));
     supervisor.handleClientMessage(modernCall(1, tool, args));
-    supervisor.handleClientMessage(modernCall(2, "list-versions"));
-    supervisor.handleClientMessage(modernCall(3, "list-versions"));
+    fillQueue(supervisor);
     const writesBeforeNotification = workerWrites.length;
     supervisor.handleClientMessage({
       jsonrpc: "2.0",
@@ -227,12 +233,12 @@ for (const [label, tool, args] of LONG_RUNNING_CALLS) {
       params: { _meta: modernMeta(), progressToken: "p", progress: 1 }
     } as JSONRPCMessage);
     assert.equal(workerWrites.length, writesBeforeNotification + 1);
-    assert.equal(supervisor.queuedRequests.length, 2);
+    assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE);
 
     supervisor.handleClientMessage(modernCall(4, "list-versions"));
     const overflow = outbound.at(-1) as { result?: { structuredContent?: { error?: { code?: string }; meta?: { queue?: { queuedCount?: number } } } } };
     assert.equal(overflow.result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
-    assert.equal(overflow.result?.structuredContent?.meta?.queue?.queuedCount, 2);
+    assert.equal(overflow.result?.structuredContent?.meta?.queue?.queuedCount, MAX_SUPERVISOR_QUEUE);
 
     supervisor.handleClientMessage({
       jsonrpc: "2.0",
@@ -286,6 +292,17 @@ test("a deadline fired for the id of an ordinary mixin-validate call leaves the 
   assert.deepEqual(outbound, [], "no timeout reply");
   assert.equal(recoveries, 0, "the worker is not replaced");
   assert.ok(supervisor.pendingRequests.has("number:2"), "the call is still waiting for the worker's answer");
+});
+
+test("three class comparisons wait for mixin discovery and then dispatch in order", (t) => {
+  const { supervisor, outbound, workerWrites } = createHarness();
+  t.after(() => clearHarnessTimers(supervisor));
+  supervisor.handleClientMessage(modernCall(1, "mixin-validate", { discover: true, projectPath: PROJECT_PATH }));
+  for (const id of [2, 3, 4]) supervisor.handleClientMessage(modernCall(id, "class-diff"));
+  assert.deepEqual(outbound, []);
+  assert.deepEqual(forwardedIds(workerWrites), [1]);
+  supervisor.handleWorkerMessage(supervisor.child as FakeChild, { jsonrpc: "2.0", id: 1, result: { content: [] } });
+  assert.deepEqual(forwardedIds(workerWrites), [1, 2, 3, 4]);
 });
 
 test("an ordinary mixin-validate call queued behind a long-running call is drained beside the call after it", (t) => {
@@ -349,14 +366,13 @@ test("overflowing validate-project never acquires a deadline timer or barrier", 
   supervisor.liveChildren.add(child);
 
   supervisor.handleClientMessage(modernCall(7, "validate-project"));
-  supervisor.handleClientMessage(modernCall(8, "list-versions"));
-  supervisor.handleClientMessage(modernCall(9, "list-versions"));
+  fillQueue(supervisor);
   assert.equal(scheduled, 1);
   supervisor.handleClientMessage(modernCall(10, "validate-project"));
 
   assert.equal(scheduled, 1);
   assert.equal(supervisor.validateBarrierKey, "number:7");
-  assert.equal(supervisor.queuedRequests.length, 2);
+  assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE);
   assert.equal((outbound.at(-1) as { result?: { structuredContent?: { error?: { code?: string } } } }).result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
 });
 
@@ -365,9 +381,10 @@ test("queued validate barrier counts as one FIFO slot and cancellation releases 
   t.after(() => clearHarnessTimers(supervisor));
   supervisor.handleClientMessage(modernCall(10, "list-versions"));
   supervisor.handleClientMessage(modernCall(11, "validate-project"));
-  supervisor.handleClientMessage(modernCall(12, "list-versions"));
+  assert.equal(supervisor.queuedRequests.length, 1);
+  fillQueue(supervisor);
   supervisor.handleClientMessage(modernCall(13, "list-versions"));
-  assert.equal(supervisor.queuedRequests.length, 2);
+  assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE);
   assert.equal((outbound.at(-1) as { result?: { structuredContent?: { error?: { code?: string } } } }).result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
 
   const writesBeforeCancel = workerWrites.length;
@@ -377,8 +394,21 @@ test("queued validate barrier counts as one FIFO slot and cancellation releases 
     params: { requestId: 11 }
   } as JSONRPCMessage);
   assert.equal(supervisor.queuedRequests.length, 0);
-  assert.equal(workerWrites.length, writesBeforeCancel + 1);
+  assert.equal(workerWrites.length, writesBeforeCancel + MAX_SUPERVISOR_QUEUE - 1);
   assert.equal(outbound.some((entry) => "id" in entry && entry.id === 11), false);
+});
+
+test("a queued project-validate deadline explains why the worker never started the call", (t) => {
+  const { supervisor, outbound, workerWrites } = createHarness();
+  t.after(() => clearHarnessTimers(supervisor));
+  supervisor.handleClientMessage(modernCall(20, "list-versions"));
+  supervisor.handleClientMessage(modernCall(21, "project-validate", { projectPath: PROJECT_PATH }));
+  supervisor.handleValidateProjectDeadline("number:21");
+  const response = outbound.at(-1) as { result: { structuredContent: { error: { detail: string; hints: string[] } } } };
+  const { error } = response.result.structuredContent;
+  assert.deepEqual(forwardedIds(workerWrites), [20]);
+  assert.equal(error.detail, "project-validate waited behind other calls until its 10000 ms deadline and did not start.");
+  assert.deepEqual(error.hints, ["Retry after the earlier calls have answered."]);
 });
 
 test("queue deadline returns phase queue without worker recovery", (t) => {
@@ -545,7 +575,7 @@ test("outbound failure cannot prevent one running-timeout recovery", (t) => {
   assert.equal(supervisor.pendingRequests.size, 0);
 });
 
-test("unavailable worker queue enforces the same two-request overflow bound", () => {
+test("unavailable worker queue enforces the same overflow bound", () => {
   const outbound: JSONRPCMessage[] = [];
   const supervisor = new StdioSupervisor({
     entryFile: "fixture.ts",
@@ -553,11 +583,10 @@ test("unavailable worker queue enforces the same two-request overflow bound", ()
   } as never) as unknown as Harness;
   supervisor.scheduleRestart = () => {};
 
-  supervisor.handleClientMessage(modernCall(36, "list-versions"));
-  supervisor.handleClientMessage(modernCall(37, "list-versions"));
+  fillQueue(supervisor);
   supervisor.handleClientMessage(modernCall(38, "list-versions"));
 
-  assert.equal(supervisor.queuedRequests.length, 2);
+  assert.equal(supervisor.queuedRequests.length, MAX_SUPERVISOR_QUEUE);
   assert.equal((outbound[0] as { result?: { structuredContent?: { error?: { code?: string } } } }).result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
   assert.deepEqual(
     (outbound[0] as { result?: { structuredContent?: { meta?: { deprecated?: unknown } } } }).result?.structuredContent?.meta?.deprecated,

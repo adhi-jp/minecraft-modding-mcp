@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 
 import {
+  MAX_SUPERVISOR_QUEUE,
   buildExitTimestampGroups,
   buildLegacyJsonRpcError,
   buildSyntheticCallToolResult,
@@ -180,7 +181,7 @@ test("supervisor queue overflow tool result has the exact public envelope", () =
     meta: {
       synthetic: true,
       syntheticSource: "supervisor",
-      queue: { reason: "supervisor-request-queue", maxQueued: 2, queuedCount: 2 }
+      queue: { reason: "supervisor-request-queue", maxQueued: MAX_SUPERVISOR_QUEUE, queuedCount: MAX_SUPERVISOR_QUEUE }
     }
   });
   const content = result.content as Array<{ type: string; text: string }>;
@@ -199,6 +200,33 @@ test("supervisor queue overflow non-tool result is a raw JSON-RPC error without 
       error: { code: -32000, message: "MCP supervisor request queue is full." }
     }
   );
+});
+
+test("only catalog queue timeouts advise waiting for earlier calls to answer", () => {
+  for (const toolName of ["validate-project", "project-validate", "mixin-validate"]) {
+    const reply = supervisorModule.buildValidateProjectTimeoutReply({
+      request: { id: 7, method: "tools/call", toolName, startedAt: 0 },
+      phase: "queue",
+      deadlineMs: 120_000,
+      now: 120_000,
+      workerRestartInitiated: false
+    });
+    const { error, meta } = reply.result.structuredContent as {
+      error: Record<string, unknown>; meta: { timeout: Record<string, unknown> }
+    };
+    assert.equal(error.code, "ERR_TOOL_TIMEOUT");
+    assert.equal(error.status, 408);
+    assert.equal(meta.timeout.tool, toolName);
+    assert.equal(meta.timeout.phase, "queue");
+    assert.equal(meta.timeout.workerRestartInitiated, false);
+    if (toolName === "validate-project") {
+      assert.equal(error.detail, "validate-project exceeded its 120000 ms deadline.");
+      assert.deepEqual(error.hints, ["Retry the request or narrow the validation scope."]);
+    } else {
+      assert.equal(error.detail, `${toolName} waited behind other calls until its 120000 ms deadline and did not start.`);
+      assert.deepEqual(error.hints, ["Retry after the earlier calls have answered."]);
+    }
+  }
 });
 
 test("validate-project timeout result uses the standard envelope and exact timeout metadata", () => {

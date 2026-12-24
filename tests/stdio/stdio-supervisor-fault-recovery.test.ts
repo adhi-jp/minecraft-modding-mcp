@@ -5,7 +5,7 @@ import test from "node:test";
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
 import { encodeJsonRpcMessage, JsonRpcFrameReader } from "../../src/json-rpc-framing.ts";
-import { StdioSupervisor } from "../../src/stdio-supervisor.ts";
+import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 
 /**
  * Three ways a request could still be stranded, all of them on a path that is
@@ -234,12 +234,7 @@ function createFixture(): Fixture {
 
 /** Fills the supervisor queue to its limit with plausible, inert entries. */
 function fillQueue(supervisor: Harness): void {
-  for (const id of [901, 902]) {
-    supervisor.queuedRequests.push({
-      message: modernCall(id, "list-versions"),
-      pending: { id, method: "tools/call" }
-    });
-  }
+  for (let i = 0; i < MAX_SUPERVISOR_QUEUE; i++) queueRequest(supervisor, 901 + i);
 }
 
 /**

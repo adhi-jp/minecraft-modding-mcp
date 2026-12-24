@@ -75,7 +75,7 @@ const MAX_WORKER_STARTUP_WATCHDOG_MS = 30_000;
  * without bound. See handleWorkerStderr.
  */
 const MAX_WORKER_STDERR_LINE_BYTES = 64 * 1024;
-const MAX_SUPERVISOR_QUEUE = 2;
+export const MAX_SUPERVISOR_QUEUE = 32;
 /**
  * Hard ceiling on retained response-finality tombstones (see
  * syntheticTombstones). Retention is normally bounded per worker generation,
@@ -667,6 +667,7 @@ export function buildValidateProjectTimeoutReply(
   // meta.nextActions; the 8.x reply keeps its frozen shape.
   const catalogTool = isCatalogToolName(request.toolName) ? request.toolName : undefined;
   const timedOutTool = catalogTool ?? "validate-project";
+  const queuedCatalogCall = catalogTool !== undefined && phase === "queue";
   const retryRecommendation = decideRetryRecommendation(
     {
       lastStage: request.lastStage,
@@ -678,13 +679,17 @@ export function buildValidateProjectTimeoutReply(
   const error: Record<string, unknown> = {
     type: "about:blank/mcp/tool-timeout",
     title: "MCP tool timed out",
-    detail: `${timedOutTool} exceeded its ${deadlineMs} ms deadline.`,
+    detail: queuedCatalogCall
+      ? `${timedOutTool} waited behind other calls until its ${deadlineMs} ms deadline and did not start.`
+      : `${timedOutTool} exceeded its ${deadlineMs} ms deadline.`,
     status: 408,
     code: "ERR_TOOL_TIMEOUT",
     instance: `urn:mcp:request:${String(request.id)}`,
     retryClass: "transient",
     issueOrigin: "tool_issue",
-    hints: ["Retry the request or narrow the validation scope."]
+    hints: [queuedCatalogCall
+      ? "Retry after the earlier calls have answered."
+      : "Retry the request or narrow the validation scope."]
   };
   const toolName = request.toolName;
   // Only a request that held a deadline reaches this reply, so the 8.x retry
