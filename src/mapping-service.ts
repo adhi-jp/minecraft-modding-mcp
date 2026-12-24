@@ -144,12 +144,10 @@ const MAX_REPORTED_DECLARING_OWNERS = 5;
 
 /**
  * Retained heap per mapping record of a built graph, counted over the records
- * of every namespace pair. Keep the pre-compaction allowance for graphs
- * with many aliases, ambiguous keys or extra indexes built during lookups.
- * With shared single-target tuples the 1.21.11 Mojang-only graph retains
- * about 920 bytes per record on Node 24, and parsed Yarn build 6 about 1410.
+ * of every namespace pair. On Node 24 graphs of 1.21.1 and 1.21.10, with every
+ * table that lookups add later, retain 730 to 820 bytes per record.
  */
-const GRAPH_BYTES_PER_MAPPING_RECORD = 1400;
+const GRAPH_BYTES_PER_MAPPING_RECORD = 900;
 
 /**
  * Share of the V8 heap limit that cached mapping graphs may fill by estimate.
@@ -1798,14 +1796,9 @@ export class MappingService {
 
       const qualifiedOnly = simpleNames === "none" || (simpleNames === "last" && index < path.length - 2);
       const next = new Map<string, CandidateAccumulator>();
+      const simpleCache = qualifiedOnly ? undefined : new Map<string, CandidateAccumulator[]>();
       for (const candidate of current.values()) {
-        let lookup = record.index;
-        if (diagnosticFilter && !qualifiedOnly) {
-          const name = candidate.record.name;
-          const keys = [...(lookup.simple.get(name) ?? [])].filter(key => diagnosticFilter(lookup.records.get(key)!));
-          lookup = { ...lookup, simple: new Map([[name, new Set(keys)]]) };
-        }
-        let mapped = lookupCandidates(lookup, candidate.record, qualifiedOnly);
+        let mapped = lookupCandidates(record.index, candidate.record, qualifiedOnly, simpleCache, diagnosticFilter);
         for (const target of unnamedMemberTargets(graph, from, to, candidate.record)) {
           mapped.push(toLookupCandidate(target));
         }
@@ -1827,7 +1820,7 @@ export class MappingService {
           ? mapped.filter((item) => item.descriptor && descriptors.has(item.descriptor))
           : [];
         for (const item of wanted.length ? wanted : mapped) {
-          if (diagnosticFilter && !qualifiedOnly && !diagnosticFilter(item)) continue;
+          if (diagnosticFilter && !qualifiedOnly && item.matchKind !== "simple-name" && !diagnosticFilter(item)) continue;
           const mappedRecord: MappingSymbolRecord = {
             kind: item.kind,
             symbol: item.symbol,

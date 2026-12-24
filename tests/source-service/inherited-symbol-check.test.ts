@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { MappingService } from "../../src/mapping-service.ts";
+import { getSimpleLookup } from "../../src/mapping/parsers/symbol-records.ts";
 import { SourceService, type CheckSymbolExistsInput } from "../../src/source-service.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { createVersionServiceStub, writeFabricLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
@@ -213,7 +214,7 @@ test("symbol mapping follows overrides to the owner listed in each namespace wit
   const { service, query, signature } = await fixture(t);
   const cache = new Map();
   const graph = await service.mappingService["loadGraph"](version, "loom-first", "full", query.projectPath, query.gradleUserHome);
-  const lookups = [...graph.pairs.values()].map(pair => t.mock.method(pair.index.simple, "get"));
+  const lookups = [...graph.pairs.values()].map(pair => t.mock.method(getSimpleLookup(pair.index), "get"));
   for (const [sourceMapping, owner, name, targetMapping, expected] of [
     ["mojang", "example.Child", "tick", "intermediary", "inter.B.method_3()V"],
     ["mojang", "example.Child", "tick", "yarn", "yarn.Adult.tick()V"],

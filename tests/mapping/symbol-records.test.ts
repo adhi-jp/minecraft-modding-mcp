@@ -7,10 +7,10 @@ import {
   createDirectionIndex,
   createFieldSymbolRecord,
   createMethodSymbolRecord,
+  getSimpleLookup,
   mergeDirectionIndexes,
-  normalizedVariants,
+  normalizeLookupKey,
   parseFieldName,
-  simpleName,
   stripLineInfo
 } from "../../src/mapping/parsers/symbol-records.ts";
 
@@ -36,43 +36,20 @@ test("drops a blank or absent descriptor from a directly constructed method reco
   });
 });
 
-test("strips a method descriptor before taking the trailing simple name", () => {
-  assert.equal(simpleName("net.minecraft.Block.tick(IZ)V"), "tick");
+test("keeps a dotted class name as its exact lookup key", () => {
+  assert.equal(normalizeLookupKey("net.minecraft.Block"), "net.minecraft.Block");
 });
 
-test("returns the trailing segment of a slash-separated symbol", () => {
-  assert.equal(simpleName("net/minecraft/Block"), "Block");
+test("uses a dotted lookup key for a slash-separated internal name", () => {
+  assert.equal(normalizeLookupKey("net/minecraft/Block"), "net.minecraft.Block");
 });
 
-test("returns undefined for blank input or a symbol ending in a separator", () => {
-  assert.equal(simpleName("   "), undefined);
-  assert.equal(simpleName("net.minecraft."), undefined);
+test("uses a dotted lookup key for a mixed-separator symbol", () => {
+  assert.equal(normalizeLookupKey("net/minecraft.Block"), "net.minecraft.Block");
 });
 
-test("adds a slash-separated variant for a dotted class name", () => {
-  assert.deepEqual(normalizedVariants("net.minecraft.Block"), [
-    "net.minecraft.Block",
-    "net/minecraft/Block"
-  ]);
-});
-
-test("adds a dotted variant for a slash-separated internal name", () => {
-  assert.deepEqual(normalizedVariants("net/minecraft/Block"), [
-    "net/minecraft/Block",
-    "net.minecraft.Block"
-  ]);
-});
-
-test("produces both fully-dotted and fully-slashed variants for a mixed-separator symbol", () => {
-  assert.deepEqual(normalizedVariants("net/minecraft.Block"), [
-    "net/minecraft.Block",
-    "net.minecraft.Block",
-    "net/minecraft/Block"
-  ]);
-});
-
-test("returns only the original symbol when it contains no separators", () => {
-  assert.deepEqual(normalizedVariants("Block"), ["Block"]);
+test("keeps the original lookup key when it contains no separators", () => {
+  assert.equal(normalizeLookupKey("Block"), "Block");
 });
 
 test("ignores blank and whitespace-only keys instead of creating map entries", () => {
@@ -82,7 +59,7 @@ test("ignores blank and whitespace-only keys instead of creating map entries", (
     addLookupEntries(index, { kind: "class", name: key, symbol: key }, target);
   }
   assert.equal(index.exact.size, 0);
-  assert.equal(index.simple.size, 0);
+  assert.equal(getSimpleLookup(index).size, 0);
 });
 
 test("accumulates distinct values under the trimmed key", () => {
@@ -102,13 +79,13 @@ test("lookup aliases share a single target until only one of them becomes ambigu
   addLookupEntries(index, field, target);
   const only = index.exact.get("p.A.count");
   assert.deepEqual(only, ["field|a|x|"]);
-  assert.equal(index.normalized.get("p/A/count"), only);
-  assert.equal(index.simple.get("count"), only);
+  assert.equal(index.exact.get(normalizeLookupKey("p/A/count")), only);
+  assert.equal(getSimpleLookup(index).get("count"), only);
 
   addLookupEntries(index, createFieldSymbolRecord("p.B", "count"), createFieldSymbolRecord("b", "y"));
-  assert.deepEqual([...index.simple.get("count")!], ["field|a|x|", "field|b|y|"]);
+  assert.deepEqual([...getSimpleLookup(index).get("count")!], ["field|a|x|", "field|b|y|"]);
   assert.deepEqual(index.exact.get("p.A.count"), ["field|a|x|"]);
-  assert.equal(index.normalized.get("p/A/count"), only);
+  assert.equal(index.exact.get(normalizeLookupKey("p/A/count")), only);
 });
 
 test("merging lookup targets preserves order and does not share mutable candidates with the source", () => {

@@ -27,8 +27,8 @@ export type DirectionIndex = {
   /** A partial Tiny load can supply rows but cannot prove omissions. */
   incomplete?: boolean;
   exact: Map<string, LookupTargets>;
-  normalized: Map<string, LookupTargets>;
-  simple: Map<string, LookupTargets>;
+  /** Bare names, built by `getSimpleLookup` when a lookup first needs them. */
+  simple?: Map<string, LookupTargets>;
   records: Map<string, MappingSymbolRecord>;
 };
 

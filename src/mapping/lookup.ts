@@ -31,9 +31,9 @@ import {
   createClassSymbolRecord,
   createFieldSymbolRecord,
   createMethodSymbolRecord,
-  normalizeMappedSymbolOutput,
-  normalizedVariants,
-  simpleName
+  getSimpleLookup,
+  normalizeLookupKey,
+  normalizeMappedSymbolOutput
 } from "./parsers/symbol-records.js";
 import { pairKey } from "./parsers/normalize.js";
 import { yarnMember } from "./unnamed-members.js";
@@ -72,18 +72,25 @@ function addCandidates(
   }
 }
 
-export function lookupCandidates(index: DirectionIndex, query: MappingSymbolRecord, qualifiedOnly = false): MappingLookupCandidate[] {
+export function lookupCandidates(
+  index: DirectionIndex,
+  query: MappingSymbolRecord,
+  qualifiedOnly = false,
+  simpleCache?: Map<string, CandidateAccumulator[]>,
+  diagnosticFilter?: (record: MappingSymbolRecord) => boolean
+): MappingLookupCandidate[] {
   const trimmedQuery = query.symbol.trim();
   const collected = new Map<string, CandidateAccumulator>();
 
   addCandidates(collected, index, index.exact.get(trimmedQuery), "exact", 1);
 
-  for (const variant of normalizedVariants(trimmedQuery)) {
-    addCandidates(collected, index, index.normalized.get(variant), "normalized", 0.9);
+  const normalized = normalizeLookupKey(trimmedQuery);
+  if (normalized !== trimmedQuery) {
+    addCandidates(collected, index, index.exact.get(normalized), "normalized", 0.9);
   }
 
   if (query.kind === "method" && query.owner && query.descriptor) {
-    const descriptorlessKey = `${query.owner}.${query.name}`;
+    const descriptorlessKey = normalizeMappedSymbolOutput(`${query.owner}.${query.name}`);
     addCandidates(
       collected,
       index,
@@ -91,45 +98,53 @@ export function lookupCandidates(index: DirectionIndex, query: MappingSymbolReco
       "normalized",
       DESCRIPTOR_FALLBACK_CONFIDENCE
     );
-    for (const variant of normalizedVariants(descriptorlessKey)) {
-      addCandidates(
-        collected,
-        index,
-        index.normalized.get(variant),
-        "normalized",
-        DESCRIPTOR_FALLBACK_CONFIDENCE
-      );
+  }
+
+  const matches = rankedCandidates(collected, query.kind);
+  if (!qualifiedOnly && matches.length < MAX_CANDIDATES) {
+    const cacheKey = `${query.kind} ${query.name}`;
+    let simple = simpleCache?.get(cacheKey);
+    if (!simple) {
+      const bucket = new Map<string, CandidateAccumulator>();
+      addCandidates(bucket, index, getSimpleLookup(index).get(query.name), "simple-name", 0.75);
+      simple = rankedCandidates(bucket, query.kind, diagnosticFilter);
+      simpleCache?.set(cacheKey, simple);
+    }
+
+    // Every skipped duplicate already occupies a higher-ranked slot, so the
+    // first MAX_CANDIDATES simple matches suffice for every owner.
+    for (const candidate of simple) {
+      if (!collected.has(candidate.key)) matches.push(candidate);
+      if (matches.length === MAX_CANDIDATES) break;
     }
   }
 
-  if (!qualifiedOnly) {
-    const simpleKeys = new Set<string>();
-    const shortName = simpleName(trimmedQuery);
-    if (shortName) {
-      simpleKeys.add(shortName);
-    }
-    if (query.kind !== "class") {
-      simpleKeys.add(query.name);
-    }
-    if (query.kind === "method" && query.descriptor) {
-      simpleKeys.add(`${query.name}${query.descriptor}`);
-    }
+  return matches.map(({ record, matchKind, confidence }) => ({
+    symbol: record.symbol,
+    matchKind,
+    confidence,
+    kind: record.kind,
+    owner: record.owner,
+    name: record.name,
+    descriptor: record.descriptor
+  }));
+}
 
-    for (const key of simpleKeys) {
-      addCandidates(collected, index, index.simple.get(key), "simple-name", 0.75);
-    }
-  }
-
+function rankedCandidates(
+  collected: Map<string, CandidateAccumulator>,
+  kind: MappingSymbolRecord["kind"],
+  filter?: (record: MappingSymbolRecord) => boolean
+): CandidateAccumulator[] {
   return [...collected.values()]
     // A lookup answers only with candidates of the query's own kind. The index buckets
-    // deliberately mix kinds: `exactLookupKeys` registers every method a second time
+    // deliberately mix kinds: `addLookupEntries` registers every method a second time
     // under the descriptorless `owner.name` key that a FIELD's symbol also uses, and
-    // `simpleLookupKeys` files classes, fields and methods under the same bare name. So
+    // `getSimpleLookup` files classes, fields and methods under the same bare name. So
     // a field query could be answered with a same-named method's target name at
     // exact/confidence 1, or with a class that merely shares its simple name. Filtering
     // here — before the MAX_CANDIDATES slice — also keeps wrong-kind rows from crowding
     // the right one out of a busy name's bucket.
-    .filter((candidate) => candidate.record.kind === query.kind)
+    .filter(({ record }) => record.kind === kind && (!filter || filter(record)))
     .sort((left, right) => {
       if (right.confidence !== left.confidence) {
         return right.confidence - left.confidence;
@@ -139,16 +154,7 @@ export function lookupCandidates(index: DirectionIndex, query: MappingSymbolReco
       }
       return left.record.symbol.localeCompare(right.record.symbol);
     })
-    .slice(0, MAX_CANDIDATES)
-    .map(({ record, matchKind, confidence }) => ({
-      symbol: record.symbol,
-      matchKind,
-      confidence,
-      kind: record.kind,
-      owner: record.owner,
-      name: record.name,
-      descriptor: record.descriptor
-    }));
+    .slice(0, MAX_CANDIDATES);
 }
 
 export function mappingPriorityFromInput(

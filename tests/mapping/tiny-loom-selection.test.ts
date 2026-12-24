@@ -14,7 +14,7 @@ import {
 import { loadTinyPairsFromLoom } from "../../src/mapping/loaders/tiny-loom.ts";
 import type { DirectionIndex, PairKey } from "../../src/mapping/internal-types.ts";
 import { lookupCandidates } from "../../src/mapping/lookup.ts";
-import { mergeDirectionIndexes, createMethodSymbolRecord } from "../../src/mapping/parsers/symbol-records.ts";
+import { createMethodSymbolRecord, getSimpleLookup, mergeDirectionIndexes } from "../../src/mapping/parsers/symbol-records.ts";
 import {
   countIndexEntries,
   parseTinyMappings,
@@ -309,8 +309,7 @@ test("parseTinyMappingsInto matches parse-then-merge exactly for multi-file inpu
       .map(([key, index]) => [
         key,
         [...index.exact.entries()].map(([k, v]) => [k, [...v].sort()]).sort(),
-        [...index.normalized.entries()].map(([k, v]) => [k, [...v].sort()]).sort(),
-        [...index.simple.entries()].map(([k, v]) => [k, [...v].sort()]).sort(),
+        [...getSimpleLookup(index).entries()].map(([k, v]) => [k, [...v].sort()]).sort(),
         [...index.records.keys()].sort()
       ]);
 

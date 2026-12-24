@@ -107,11 +107,11 @@ export function addPairRecords(
   }
 }
 
-/** Total number of index slots held by a pair map; the unit the parse budget counts. */
+/** Reserve one simple key per exact key, including the descriptorless aliases. */
 export function countIndexEntries(pairs: Map<PairKey, DirectionIndex>): number {
   let total = 0;
   for (const index of pairs.values()) {
-    total += index.exact.size + index.normalized.size + index.simple.size + index.records.size;
+    total += index.records.size + 2 * index.exact.size;
   }
   return total;
 }
@@ -185,7 +185,7 @@ type TinyParseResult = {
   parsed: boolean;
   /** True when `maxIndexEntries` stopped the parse before the last line. */
   truncated: boolean;
-  /** Index slots held by the target after this parse. */
+  /** Index slots held or reserved by the target after this parse. */
   indexEntries: number;
 };
 
@@ -276,7 +276,7 @@ export function parseTinyMappingsInto(
 
     const kind = columns[1];
     if (columns[0] === "" && (kind === "f" || kind === "m")) {
-      const descriptor = kind === "m" ? columns[2]?.trim() || undefined : undefined;
+      const descriptor = kind === "m" ? columns[2]?.trim().replaceAll(".", "/") || undefined : undefined;
       row?.clear();
       const memberRecords = new Map<SourceMapping, MappingSymbolRecord>();
       for (const namespace of header.columns) {

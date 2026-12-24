@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { getSimpleLookup } from "../../src/mapping/parsers/symbol-records.ts";
 import type { SourceMapping } from "../../src/types.ts";
 import {
   installGradleUserHomeIsolation,
@@ -12,6 +13,7 @@ import {
   withCwd,
   createVersionServiceStub,
   createLoomService,
+  writeFabricLoomTinyCache,
   writeLoomTinyCache,
   TEST_TINY,
   TEST_AMBIGUOUS_METHOD_TINY,
@@ -788,9 +790,53 @@ test("a unique qualified method skips bare names unless a second owner maps to t
   assert.equal(alias.status, "ambiguous");
   assert.deepEqual(alias.candidates.map(c => [c.name, c.confidence]), [["move", 1], ["run", 0.75]]);
   const graph = await service["loadGraph"]("1.21.10", "loom-first", "full", root);
-  const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
+  const simple = t.mock.method(getSimpleLookup(graph.pairs.get("obfuscated->intermediary")!.index), "get");
   assert.equal((await query("a.A")).resolvedSymbol?.name, "tick");
   assert.equal(simple.mock.calls.some(c => c.arguments[0] === "g"), false);
+});
+
+test("findMapping shares simple matches across owners and preserves second-hop precision", async t => {
+  const { MappingService } = await import("../../src/mapping-service.ts");
+  const root = await mkdtemp(join(tmpdir(), "mapping-shared-name-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const version = "1.21.8";
+  await writeLoomTinyCache(root, [
+    "tiny\t2\t0\tofficial\tintermediary",
+    ...Array.from({ length: 200 }, (_, i) => `c\tsrc/C${i}\tmid/C${i}\n\tm\t()V\tp\tpaint`)
+  ].join("\n"), version);
+  await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tintermediary\tnamed",
+    "c\tmid/C42\tout/Z",
+    "\tm\t()V\tpaint\tdraw",
+    "\tm\t(I)V\tpaint\tscale",
+    "c\tmid/Other\tout/B",
+    "\tm\t()V\tpaint\tfill",
+    "c\tmid/Another\tout/A",
+    "\tm\t()V\tpaint\tclear",
+    "\tf\tI\tpaint\tcolor"
+  ].join("\n"), version);
+  const service = new MappingService(buildTestConfig(root, { sourceRepos: [] }), createVersionServiceStub());
+  const graph = await service["loadGraph"](version, "loom-first", "with-yarn", root, root);
+  const simple = t.mock.method(getSimpleLookup(graph.pairs.get("intermediary->yarn")!.index), "get");
+  const query = {
+    version, projectPath: root, gradleUserHome: root, sourceMapping: "obfuscated", targetMapping: "yarn",
+    kind: "method", owner: "src.Absent", name: "p"
+  } as const;
+  const expected = [
+    ["out.Z.draw()V", "exact", 0.75],
+    ["out.Z.scale(I)V", "normalized", 0.6375],
+    ["out.A.clear()V", "simple-name", 0.5625],
+    ["out.B.fill()V", "simple-name", 0.5625]
+  ];
+  for (const maxCandidates of [undefined, 2]) {
+    simple.mock.resetCalls();
+    const result = await service.findMapping({ ...query, maxCandidates });
+    assert.equal(result.status, "ambiguous");
+    assert.deepEqual(result.candidates.map(c => [c.symbol, c.matchKind, c.confidence]), expected.slice(0, maxCandidates));
+    assert.equal(result.candidateCount, 4);
+    assert.equal(result.candidatesTruncated, maxCandidates === 2 ? true : undefined);
+    assert.equal(simple.mock.calls.filter(call => call.arguments[0] === "paint").length, 1);
+  }
 });
 
 test("findMapping skips bare names for qualified classes, fields, overloads and conflicting rows", async t => {
@@ -807,7 +853,7 @@ test("findMapping skips bare names for qualified classes, fields, overloads and 
   ].join("\n"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const graph = await service["loadGraph"]("1.21.10", "loom-first", "full", root);
-  const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
+  const simple = t.mock.method(getSimpleLookup(graph.pairs.get("obfuscated->intermediary")!.index), "get");
   const input = { version: "1.21.10", projectPath: root, sourceMapping: "obfuscated", targetMapping: "intermediary" } as const;
   const cls = await service.findMapping({ ...input, kind: "class", name: "a.C" });
   const field = await service.findMapping({ ...input, kind: "field", owner: "a.C", name: "f" });

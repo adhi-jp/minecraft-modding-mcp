@@ -7,62 +7,45 @@ import type {
 export function createDirectionIndex(): DirectionIndex {
   return {
     exact: new Map<string, LookupTargets>(),
-    normalized: new Map<string, LookupTargets>(),
-    simple: new Map<string, LookupTargets>(),
     records: new Map<string, MappingSymbolRecord>()
   };
 }
 
-function mergeLookupTargets(map: Map<string, LookupTargets>, key: string, targets: LookupTargets): void {
-  const normalizedKey = key.trim();
-  if (!normalizedKey) {
-    return;
-  }
-
-  const existing = map.get(normalizedKey);
-  if (targets instanceof Set) {
-    // Merging a second file must not give the destination a mutable set
-    // owned by the source. The single-target tuples can be shared.
-    const merged = existing instanceof Set ? existing : new Set(existing);
-    for (const value of targets) merged.add(value);
-    map.set(normalizedKey, merged);
-  } else if (!existing) {
-    map.set(normalizedKey, targets);
+function addTarget(map: Map<string, LookupTargets>, key: string, target: readonly [string]): void {
+  const existing = map.get(key);
+  if (!existing) {
+    // Keys share this tuple. A second target replaces it for the affected key only.
+    map.set(key, target);
   } else if (existing instanceof Set) {
-    existing.add(targets[0]);
-  } else if (existing[0] !== targets[0]) {
-    map.set(normalizedKey, new Set([existing[0], targets[0]]));
+    existing.add(target[0]);
+  } else if (existing[0] !== target[0]) {
+    map.set(key, new Set([existing[0], target[0]]));
   }
 }
 
-export function normalizedVariants(symbol: string): string[] {
-  const variants = [symbol];
-  let dotted: string | undefined;
-  if (symbol.includes("/")) {
-    dotted = symbol.replace(/\//g, ".");
-    if (dotted !== symbol) {
-      variants.push(dotted);
-    }
+function addTargets(map: Map<string, LookupTargets>, key: string, targets: LookupTargets): void {
+  if (targets instanceof Set) {
+    for (const target of targets) addTarget(map, key, [target]);
+  } else {
+    addTarget(map, key, targets);
   }
-
-  if (symbol.includes(".")) {
-    const slashed = symbol.replace(/\./g, "/");
-    if (slashed !== symbol && slashed !== dotted) {
-      variants.push(slashed);
-    }
-  }
-
-  return variants;
 }
 
-export function simpleName(symbol: string): string | undefined {
-  const trimmed = symbol.trim();
-  if (!trimmed) {
-    return undefined;
+export function getSimpleLookup(index: DirectionIndex): Map<string, LookupTargets> {
+  if (index.simple) return index.simple;
+  const simple = new Map<string, LookupTargets>();
+  for (const [key, targets] of index.exact) {
+    // Every overload is also filed under its owner and name.
+    if (!key.includes("(")) addTargets(simple, key.slice(key.lastIndexOf(".") + 1), targets);
   }
-  const withoutDescriptor = trimmed.includes("(") ? trimmed.slice(0, trimmed.indexOf("(")) : trimmed;
-  const base = withoutDescriptor.split(/[./]/).at(-1)?.trim();
-  return base || undefined;
+  index.simple = simple;
+  return simple;
+}
+
+export function normalizeLookupKey(symbol: string): string {
+  const start = symbol.indexOf("(");
+  if (start < 0) return normalizeMappedSymbolOutput(symbol);
+  return normalizeMappedSymbolOutput(symbol.slice(0, start)) + symbol.slice(start).replaceAll(".", "/");
 }
 
 export function normalizeMappedSymbolOutput(symbol: string): string {
@@ -142,27 +125,6 @@ export function createMethodSymbolRecord(
   };
 }
 
-export function exactLookupKeys(record: MappingSymbolRecord): string[] {
-  const keys = new Set<string>([record.symbol]);
-  if (record.kind === "method" && record.owner && record.descriptor) {
-    keys.add(`${record.owner}.${record.name}`);
-  }
-  return [...keys];
-}
-
-export function simpleLookupKeys(record: MappingSymbolRecord): string[] {
-  if (record.kind === "class") {
-    return [record.name];
-  }
-  if (record.kind === "field") {
-    return [record.name];
-  }
-  if (record.descriptor) {
-    return [record.name, `${record.name}${record.descriptor}`];
-  }
-  return [record.name];
-}
-
 function registerRecord(index: DirectionIndex, record: MappingSymbolRecord): string {
   const key = buildSymbolKey(record);
   if (!index.records.has(key)) {
@@ -176,33 +138,19 @@ export function addLookupEntries(index: DirectionIndex, fromRecord: MappingSymbo
     return;
   }
 
-  // All spellings can use the same tuple. A collision replaces only
-  // the affected key, leaving the other spellings unambiguous.
-  const targets = [registerRecord(index, toRecord)] as const;
-  for (const key of exactLookupKeys(fromRecord)) {
-    mergeLookupTargets(index.exact, key, targets);
-    for (const variant of normalizedVariants(key)) {
-      if (variant !== key) {
-        mergeLookupTargets(index.normalized, variant, targets);
-      }
-    }
-  }
-
-  for (const key of simpleLookupKeys(fromRecord)) {
-    mergeLookupTargets(index.simple, key, targets);
+  const target = [registerRecord(index, toRecord)] as const;
+  const key = fromRecord.symbol.trim();
+  if (!key) return;
+  index.simple = undefined;
+  addTarget(index.exact, key, target);
+  if (fromRecord.kind === "method" && fromRecord.descriptor) {
+    addTarget(index.exact, `${fromRecord.owner}.${fromRecord.name}`, target);
   }
 }
 
 export function mergeDirectionIndexes(target: DirectionIndex, source: DirectionIndex): void {
-  const mergeMap = (targetMap: Map<string, LookupTargets>, sourceMap: Map<string, LookupTargets>): void => {
-    for (const [key, values] of sourceMap.entries()) {
-      mergeLookupTargets(targetMap, key, values);
-    }
-  };
-
-  mergeMap(target.exact, source.exact);
-  mergeMap(target.normalized, source.normalized);
-  mergeMap(target.simple, source.simple);
+  target.simple = undefined;
+  for (const [key, targets] of source.exact) addTargets(target.exact, key, targets);
   for (const [key, value] of source.records.entries()) {
     if (!target.records.has(key)) {
       target.records.set(key, value);

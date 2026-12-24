@@ -5,7 +5,7 @@ import type {
   PairKey,
   PairRecord
 } from "../internal-types.js";
-import { buildSymbolKey, createDirectionIndex } from "./symbol-records.js";
+import { createDirectionIndex } from "./symbol-records.js";
 
 export function pairKey(sourceMapping: SourceMapping, targetMapping: SourceMapping): PairKey {
   return `${sourceMapping}->${targetMapping}`;
@@ -51,8 +51,8 @@ export function buildTargetRecordIndex(
       bucket = new Map<string, MappingSymbolRecord>();
       recordsByTarget.set(targetMapping, bucket);
     }
-    for (const record of pair.index.records.values()) {
-      bucket.set(buildSymbolKey(record), record);
+    for (const [recordKey, record] of pair.index.records) {
+      bucket.set(recordKey, record);
     }
   }
 

@@ -94,6 +94,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `symbol-map` finds a member of a known class much faster on versions before 26.1. A single Mojang method could take several seconds.
 - When the Gradle cache holds several Fabric Loom mapping files for one Minecraft version, the first name lookup after a server start takes less time. Rows that the files repeat are indexed only once.
 - Validating many Yarn or intermediary mixins in one `mixin-validate` or `project-validate` call builds each name mapping at most once. A class that could not be mapped used to make the server build both mappings again for every such file.
+- The first lookup of a Minecraft version in Yarn or intermediary names is faster and uses less memory: about 4 seconds instead of 7 for 1.21.10. With a 4 GB heap, two versions whose names come from Maven now stay in memory, so comparing them no longer loads both again each time.
+- `symbol-map` now answers in well under a second when a class lacks a member with a common name such as `get` or `tick`. Previously each such name took about 4 seconds.
 
 ## [9.0.0] - 2026-12-19
 

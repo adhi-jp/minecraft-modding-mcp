@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
+import { getSimpleLookup } from "../../src/mapping/parsers/symbol-records.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { createLoomService, installGradleUserHomeIsolation, writeFabricLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
@@ -469,7 +471,7 @@ test("a strict bridge lookup and a name-only covariant method share one hierarch
 test("a resolved override skips the bare-name search used for diagnostic candidates", async t => {
   const { service, root } = await fixture(t);
   const graph = await service.mappingService["loadGraph"](version, "loom-first", "full", root, root);
-  const simple = t.mock.method(graph.pairs.get("obfuscated->intermediary")!.index.simple, "get");
+  const simple = t.mock.method(getSimpleLookup(graph.pairs.get("obfuscated->intermediary")!.index), "get");
   const query = {
     version, owner: "a", name: "g", descriptor: "()V", sourceMapping: "obfuscated", targetMapping: "intermediary",
     projectPath: root, gradleUserHome: root
@@ -479,6 +481,33 @@ test("a resolved override skips the bare-name search used for diagnostic candida
   const fileOnly = await service.resolveMethodMappingExact(query);
   assert.equal(fileOnly.status, "not_found");
   assert.ok(simple.mock.calls.some(call => call.arguments[0] === "g"));
+});
+
+test("strict diagnostics share the filtered bare-name bucket before truncation", async t => {
+  const { root, service } = await createLoomService("mapping-diagnostics-", [
+    "tiny\t2\t0\tofficial\tintermediary",
+    "c\tsrc/Widget\tmid/First",
+    "\tm\t()V\tp\tpaint",
+    "c\tsrc/Widget\tmid/Second",
+    "\tm\t()V\tp\tpaint"
+  ].join("\n"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFabricLoomTinyCache(root, [
+    "tiny\t2\t0\tintermediary\tnamed",
+    ...Array.from({ length: 200 }, (_, i) => `c\tmid/A${i}\tout/A${i}\n\tm\t(I)V\tpaint\tscale`),
+    "c\tmid/Z\tout/Z",
+    "\tm\t()V\tpaint\tdraw"
+  ].join("\n"));
+  const graph = await service["loadGraph"](version, "loom-first", "with-yarn", root, root);
+  const simple = t.mock.method(getSimpleLookup(graph.pairs.get("intermediary->yarn")!.index), "get");
+  const result = await service.resolveMethodMappingExact({
+    version, owner: "src.Widget", name: "p", descriptor: "()V", sourceMapping: "obfuscated", targetMapping: "yarn",
+    projectPath: root, gradleUserHome: root
+  }, async () => { throw new Error("unavailable jar"); });
+  assert.equal(result.status, "not_found");
+  assert.deepEqual(result.candidates.map(c => [c.symbol, c.matchKind, c.confidence]), [["out.Z.draw()V", "simple-name", 0.75]]);
+  // One ordinary search and one retry restricted to related owners or descriptors.
+  assert.equal(simple.mock.calls.filter(call => call.arguments[0] === "paint").length, 2);
 });
 
 test("strict lookup distinguishes an override from inheritance even when only a base has a source name", async t => {

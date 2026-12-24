@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { DirectionIndex, LookupTargets, PairKey } from "../../src/mapping/internal-types.ts";
+import { getSimpleLookup } from "../../src/mapping/parsers/symbol-records.ts";
 import { countIndexEntries, parseTinyMappingsInto, type TinyRowSet } from "../../src/mapping/parsers/tiny.ts";
 
 const header = "tiny\t2\t0\tofficial\tmojang\tintermediary\tnamed";
@@ -21,7 +22,7 @@ function snapshot(pairs: Map<PairKey, DirectionIndex>) {
   const lookup = (entries: Map<string, LookupTargets>) =>
     [...entries].map(([key, targets]) => [key, [...targets]]);
   return [...pairs].map(([key, index]) => [
-    key, lookup(index.exact), lookup(index.normalized), lookup(index.simple), [...index.records]
+    key, lookup(index.exact), lookup(getSimpleLookup(index)), [...index.records]
   ]);
 }
 
