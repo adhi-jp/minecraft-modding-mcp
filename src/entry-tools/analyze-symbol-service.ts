@@ -222,6 +222,7 @@ type AnalyzeSymbolDeps = {
   }) => Promise<FindMappingOutput>;
   resolveMethodMappingExact: (input: {
     version: string;
+    nameMode?: "fqcn" | "auto";
     owner: string;
     name: string;
     descriptor: string;
@@ -244,6 +245,7 @@ type AnalyzeSymbolDeps = {
   }) => Promise<TraceSymbolLifecycleOutput>;
   resolveWorkspaceSymbol: (input: {
     projectPath: string;
+    nameMode?: "fqcn" | "auto";
     version: string;
     kind: "class" | "field" | "method";
     name: string;
@@ -432,6 +434,7 @@ export class AnalyzeSymbolService {
         }
         const output = await this.deps.resolveMethodMappingExact({
           version: input.version!,
+          nameMode: input.nameMode,
           owner: input.subject.owner,
           name: input.subject.name,
           descriptor: input.subject.descriptor,
@@ -520,6 +523,7 @@ export class AnalyzeSymbolService {
       case "workspace": {
         const output = await this.deps.resolveWorkspaceSymbol({
           projectPath: input.projectPath!,
+          nameMode: input.nameMode,
           version: input.version!,
           kind: subjectKind,
           name: input.subject.name,

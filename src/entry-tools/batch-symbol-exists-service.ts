@@ -146,7 +146,7 @@ export class BatchSymbolExistsService {
           sourceMapping: sharedArtifact.sourceMapping,
           sourcePriority: input.sourcePriority,
           gradleUserHome: input.gradleUserHome,
-          nameMode: entry.nameMode,
+          nameMode: entry.nameMode ?? (entry.kind === "class" ? undefined : "auto"),
           signatureMode: entry.signatureMode,
           maxCandidates: entry.maxCandidates
         })) as unknown as Record<string, unknown>;

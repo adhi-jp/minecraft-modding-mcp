@@ -47,6 +47,7 @@ import {
   MAX_CANDIDATES
 } from "./mapping/internal-types.js";
 import {
+  ambiguousClasses,
   applyDisambiguationHints,
   clampRowLimit,
   collectExactRecordIndex,
@@ -54,23 +55,24 @@ import {
   effectiveLoomSearchProjectPath,
   graphModeForMappings,
   inferAmbiguityReasons,
-  invalidInputError,
   isExactAtEveryHop,
   isValidMethodDescriptor,
   limitResolutionCandidates,
   lookupCandidates,
-  lookupExactClassBySimpleName,
   lookupExactClassBySymbol,
   lookupExactMembers,
   lookupExactMembersByOwner,
   mappingPriorityFromInput,
   mappingSourceOrder,
   namespacePath,
+  NESTED_CLASS_HINT,
   normalizeIncludedKinds,
   normalizeQuerySymbol,
   pathToTransformChain,
   pathUsesSource,
   projectLookupCandidateDescriptor,
+  resolveShortClass,
+  shortClassWarning,
   toLookupCandidate,
   toResolutionCandidate
 } from "./mapping/lookup.js";
@@ -376,14 +378,14 @@ export class MappingService {
     // explicitly.
     const effectiveSignatureMode: "exact" | "name-only" = input.signatureMode ?? "name-only";
 
-    const { record: queryRecord, querySymbol } = normalizeQuerySymbol(input, effectiveSignatureMode, {
+    const { record, querySymbol } = normalizeQuerySymbol(input, effectiveSignatureMode, {
       allowShortClassName:
         input.kind === "class" && (input.sourceMapping === "obfuscated" || input.nameMode === "auto"),
       hintNameOnlyOnDescriptorError: true
     });
 
     // The same query can have a different answer without a jar, or after a failed read.
-    const cacheKey = !readHierarchy || queryRecord.kind === "class"
+    const cacheKey = !readHierarchy || record.kind === "class"
       ? this.buildResolutionCacheKey(version, input, querySymbol, effectiveSignatureMode)
       : undefined;
     const cached = cacheKey && this.resolutionCache.get(cacheKey);
@@ -416,7 +418,7 @@ export class MappingService {
 
     if (sourceMapping === targetMapping) {
       const identity = toResolutionCandidate({
-        ...toLookupCandidate(queryRecord),
+        ...toLookupCandidate(record),
         matchKind: "exact",
         confidence: 1
       });
@@ -464,6 +466,15 @@ export class MappingService {
     }
 
     const warnings = lookupWarnings(graph, sourceMapping, targetMapping);
+    const { record: queryRecord, classes } = resolveShortClass(
+      graph, sourceMapping, record, record.kind === "class" ? undefined : input.nameMode
+    );
+    if (classes && classes.length > 1 && !input.disambiguation?.ownerHint?.trim()) {
+      return {
+        querySymbol, mappingContext, provenance: this.provenanceForPath(graph, path),
+        ...ambiguousClasses(querySymbol, classes, warnings, input.maxCandidates)
+      };
+    }
     const { matches, open } = this.qualifiedCandidates(graph, path, queryRecord, Boolean(readHierarchy));
     let rawCandidates = matches;
     const inherited = readHierarchy && queryRecord.kind !== "class" && (open || !matches.length)
@@ -471,7 +482,7 @@ export class MappingService {
       : undefined;
     if (inherited) rawCandidates = distinctTargetCandidates([...matches, ...inherited]);
     // One mapped overload is no unique answer while others are open and no jar was read.
-    if (!rawCandidates.length || (open && !inherited)) {
+    if (classes?.length !== 0 && (!rawCandidates.length || (open && !inherited))) {
       rawCandidates = this.looseCandidates(graph, path, queryRecord, inherited !== undefined);
     }
     const disambiguatedCandidates = applyDisambiguationHints(rawCandidates, input.disambiguation, warnings);
@@ -493,7 +504,8 @@ export class MappingService {
       );
     }
     if (candidates.length === 0) {
-      warnings.push("No mapping candidate matched the input symbol.");
+      const shortMiss = classes?.length === 0 || (queryRecord.kind === "class" && !queryRecord.name.includes("."));
+      warnings.push("No mapping candidate matched the input symbol." + (shortMiss ? ` ${NESTED_CLASS_HINT}` : ""));
     } else if (candidates.length > 1) {
       warnings.push(
         `Ambiguous mapping: ${candidates.length} candidates matched. Provide a stricter symbol input or disambiguation hints.`
@@ -748,13 +760,10 @@ export class MappingService {
         }
       });
     }
-    const { record: queryRecord, querySymbol } = normalizeQuerySymbol({
+    const { record, querySymbol } = normalizeQuerySymbol({
       ...input,
       kind: "method"
     });
-    const owner = queryRecord.owner as string;
-    const method = queryRecord.name;
-    const descriptor = queryRecord.descriptor as string;
 
     const sourceMapping = input.sourceMapping;
     const targetMapping = input.targetMapping;
@@ -779,7 +788,7 @@ export class MappingService {
 
     if (sourceMapping === targetMapping) {
       const resolvedCandidate = toResolutionCandidate({
-        ...toLookupCandidate(queryRecord),
+        ...toLookupCandidate(record),
         matchKind: "exact",
         confidence: 1
       });
@@ -831,6 +840,16 @@ export class MappingService {
     // source that yielded nothing) reach the caller. ensureMappingAvailable,
     // getClassApiMatrix and checkSymbolExists already do this.
     const warnings = lookupWarnings(graph, sourceMapping, targetMapping);
+    const { record: queryRecord, classes } = resolveShortClass(graph, sourceMapping, record, input.nameMode);
+    const owner = queryRecord.owner!;
+    if (classes && classes.length > 1) {
+      return {
+        querySymbol, mappingContext, provenance: this.provenanceForPath(graph, path),
+        ...ambiguousClasses(querySymbol, classes, warnings, input.maxCandidates)
+      };
+    }
+    const method = queryRecord.name;
+    const descriptor = queryRecord.descriptor!;
     let hasHierarchy = Boolean(readHierarchy);
     const qualified = this.methodMatches(graph, path, queryRecord, "none", hasHierarchy);
     let declared: MappingLookupCandidate[] | undefined;
@@ -920,19 +939,19 @@ export class MappingService {
         (declaringOwners.length > shownOwners.length
           ? `, and ${declaringOwners.length - shownOwners.length} more`
           : "");
+      let ownerHint = "";
+      if (classes?.length === 0) {
+        ownerHint = ` ${NESTED_CLASS_HINT}`;
+      } else if (!owner.includes(".") && !classes) {
+        ownerHint = ` "${owner}" is also not fully qualified: an unqualified owner cannot be projected ` +
+          `into ${targetMapping} and can never match, so supply the fully-qualified owner.`;
+      }
       warnings.push(
         `Exact method resolution is owner-strict: "${owner}" does not itself declare ` +
           `${method}${descriptor}. ${rejectedByOwner} candidate(s) with that name and descriptor ` +
           `are declared by other classes (${targetMapping}: ${ownerList}). An inherited or relocated ` +
           `member cannot resolve here — use find-mapping for an owner-agnostic lookup, or query the ` +
-          `declaring class directly.` +
-          // An owner with no package never projects along the mapping path (simple-name
-          // class matches are deliberately excluded), so it is rejected for its shape
-          // rather than for inheritance. Saying so stops the message misdirecting.
-          (owner.includes(".")
-            ? ""
-            : ` "${owner}" is also not fully qualified: an unqualified owner cannot be projected ` +
-              `into ${targetMapping} and can never match, so supply the fully-qualified owner.`)
+          `declaring class directly.${ownerHint}`
       );
     }
 
@@ -985,8 +1004,8 @@ export class MappingService {
     sourceDescriptors?: Map<ClassApiMatrixRow, string>
   ): Promise<ClassApiMatrixOutput> {
     const version = input.version.trim();
-    const className = normalizeMappedSymbolOutput(input.className.trim());
-    if (!version || !className) {
+    const requestedClass = createClassSymbolRecord(input.className);
+    if (!version || !requestedClass.symbol) {
       throw createError({
         code: ERROR_CODES.INVALID_INPUT,
         message: "version and className must be non-empty strings.",
@@ -1014,8 +1033,14 @@ export class MappingService {
     const warnings = lookupWarnings(graph, classNameMapping, "yarn");
     const unobfuscatedRuntime = graph.unobfuscatedRuntime === true;
     const includeKinds = normalizeIncludedKinds(input.includeKinds);
+    const { record: baseClass, classes } = resolveShortClass(graph, classNameMapping, requestedClass, "auto");
+    const className = baseClass.symbol;
+    if (classes && classes.length > 1) {
+      warnings.push(shortClassWarning(className, classes));
+      return { version, className, classNameMapping, classIdentity: {}, rows: [], rowCount: 0, warnings };
+    }
     const classByMapping: Partial<Record<SourceMapping, MappingSymbolRecord>> = {
-      [classNameMapping]: createClassSymbolRecord(className)
+      [classNameMapping]: baseClass
     };
 
     for (const mapping of SUPPORTED_MAPPINGS) {
@@ -1026,7 +1051,7 @@ export class MappingService {
         graph,
         classNameMapping,
         mapping,
-        classByMapping[classNameMapping] as MappingSymbolRecord,
+        baseClass,
         namespacePath(graph, classNameMapping, mapping)
       );
       if (mapped.length > 1) {
@@ -1039,29 +1064,10 @@ export class MappingService {
     }
 
     const baseMapping: SourceMapping = classNameMapping;
-    const baseClass = classByMapping[baseMapping];
-    if (!baseClass) {
-      return {
-        version,
-        className,
-        classNameMapping,
-        classIdentity: {
-          obfuscated: classByMapping.obfuscated?.symbol,
-          mojang: classByMapping.mojang?.symbol,
-          intermediary: classByMapping.intermediary?.symbol,
-          yarn: classByMapping.yarn?.symbol
-        },
-        rows: [],
-        rowCount: 0,
-        ...(unobfuscatedRuntime ? { unobfuscatedRuntime: true } : {}),
-        warnings
-      };
-    }
-
     const exactIndex = collectExactRecordIndex(graph, baseMapping);
     const baseRecords: MappingSymbolRecord[] = [];
     if (includeKinds.has("class")) {
-      for (const record of lookupExactClassBySymbol(exactIndex, baseClass.symbol)) {
+      for (const record of classes ?? lookupExactClassBySymbol(exactIndex, baseClass.symbol)) {
         baseRecords.push(record);
       }
     }
@@ -1255,64 +1261,10 @@ export class MappingService {
       sourcePriorityApplied: priority
     };
 
-    const classNameMode = input.nameMode === "auto" ? "auto" : "fqcn";
-    // Normalize the effective signatureMode exactly once (mirrors findMapping) so an omitted
-    // signatureMode reaching the service — direct/internal callers, MCP resource handlers, and
-    // batch-symbol-exists entries — defaults to name-only instead of taking the strict
-    // descriptor-required path. Callers needing strict matching pass signatureMode: "exact".
-    const effectiveSignatureMode: "exact" | "name-only" = input.signatureMode ?? "name-only";
-    const normalizedQuery:
-      | {
-          mode: "auto-class";
-          className: string;
-          querySymbol: SymbolReference;
-        }
-      | {
-          mode: "strict";
-          queryRecord: MappingSymbolRecord;
-          querySymbol: SymbolReference;
-        } =
-      input.kind === "class" && classNameMode === "auto"
-        ? (() => {
-            const owner = input.owner?.trim();
-            if (owner) {
-              throw invalidInputError("owner is not allowed when kind=class. Use name as FQCN.", {
-                owner: input.owner,
-                nextAction: 'Provide class as name, e.g. "net.minecraft.server.Main".'
-              });
-            }
-            if (input.descriptor?.trim()) {
-              throw invalidInputError("descriptor is not allowed when kind=class.", {
-                descriptor: input.descriptor
-              });
-            }
-            const autoClassName = normalizeMappedSymbolOutput(input.name.trim());
-            if (!autoClassName) {
-              throw invalidInputError("name must be a non-empty string.", {
-                name: input.name
-              });
-            }
-            return {
-              mode: "auto-class",
-              className: autoClassName,
-              querySymbol: {
-                kind: "class",
-                name: autoClassName,
-                symbol: autoClassName
-              }
-            };
-          })()
-        : (() => {
-            const { record: queryRecord, querySymbol } = normalizeQuerySymbol(input, effectiveSignatureMode, {
-              allowShortClassName: input.kind === "class" && sourceMapping === "obfuscated",
-              hintNameOnlyOnDescriptorError: true
-            });
-            return {
-              mode: "strict",
-              queryRecord,
-              querySymbol
-            };
-          })();
+    const { record, querySymbol } = normalizeQuerySymbol(input, input.signatureMode ?? "name-only", {
+      allowShortClassName: sourceMapping === "obfuscated" || input.nameMode === "auto",
+      hintNameOnlyOnDescriptorError: true
+    });
 
     const graph = await this.loadGraph(
       version,
@@ -1329,7 +1281,7 @@ export class MappingService {
     const records = collectTargetRecords(graph, sourceMapping);
     if (records.length === 0) {
       return {
-        querySymbol: normalizedQuery.querySymbol,
+        querySymbol,
         mappingContext,
         resolved: false,
         status: "mapping_unavailable",
@@ -1377,30 +1329,15 @@ export class MappingService {
       };
     };
 
-    if (normalizedQuery.mode === "auto-class") {
-      const autoClassName = normalizedQuery.className;
-      if (autoClassName.includes(".")) {
-        const matched = lookupExactClassBySymbol(exactIndex, autoClassName);
-        const status: SymbolResolutionStatus =
-          matched.length === 1 ? "resolved" : matched.length > 1 ? "ambiguous" : "not_found";
-        return buildOutput(normalizedQuery.querySymbol, matched, status);
-      }
-
-      const matched = lookupExactClassBySimpleName(exactIndex, autoClassName);
-      const status: SymbolResolutionStatus =
-        matched.length === 1 ? "resolved" : matched.length > 1 ? "ambiguous" : "not_found";
-      if (status === "ambiguous") {
-        warnings.push(
-          `Multiple class symbols matched short name "${autoClassName}". Provide fully-qualified class name.`
-        );
-      }
-      return buildOutput(normalizedQuery.querySymbol, matched, status);
+    const { record: queryRecord, classes } = resolveShortClass(graph, sourceMapping, record, input.nameMode);
+    if (classes && classes.length > 1) {
+      return {
+        querySymbol, mappingContext,
+        ...ambiguousClasses(querySymbol, classes, warnings, input.maxCandidates)
+      };
     }
-
-    const { queryRecord, querySymbol } = normalizedQuery;
-
     if (queryRecord.kind === "class") {
-      const matched = lookupExactClassBySymbol(exactIndex, queryRecord.symbol);
+      const matched = classes ?? lookupExactClassBySymbol(exactIndex, queryRecord.symbol);
       const status: SymbolResolutionStatus =
         matched.length === 1 ? "resolved" : matched.length > 1 ? "ambiguous" : "not_found";
       return buildOutput(querySymbol, matched, status);
@@ -1433,7 +1370,7 @@ export class MappingService {
       (initializer
         ? sourceMapping === "mojang" || (matchesDescriptor !== undefined && direct.status === "resolved")
         : direct.status !== "not_found") ||
-      lookupExactClassBySymbol(exactIndex, owner).length === 0
+      (classes ?? lookupExactClassBySymbol(exactIndex, owner)).length === 0
     ) {
       return direct;
     }
@@ -2479,6 +2416,7 @@ export class MappingService {
       effectiveLoomSearchProjectPath(input.projectPath) ?? "",
       resolveGradleUserHomePath(input.gradleUserHome),
       effectiveSignatureMode,
+      input.nameMode === "auto" && querySymbol.owner && !querySymbol.owner.includes(".") ? "auto" : "",
       String(input.maxCandidates ?? ""),
       JSON.stringify(input.disambiguation ?? "")
     ].join("\0");

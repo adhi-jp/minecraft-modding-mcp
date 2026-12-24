@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -336,11 +336,14 @@ test("SourceService checkSymbolExists keeps mapping_unavailable when unobfuscate
   assert.ok(result.warnings[0]?.includes("mapping graph is empty"));
 });
 
-test("SourceService checkSymbolExists reports short unobfuscated class names when nameMode is omitted", async () => {
+test("checkSymbolExists tries the runtime JAR for a short name without nameMode and reports an unreadable list", async t => {
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await mkdtemp(join(tmpdir(), "service-check-symbol-exists-short-name-"));
   const service = new SourceService(buildTestConfig(root));
-
+  t.after(async () => {
+    service.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
   (service as unknown as { mappingService: unknown }).mappingService = {
     async checkSymbolExists() {
       return {
@@ -362,12 +365,9 @@ test("SourceService checkSymbolExists reports short unobfuscated class names whe
       };
     }
   };
-  (service as unknown as { versionService: unknown }).versionService = {
-    async resolveVersionJar() {
-      assert.fail("short class names should return a targeted warning before jar resolution");
-    }
-  };
-
+  const jarPath = join(root, "client.jar");
+  await writeFile(jarPath, "invalid jar");
+  const resolveJar = t.mock.method(service.versionService, "resolveVersionJar", async () => ({ jarPath }));
   const result = await service.checkSymbolExists({
     version: "26.1",
     kind: "class",
@@ -375,7 +375,8 @@ test("SourceService checkSymbolExists reports short unobfuscated class names whe
     sourceMapping: "mojang"
   });
 
+  assert.equal(resolveJar.mock.callCount(), 1);
   assert.equal(result.resolved, false);
   assert.equal(result.status, "mapping_unavailable");
-  assert.ok(result.warnings.some((warning) => warning.includes("short class name")));
+  assert.match(result.warnings.join(" "), /class list of the Minecraft 26\.1 runtime JAR could not be read/);
 });

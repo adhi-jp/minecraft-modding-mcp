@@ -219,8 +219,13 @@ test("class member tables list each method once and never borrow the name of an 
     const short = await service.getClassApiMatrix({
       version: "1.21.10", className: "Level", classNameMapping: "mojang", gradleUserHome
     });
-    assert.equal(short.classIdentity.obfuscated, "b");
-    assert.equal(short.rowCount, 0);
+    const full = await service.getClassApiMatrix({
+      version: "1.21.10", className: names.mojang, classNameMapping: "mojang", gradleUserHome
+    });
+    assert.equal(short.className, names.mojang);
+    assert.deepEqual(short.classIdentity, names);
+    assert.equal(short.rowCount, 6);
+    assert.deepEqual(short.rows, full.rows);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -79,6 +79,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `mixin-validate` and `project-validate` no longer report these correct mixins as wrong: classes imported with a wildcard, accessors for names in capitals such as `getMAX_AGE`, `@Invoker` methods such as `createLevel` for a constructor, `@Shadow` fields with an initial value, and method selectors that name their class with dots.
 - An injector whose method is missing is now a warning if the mixin still applies, because it sets `require = 0` or because another selector in its `method` list matches. Lists with one name per mod loader were reported as errors.
 - In Forge and NeoForge projects checked against the vanilla JAR, a missing class or member is now reported as `likely` instead of `definite`, with a call that checks the loader's JAR.
+- `symbol-check`, `symbol-map` and `class-mappings` now accept a class name without its package for members and listings too, such as `travel` of `LivingEntity`, and on Minecraft 26.1 and later. Previously they reported existing members as `not_found`, returned an empty listing, or suggested up to 200 unrelated members. If several classes share the name, the reply lists them.
+- `symbol-trace` now rejects a class name without its package, except in obfuscated names. Previously it answered `unavailable`.
 
 ### Performance
 

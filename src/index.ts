@@ -395,7 +395,7 @@ const batchSymbolExistsService = new BatchSymbolExistsService({
   checkSymbolExists: (input) => sourceService.checkSymbolExists(input)
 });
 const batchMappingsService = new BatchMappingsService({
-  findMapping: (input) => sourceService.findMapping(input)
+  findMapping: (input) => sourceService.findMapping({ ...input, nameMode: input.kind === "class" ? undefined : "auto" })
 });
 
 let processHandlersAttached = false;
@@ -1235,6 +1235,7 @@ registerAliasTool(server, "resolve-method-mapping-exact",
   async (args) => runTool("resolve-method-mapping-exact", args, resolveMethodMappingExactSchema, async (input) =>
     sourceService.resolveMethodMappingExact({
       version: input.version,
+      nameMode: "auto",
       name: input.name,
       owner: input.owner,
       descriptor: input.descriptor,

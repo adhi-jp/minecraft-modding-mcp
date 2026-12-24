@@ -190,6 +190,7 @@ export function registerResources(
         version: params.version as string,
         kind: params.kind as "class" | "field" | "method",
         owner: decodeTemplateParam(params as Record<string, string>, "owner"),
+        nameMode: "auto",
         name: decodeTemplateParam(params as Record<string, string>, "name"),
         sourceMapping: params.sourceMapping as "obfuscated" | "mojang" | "intermediary" | "yarn",
         targetMapping: params.targetMapping as "obfuscated" | "mojang" | "intermediary" | "yarn"

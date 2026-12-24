@@ -26,7 +26,7 @@
  * Every 8.x counterpart runs on the same fixtures through the same session.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -285,7 +285,9 @@ before(async () => {
       fields: [{ name: "namedField", descriptor: "I", accessFlags: 0x0001 }],
       methods: [{ name: "namedMethod", descriptor: "(I)V", accessFlags: 0x0001 }]
     }),
-    "com/mojang/Broken.class": Buffer.from("not a class file")
+    "com/mojang/Broken.class": Buffer.from("not a class file"),
+    "one/Twin.class": buildClassFile({ internalName: "one/Twin" }),
+    "two/Twin.class": buildClassFile({ internalName: "two/Twin" })
   });
   clientJars.set(UNOBFUSCATED_VERSION, readFileSync(unobfuscatedJar));
   const loomCache = join(root, "gradle-home", "caches", "fabric-loom", VERSION);
@@ -317,6 +319,7 @@ after(async () => {
   releaseHeld();
   await session.close();
   globalThis.fetch = originalFetch;
+  rmSync(root, { recursive: true, force: true });
 });
 
 function envelopeOf(frame: SessionFrame): { envelope: Envelope; isError: boolean; text: string } {
@@ -393,6 +396,144 @@ function assertSameResolution(item: Item, legacy: Record<string, any>, label: st
 }
 
 const versionTarget = () => ({ kind: "version", version: VERSION });
+
+test("short owners map in exact and default lookups across catalog and legacy tools", async () => {
+  const symbol = { kind: "method", className: "NamedClass", memberName: "namedMethod", descriptor: "(I)V" };
+  const request = { target: versionTarget(), mapping: "mojang", toMapping: "intermediary", symbols: [symbol] };
+  const expected = { ...symbol, className: "intermediary.pkg.InterClass", memberName: "interMethod" };
+  const legacy = {
+    version: VERSION, owner: symbol.className, name: symbol.memberName, descriptor: symbol.descriptor,
+    sourceMapping: request.mapping, targetMapping: request.toMapping
+  };
+  for (const exact of [true, false]) {
+    const item = (await catalog("symbol-map", { ...request, exact })).envelope.result!.items![0]!;
+    assert.deepEqual(item.symbol, symbol);
+    assert.deepEqual(item.match, expected);
+    const mapped = exact
+      ? await eightX("resolve-method-mapping-exact", legacy)
+      : await eightX("find-mapping", { ...legacy, kind: "method", signatureMode: "exact" });
+    assertSameResolution(item, mapped.envelope.result!, "short owner");
+  }
+  assert.deepEqual(statusesOf(await catalog("symbol-map", { ...request, exact: true, nameMode: "fqcn" })), ["not_found"]);
+  const { version, ...entry } = legacy;
+  const batch = await eightX("batch-mappings", { version, entries: [{ ...entry, kind: "method" }] });
+  assert.deepEqual(asCatalogSymbol(batch.envelope.result!.results[0].result.resolvedSymbol), expected);
+  for (const nameMode of ["auto", "fqcn"]) {
+    const analyzed = await eightX("analyze-symbol", {
+      task: "exact-map", version: VERSION, sourceMapping: "mojang", targetMapping: "intermediary", nameMode,
+      subject: { kind: "method", name: legacy.name, owner: legacy.owner, descriptor: legacy.descriptor }
+    });
+    assert.equal(analyzed.envelope.result!.summary.status, nameMode === "auto" ? "ok" : "not_found");
+  }
+});
+
+test("short owners reach inherited members, workspace compile names and equal runtime names", async () => {
+  for (const [version, memberName, prefix] of [
+    [VERSION, "inherited", "com.mojang"],
+    [UNOBFUSCATED_VERSION, "value", "net.minecraft"]
+  ]) {
+    const field = { kind: "field", className: "Child", memberName };
+    const check = await catalog("symbol-check", { target: { kind: "version", version }, mapping: "mojang", symbols: [field] });
+    assert.equal(check.envelope.result!.items![0]!.declaredBy, `${prefix}.Parent`);
+    assert.equal(check.envelope.result!.items![0]!.match.className, `${prefix}.Child`);
+  }
+  const symbol = { kind: "method", className: "NamedClass", memberName: "namedMethod", descriptor: "(I)V" };
+  for (const route of [
+    { target: { kind: "workspace", projectPath: workspace } },
+    { target: { kind: "version", version: UNOBFUSCATED_VERSION }, toMapping: "mojang" }
+  ]) {
+    const request = { ...route, mapping: "mojang", symbols: [symbol] };
+    const mapped = await catalog("symbol-map", request);
+    assert.deepEqual(mapped.envelope.result!.items![0]!.match, { ...symbol, className: "com.mojang.NamedClass" });
+    assert.deepEqual(statusesOf(await catalog("symbol-map", { ...request, nameMode: "fqcn" })), ["not_found"]);
+  }
+});
+
+test("legacy identity mappings return the input while symbol-map checks short names and inherited runtime methods", async () => {
+  const symbol = { kind: "method", className: "NamedClass", memberName: "namedMethod", descriptor: "(I)V" };
+  const inherited = { kind: "method", className: "Child", memberName: "tick", descriptor: "()V" };
+  for (const version of [VERSION, UNOBFUSCATED_VERSION]) {
+    const request = {
+      target: { kind: "version", version }, mapping: "mojang", toMapping: "mojang",
+      symbols: [symbol, { kind: "class", className: symbol.className }, { ...symbol, memberName: "missing" }]
+    };
+    if (version === UNOBFUSCATED_VERSION) request.symbols.push(inherited);
+    const items = (await catalog("symbol-map", request)).envelope.result!.items!;
+    assert.deepEqual(items[0]!.match, { ...symbol, className: "com.mojang.NamedClass" });
+    assert.equal(items[1]!.match.className, "com.mojang.NamedClass");
+    assert.equal(items[2]!.status, "not_found");
+    if (version === UNOBFUSCATED_VERSION) {
+      assert.deepEqual(items[3]!.match, { ...inherited, className: "net.minecraft.Child" });
+    }
+    const pair = { version, sourceMapping: "mojang", targetMapping: "mojang" };
+    const named = await eightX("find-mapping", { ...pair, kind: "class", name: symbol.className });
+    assert.equal(named.envelope.result!.resolvedSymbol.name, symbol.className);
+    const method = version === VERSION
+      ? { owner: "Child", name: "move", descriptor: "(I)V" }
+      : { owner: "Child", name: "tick", descriptor: "()V" };
+    for (const reply of [
+      await eightX("find-mapping", { ...pair, ...method, kind: "method", signatureMode: "exact" }),
+      await eightX("resolve-method-mapping-exact", { ...pair, ...method })
+    ]) {
+      assert.equal(reply.envelope.result!.status, "resolved");
+      assert.equal(reply.envelope.result!.resolvedSymbol.owner, "Child");
+    }
+  }
+  const overloaded = await eightX("find-mapping", {
+    version: VERSION, sourceMapping: "mojang", targetMapping: "mojang", kind: "method", owner: "Parent", name: "move"
+  });
+  assert.equal(overloaded.envelope.result!.status, "resolved");
+  const obfuscated = await eightX("resolve-method-mapping-exact", {
+    version: VERSION, sourceMapping: "obfuscated", targetMapping: "obfuscated", owner: "K", name: "u", descriptor: "(I)V"
+  });
+  assert.equal(obfuscated.envelope.result!.status, "resolved");
+  assert.equal(obfuscated.envelope.result!.resolvedSymbol.owner, "K");
+});
+
+test("analyze-symbol workspace accepts a short class even in fqcn mode", async () => {
+  for (const [sourceMapping, name] of [["mojang", "NamedClass"], ["intermediary", "InterClass"]]) {
+    const reply = await eightX("analyze-symbol", {
+      task: "workspace", projectPath: workspace, version: VERSION, sourceMapping, nameMode: "fqcn",
+      subject: { kind: "class", name }
+    });
+    assert.equal(reply.envelope.error, undefined);
+    assert.equal(reply.envelope.result!.summary.status, "ok");
+  }
+});
+
+test("a workspace compiling against runtime names accepts a short class in auto mode", async () => {
+  const projectPath = join(root, "runtime-workspace");
+  mkdirSync(projectPath, { recursive: true });
+  writeFileSync(join(projectPath, "gradle.properties"), `minecraft_version=${UNOBFUSCATED_VERSION}\n`);
+  writeFileSync(join(projectPath, "build.gradle"), "dependencies {}");
+  const request = {
+    target: { kind: "workspace", projectPath }, mapping: "mojang",
+    symbols: [{ kind: "class", className: "NamedClass" }]
+  };
+  const mapped = await catalog("symbol-map", request);
+  assert.equal(mapped.isError, false);
+  const item = mapped.envelope.result!.items![0]!;
+  assert.equal(item.match.className, "com.mojang.NamedClass");
+  const legacy = await eightX("resolve-workspace-symbol", {
+    projectPath, version: UNOBFUSCATED_VERSION, sourceMapping: "mojang", kind: "class", name: "NamedClass"
+  });
+  assertSameResolution(item, legacy.envelope.result!, "workspace runtime class");
+  const strict = await catalog("symbol-map", { ...request, nameMode: "fqcn" });
+  assert.equal(strict.envelope.error?.code, "ERR_INVALID_INPUT");
+  assert.equal(strict.envelope.error?.fieldErrors?.[0]?.path, "symbols.0.className");
+});
+
+test("symbol-trace requires a package outside the obfuscated namespace", async () => {
+  const symbol = { kind: "method", className: "NamedClass", memberName: "namedMethod" };
+  const range = { fromVersion: VERSION, toVersion: VERSION };
+  for (const mapping of ["mojang", "intermediary", "yarn"]) {
+    const reply = await catalog("symbol-trace", { symbol, mapping, ...range });
+    assert.equal(reply.envelope.error?.code, "ERR_INVALID_INPUT");
+    assert.deepEqual(reply.envelope.error?.fieldErrors?.map(e => e.path), ["symbol.className"]);
+  }
+  assert.equal((await catalog("symbol-trace", { symbol, mapping: "obfuscated", ...range })).isError, false);
+  assert.equal((await eightX("trace-symbol-lifecycle", { symbol: "NamedClass.namedMethod", mapping: "mojang", ...range })).isError, false);
+});
 
 test("symbol-check matches check-symbol-exists for each symbol", async () => {
   const requests = [
@@ -872,6 +1013,39 @@ test("class-mappings explains the empty listing of a version that ships Mojang n
     reply.envelope.meta.nextActions?.find((action) => action.tool === "member-list")?.params,
     { target: { kind: "version", version: UNOBFUSCATED_VERSION }, classes: ["com.mojang.NamedClass"], mapping: "mojang" }
   );
+});
+
+test("class-mappings offers a runnable member-list only for resolved short runtime names", async () => {
+  const { sourceService } = await import("../../src/index.ts");
+  const { jarPath } = await sourceService.versionService.resolveVersionJar(UNOBFUSCATED_VERSION);
+  await createJar(jarPath.replace(/\.jar$/, "-sources.jar"), {
+    "com/mojang/NamedClass.java": "package com.mojang;\npublic class NamedClass { public void namedMethod(int i) {} }"
+  });
+  for (const mapping of ["mojang", "obfuscated"]) {
+    const query = { version: UNOBFUSCATED_VERSION, mapping };
+    const { envelope } = await catalog("class-mappings", { ...query, className: "NamedClass" });
+    assert.equal(envelope.result!.className, "com.mojang.NamedClass");
+    assert.equal(envelope.result!.classIdentity[mapping], "com.mojang.NamedClass");
+    assert.deepEqual(envelope.result!.rows, []);
+    const action = envelope.meta.nextActions?.find(a => a.tool === "member-list");
+    assert.deepEqual(action?.params.classes, ["com.mojang.NamedClass"]);
+    const listed = envelopeOf(await session.callTool("member-list", action!.params));
+    assert.equal(listed.envelope.error, undefined);
+    assert.match(listed.text, /namedMethod/);
+    for (const className of ["Missing", "Broken", "Twin"]) {
+      const miss = await catalog("class-mappings", { ...query, className });
+      assert.equal(miss.envelope.result!.className, className);
+      assert.equal(miss.envelope.result!.classIdentity[mapping], className);
+      assert.ok(!miss.envelope.meta.nextActions?.some(a => a.tool === "member-list"));
+      assert.ok(miss.envelope.meta.warnings?.some(w => w.code === "unobfuscated-version"));
+    }
+  }
+});
+
+test("class-mappings suggests the binary name for a short class missing from the mappings", async () => {
+  const miss = await catalog("class-mappings", { version: VERSION, className: "Part", mapping: "mojang" });
+  const warning = miss.envelope.meta.warnings?.find(w => w.code === "class-not-found");
+  assert.match(warning!.message, /Outer\$Inner/);
 });
 
 test("class-mappings says a class absent from the mapping data is absent", async () => {

@@ -3,12 +3,15 @@ import { z } from "zod";
 import { mapWithConcurrencyLimit } from "../../concurrency.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizeOptionalProjectPath } from "../../gradle-paths.js";
+import { NESTED_CLASS_HINT } from "../../mapping/lookup.js";
 import type { ClassApiMatrixRow, SymbolReference, SymbolResolutionOutput } from "../../mapping/types.js";
 import type { CheckSymbolExistsInput, CheckSymbolExistsOutput, ResolveWorkspaceSymbolOutput } from "../../source-service.js";
 import type { SymbolHierarchyCache } from "../../source/lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "../../source/lifecycle/mapping-helpers.js";
 import { createWorkspaceSymbolContext } from "../../source/symbol-resolver.js";
 import type { SourceMapping } from "../../types.js";
+import { isUnobfuscatedVersion } from "../../version-service.js";
+import { requireCrossVersionClassName } from "./comparison.js";
 import { defined, failedItem, FollowUps, itemCounts, type FailedItem } from "../items.js";
 import {
   detailSchema,
@@ -64,7 +67,7 @@ const requiredMapping = mappingSchema.describe("Namespace the names are written 
 const nameModeSchema = z
   .enum(["fqcn", "auto"])
   .default("auto")
-  .describe("auto: dotless classes looked up as given, any namespace; fqcn: qualified only");
+  .describe("auto accepts unique short class names and member owners. fqcn disables short-name expansion.");
 const signatureModeSchema = z
   .enum(["exact", "name-only"])
   .optional()
@@ -81,16 +84,20 @@ function effectiveSignatureMode(symbol: CatalogSymbol, requested: "exact" | "nam
 const maxCandidatesSchema = numericInput(z.number().int().min(1).max(200)).default(5).describe("Candidates per symbol; default 5.");
 
 /** Classes need a fully qualified name under `requirement`; reports each dotless one. */
-function requireQualifiedClasses(symbols: readonly CatalogSymbol[], ctx: z.RefinementCtx, requirement: string): void {
-  symbols.forEach((symbol, index) => {
-    if (symbol.kind === "class" && !symbol.className.includes(".")) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["symbols", index, "className"],
-        message: `"className" must be fully qualified ${requirement}.`
-      });
-    }
+function requireQualifiedClasses(symbols: readonly CatalogSymbol[], requirement: string, ctx?: z.RefinementCtx): void {
+  const issues = symbols.flatMap((symbol, index) => {
+    if (symbol.kind !== "class" || symbol.className.includes(".")) return [];
+    return [{
+      code: "custom" as const,
+      path: ["symbols", index, "className"],
+      message: `"className" must be fully qualified ${requirement}.`
+    }];
   });
+  if (ctx) {
+    for (const issue of issues) ctx.addIssue(issue);
+  } else if (issues.length) {
+    throw new z.ZodError(issues);
+  }
 }
 
 /** Methods need a descriptor under `requirement`; reports each one that lacks it. */
@@ -452,7 +459,7 @@ const symbolCheckInput = z
   })
   .superRefine((value, ctx) => {
     if (value.signatureMode === "exact") requireMethodDescriptors(value.symbols, ctx, 'with signatureMode "exact"');
-    if (value.nameMode === "fqcn") requireQualifiedClasses(value.symbols, ctx, 'with nameMode "fqcn"');
+    if (value.nameMode === "fqcn") requireQualifiedClasses(value.symbols, 'with nameMode "fqcn"', ctx);
   });
 
 type SymbolCheckInput = z.output<typeof symbolCheckInput>;
@@ -547,12 +554,9 @@ const symbolMapInput = z
     }
     if (value.target.kind === "workspace" && value.toMapping === undefined) {
       requireMethodDescriptors(value.symbols, ctx, "to map to the workspace's compile names");
-      requireQualifiedClasses(value.symbols, ctx, "to map to the workspace's compile names");
-      return;
-    }
-    if (value.exact) requireMethodDescriptors(value.symbols, ctx, "with exact: true");
+    } else if (value.exact) requireMethodDescriptors(value.symbols, ctx, "with exact: true");
     else if (value.signatureMode === "exact") requireMethodDescriptors(value.symbols, ctx, 'with signatureMode "exact"');
-    if (value.nameMode === "fqcn") requireQualifiedClasses(value.symbols, ctx, 'with nameMode "fqcn"');
+    if (value.nameMode === "fqcn") requireQualifiedClasses(value.symbols, 'with nameMode "fqcn"', ctx);
   });
 
 type SymbolMapInput = z.output<typeof symbolMapInput>;
@@ -594,14 +598,15 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
   handler: async (input, call) => {
     const target = normalizedTarget(input.target as SymbolTarget);
     const version = await targetVersion(call.services, target);
+    const toWorkspaceNames = target.kind === "workspace" && input.toMapping === undefined;
+    if (toWorkspaceNames && !isUnobfuscatedVersion(version)) {
+      requireQualifiedClasses(input.symbols, "to map to the workspace's compile names");
+    }
     await requireListedVersion(call.services, version);
     const projectPath = target.projectPath;
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
     const warnings: Array<string | CatalogWarning> = [];
-    // Without toMapping, a workspace target maps to the project's compile names; that lookup
-    // already matches methods strictly by owner, name and descriptor, with or without exact.
-    const toWorkspaceNames = target.kind === "workspace" && input.toMapping === undefined;
     const hierarchy: SymbolHierarchyCache = new Map();
     const workspaceContext = toWorkspaceNames
       ? createWorkspaceSymbolContext(projectPath!, call.services.workspaceMappingService, hierarchy)
@@ -637,6 +642,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
             projectPath: projectPath!,
             version,
             ...query,
+            nameMode: input.nameMode,
             sourceMapping: input.mapping,
             maxCandidates: input.maxCandidates
           }, workspaceContext);
@@ -644,6 +650,7 @@ export const symbolMapSpec: CatalogToolSpec<SymbolMapInput> = {
         if (input.exact && symbol.kind === "method") {
           return call.services.resolveMethodMappingExact({
             version,
+            nameMode: input.nameMode,
             owner: query.owner!,
             name: query.name,
             descriptor: query.descriptor!,
@@ -722,23 +729,17 @@ const classMappingsInput = z.strictObject({
 
 type ClassMappingsInput = z.output<typeof classMappingsInput>;
 
-/**
- * Whether the mapping data was read and holds no such class. An empty listing
- * alone does not tell an absent class from mapping data that could not be
- * loaded, nor from a class without rows of the requested kinds.
- */
-async function classAbsent(services: CatalogServices, input: ClassMappingsInput): Promise<boolean> {
+async function checkClass(services: CatalogServices, input: ClassMappingsInput) {
   try {
-    const existence = await services.checkSymbolExists({
+    return await services.checkSymbolExists({
       version: input.version,
       kind: "class",
       name: input.className,
       sourceMapping: input.mapping,
       nameMode: "auto"
     });
-    return existence.status === "not_found";
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -772,27 +773,38 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
     }, sourceDescriptors);
     const warnings: Array<string | CatalogWarning> = catalogServiceWarnings(output.warnings, "class-mappings");
     const nextActions: CatalogNextAction[] = [];
+    let { className, classIdentity } = output;
     if (output.unobfuscatedRuntime === true && output.rowCount === 0) {
-      // No mapping data exists for such a version, so no listing can have rows.
+      let canList = input.mapping === "mojang" || input.mapping === "obfuscated";
+      if (canList && !className.includes(".")) {
+        const existence = await checkClass(call.services, input);
+        if (existence?.status === "resolved" && existence.resolvedSymbol) {
+          className = existence.resolvedSymbol.name;
+          classIdentity = { ...classIdentity, [input.mapping]: className };
+        } else {
+          canList = false;
+        }
+      }
       warnings.push({
         code: "unobfuscated-version",
         severity: "info",
         message:
-          `Minecraft ${output.version} ships Mojang names and has no mapping data, so there are no mapping rows for ` +
-          `${output.className}; member-list lists its members by their runtime names.`
+          `Minecraft ${output.version} ships Mojang names and has no mapping data, so there are no mapping rows for ${className}.` +
+          (canList ? " Use member-list to list its members by their runtime names." : "")
       });
-      if (input.mapping === "mojang" || input.mapping === "obfuscated") {
+      if (canList) {
         nextActions.push({
           tool: "member-list",
-          params: { target: { kind: "version", version: output.version }, classes: [output.className], mapping: "mojang" },
+          params: { target: { kind: "version", version: output.version }, classes: [className], mapping: "mojang" },
           reason: "List the class's members by their runtime names."
         });
       }
-    } else if (output.rowCount === 0 && (await classAbsent(call.services, input))) {
+    } else if (output.rowCount === 0 && (await checkClass(call.services, input))?.status === "not_found") {
       warnings.push({
         code: "class-not-found",
         severity: "warning",
-        message: `Class "${input.className}" is not in the ${input.mapping} mapping data of Minecraft ${output.version}.`
+        message: `Class "${input.className}" is not in the ${input.mapping} mapping data of Minecraft ${output.version}.` +
+          (className.includes(".") ? "" : ` ${NESTED_CLASS_HINT}`)
       });
     }
     if (output.cursorIgnored === true) {
@@ -848,8 +860,8 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
       result: {
         rows: output.rows,
         rowCount: output.rowCount,
-        className: output.className,
-        classIdentity: output.classIdentity,
+        className,
+        classIdentity,
         version: output.version,
         mapping: output.classNameMapping,
         ...defined({
@@ -880,6 +892,8 @@ const symbolTraceInput = z.strictObject({
   maxVersions: numericInput(z.number().int().min(1).max(400)).default(120).describe("Most versions scanned, newest kept; default 120."),
   includeSnapshots: z.boolean().default(false),
   withTimeline: z.boolean().default(false).describe("Add one entry per scanned version.")
+}).superRefine((value, ctx) => {
+  requireCrossVersionClassName(value.mapping, value.symbol.className, ctx, ["symbol", "className"]);
 });
 
 type SymbolTraceInput = z.output<typeof symbolTraceInput>;

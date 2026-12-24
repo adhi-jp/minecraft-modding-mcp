@@ -723,6 +723,50 @@ export function lookupExactClassBySimpleName(index: ExactRecordIndex, name: stri
   return index.classBySimpleName.get(name) ?? [];
 }
 
+export function resolveShortClass(
+  graph: LoadedGraph, mapping: SourceMapping, record: MappingSymbolRecord, nameMode: "auto" | "fqcn" | undefined
+): { record: MappingSymbolRecord; classes?: MappingSymbolRecord[] } {
+  const name = record.kind === "class" ? record.symbol : record.owner!;
+  if (nameMode !== "auto" || name.includes(".")) return { record };
+  const index = collectExactRecordIndex(graph, mapping);
+  const exact = lookupExactClassBySymbol(index, name);
+  if (exact.length) return { record, classes: exact };
+
+  const classes = lookupExactClassBySimpleName(index, name);
+  if (classes.length !== 1) return { record, classes };
+  const owner = classes[0]!.symbol;
+  if (record.kind === "class") return { record: classes[0]!, classes };
+  return {
+    record: record.kind === "field"
+      ? createFieldSymbolRecord(owner, record.name)
+      : createMethodSymbolRecord(owner, record.name, record.descriptor),
+    classes
+  };
+}
+
+export const NESTED_CLASS_HINT = "For a nested class, use Outer$Inner.";
+
+export function shortClassWarning(name: string, classes: MappingSymbolRecord[]): string {
+  const shown = classes.slice(0, 5).map(record => record.symbol);
+  const matches = shown.join(", ") + (classes.length > shown.length ? `, and ${classes.length - shown.length} more` : "");
+  return `Multiple class symbols matched short name "${name}" (${matches}). Provide a fully-qualified class name.`;
+}
+
+export function ambiguousClasses(
+  querySymbol: SymbolReference, classes: MappingSymbolRecord[], warnings: string[], maxCandidates?: number
+) {
+  const candidates = classes.map(record => toResolutionCandidate(toLookupCandidate(record)));
+  const limited = limitResolutionCandidates(candidates, maxCandidates);
+  const messages = [...warnings, shortClassWarning(querySymbol.owner ?? querySymbol.name, classes)];
+  if (limited.candidatesTruncated) messages.push("Raise maxCandidates up to 200 to inspect the full candidate list.");
+  return {
+    resolved: false,
+    status: "ambiguous" as const,
+    ...limited,
+    warnings: messages
+  };
+}
+
 export function lookupExactMembers(
   index: ExactRecordIndex,
   kind: "field" | "method",

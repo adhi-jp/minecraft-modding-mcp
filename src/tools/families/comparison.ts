@@ -352,6 +352,20 @@ export const versionCompareSpec: CatalogToolSpec<VersionCompareInput> = {
 // class-diff
 // ---------------------------------------------------------------------------
 
+// A short name can identify different classes across versions. Obfuscated
+// names can be complete names in the default package.
+export function requireCrossVersionClassName(
+  mapping: SourceMapping, className: string, ctx: z.RefinementCtx, path: string[]
+): void {
+  if (mapping !== "obfuscated" && !className.includes(".")) {
+    ctx.addIssue({
+      code: "custom",
+      path,
+      message: `"${path.join(".")}" must be a fully qualified class name with its package in mapping "${mapping}", e.g. "net.minecraft.world.item.Item".`
+    });
+  }
+}
+
 const classDiffInput = z
   .strictObject({
     className: nonEmptyString.describe("Fully qualified class name in mapping's namespace."),
@@ -361,17 +375,7 @@ const classDiffInput = z
     detail: detailSchema("full").describe("summary: counts; standard: member deltas; full: adds before/after members.")
   })
   .superRefine((value, ctx) => {
-    // Only obfuscated names sit in the default package. A name without a
-    // package in another namespace can never be mapped, and the mapping
-    // lookup's refusal would otherwise read as mapping data that failed to
-    // load (`unavailable`).
-    if (value.mapping !== "obfuscated" && !value.className.includes(".")) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["className"],
-        message: `"className" must be a fully qualified class name with its package in mapping "${value.mapping}", e.g. "net.minecraft.world.item.Item".`
-      });
-    }
+    requireCrossVersionClassName(value.mapping, value.className, ctx, ["className"]);
   });
 
 type ClassDiffInput = z.output<typeof classDiffInput>;

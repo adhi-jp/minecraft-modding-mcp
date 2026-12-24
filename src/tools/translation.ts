@@ -1,3 +1,4 @@
+import { NESTED_CLASS_HINT } from "../mapping/lookup.js";
 import { isUnobfuscatedVersion } from "../version-service.js";
 import { ALIAS_TOOL_INVENTORY, aliasInventoryEntry } from "./inventory.js";
 import { isCallableCatalogTool } from "./next-actions.js";
@@ -452,8 +453,9 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
     catalog: (className) =>
       `No exact class symbol matched "${className}". The artifact is indexed in the names its jar ships with ` +
       "(namespace obfuscated); a Minecraft jar before 26.1 ships obfuscated names. " +
+      (/[./]/.test(className) ? "" : `${NESTED_CLASS_HINT} `) +
       `A deobfuscated name like "${className}" is usually found by class-find on a version target in Mojang names ` +
-      '(mapping: "mojang", which a version target without projectPath uses by default),' +
+      '(mapping: "mojang", which a version target without projectPath uses by default), ' +
       "or by translating it to its obfuscated name with symbol-map."
   },
   {

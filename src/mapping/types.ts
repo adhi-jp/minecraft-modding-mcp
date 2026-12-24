@@ -115,6 +115,7 @@ export type ResolveMethodMappingExactInput = {
   version: string;
   name: string;
   owner: string;
+  nameMode?: "fqcn" | "auto";
   descriptor: string;
   sourceMapping: SourceMapping;
   targetMapping: SourceMapping;

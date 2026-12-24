@@ -14,7 +14,7 @@
  * process runs.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -83,6 +83,7 @@ before(async () => {
 
 after(async () => {
   await session.close();
+  rmSync(root, { recursive: true, force: true });
 });
 
 function envelopeOf(frame: SessionFrame): { envelope: Envelope; text: string } {
@@ -196,6 +197,7 @@ test("a class lookup that misses a deobfuscated name in obfuscated names advises
   const warning = envelope.meta.warnings.find((entry: { message: string }) => entry.message.startsWith('No exact class symbol matched "Blocks"'));
   assert.equal(warning?.message, catalog, "the whole warning is the catalog sentence");
   assert.doesNotMatch(warning.message, /mapping="/, "no 8.x mapping= spelling");
+  assert.match(warning.message, /Outer\$Inner/);
   assert.match(warning.message, /class-find on a version target in Mojang names/);
   assert.match(
     warning.message,

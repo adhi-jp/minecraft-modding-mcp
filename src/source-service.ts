@@ -307,6 +307,7 @@ export type ResolveWorkspaceSymbolInput = {
   kind: WorkspaceSymbolKind;
   name: string;
   owner?: string;
+  nameMode?: "fqcn" | "auto";
   descriptor?: string;
   sourceMapping: SourceMapping;
   sourcePriority?: MappingSourcePriority;

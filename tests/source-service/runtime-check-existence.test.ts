@@ -184,9 +184,7 @@ test("name-only <init> query resolves when the class declares a constructor", as
   assert.equal(out?.resolved, true);
 });
 
-test("an unverifiable runtime lookup keeps check-symbol-exists's own status and adds the reason", async () => {
-  // check-symbol-exists hands in the mapping service's own result as the base; when the
-  // runtime check cannot answer, that status is what the tool keeps reporting.
+test("an unreadable class list makes a short name unavailable while a qualified load failure keeps the base status", async () => {
   const notFoundBase = { status: "not_found", resolved: false, warnings: ["graph miss"] } as unknown as CheckSymbolExistsOutput;
   const shortName = await checkSymbolExistsInUnobfuscatedRuntime(
     buildSvc({}),
@@ -199,13 +197,14 @@ test("an unverifiable runtime lookup keeps check-symbol-exists's own status and 
     notFoundBase
   );
 
+  assert.equal(shortName?.status, "mapping_unavailable");
+  assert.equal(unreadable?.status, "not_found");
   for (const out of [shortName, unreadable]) {
-    assert.equal(out?.status, "not_found");
     assert.equal(out?.resolved, false);
     assert.equal(out?.warnings[0], "graph miss");
     assert.equal(out?.warnings.length, 2);
   }
-  assert.match(shortName?.warnings[1] ?? "", /short class name "Block" could not be checked/);
+  assert.match(shortName?.warnings[1] ?? "", /class list of the Minecraft .* runtime JAR could not be read/);
   assert.match(unreadable?.warnings[1] ?? "", /runtime bytecode lookup could not load class/);
 });
 

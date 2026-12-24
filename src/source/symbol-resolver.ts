@@ -90,6 +90,8 @@ async function resolveUnobfuscatedWorkspaceSymbol(
       owner: querySymbol.owner,
       descriptor: querySymbol.descriptor,
       sourceMapping: input.sourceMapping,
+      nameMode: input.nameMode,
+      maxCandidates: input.maxCandidates,
       signatureMode: "exact"
     },
     base
@@ -107,10 +109,7 @@ async function resolveUnobfuscatedWorkspaceSymbol(
     };
   }
   if (!runtime.verified) {
-    // The jar was reached but did not answer (short class name, class that failed to
-    // load for a reason other than being absent): the result carries the reason, and
-    // an unanswered lookup is not a definitive miss. `not_found` stays reserved for a
-    // class confirmed missing or a member lookup that completed without a match.
+    // An unreadable jar or class file cannot establish that a symbol is absent.
     return { ...runtime.result, status: "mapping_unavailable", workspaceDetection };
   }
   return { ...runtime.result, workspaceDetection };
@@ -124,6 +123,7 @@ export async function resolveWorkspaceSymbol(
   const projectPath = input.projectPath?.trim();
   const version = input.version?.trim();
   const kind = input.kind;
+  const nameMode = kind === "class" ? "auto" : input.nameMode ?? "auto";
   const name = input.name?.trim();
   const owner = input.owner?.trim();
   const descriptor = input.descriptor?.trim();
@@ -209,7 +209,7 @@ export async function resolveWorkspaceSymbol(
     isUnobfuscatedVersion(version) &&
     (await workspace.hasReadableBuildScript())
   ) {
-    return resolveUnobfuscatedWorkspaceSymbol(svc, input, { version, querySymbol, sourcePriorityApplied });
+    return resolveUnobfuscatedWorkspaceSymbol(svc, { ...input, nameMode }, { version, querySymbol, sourcePriorityApplied });
   }
   const warnings = [...workspaceDetection.warnings];
   if (!workspaceDetection.resolved || !workspaceDetection.mappingApplied) {
@@ -242,8 +242,7 @@ export async function resolveWorkspaceSymbol(
       ...(querySymbol.owner !== undefined ? { owner: querySymbol.owner } : {}),
       ...(querySymbol.descriptor !== undefined ? { descriptor: querySymbol.descriptor } : {}),
       sourceMapping: input.sourceMapping,
-      // A class name without a package is looked up as given, as on the mapping path.
-      ...(kind === "class" ? { nameMode: "auto" as const } : {}),
+      nameMode,
       signatureMode: "exact",
       sourcePriority: input.sourcePriority,
       gradleUserHome: input.gradleUserHome,
@@ -264,6 +263,7 @@ export async function resolveWorkspaceSymbol(
     const exact = await svc.resolveMethodMappingExact({
       version,
       owner: methodOwner,
+      nameMode,
       name,
       descriptor: methodDescriptor,
       sourceMapping: input.sourceMapping,
@@ -289,8 +289,7 @@ export async function resolveWorkspaceSymbol(
     name: kind === "class" ? querySymbol.name : name,
     owner,
     descriptor,
-    // A class name without a package is looked up as given, as before.
-    ...(kind === "class" ? { nameMode: "auto" as const } : {}),
+    nameMode,
     sourceMapping: input.sourceMapping,
     targetMapping: mappingApplied,
     sourcePriority: input.sourcePriority,
@@ -299,6 +298,9 @@ export async function resolveWorkspaceSymbol(
     maxCandidates: input.maxCandidates
   });
 
+  if (kind === "field" && mapped.status === "ambiguous" && mapped.candidates[0]?.kind === "class") {
+    return { ...mapped, workspaceDetection, warnings: [...warnings, ...mapped.warnings] };
+  }
   const filtered = mapped.candidates.filter((candidate) => candidate.kind === kind);
   let status: ResolveWorkspaceSymbolOutput["status"];
   if (mapped.status === "mapping_unavailable") {

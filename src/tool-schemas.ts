@@ -3,6 +3,7 @@ import { resolve as pathResolve } from "node:path";
 import { z } from "zod";
 
 import type { SourceTargetInput } from "./types.js";
+import { isUnobfuscatedVersion } from "./version-service.js";
 import { DETAIL_LEVELS, CANONICAL_INCLUDE_GROUPS } from "./entry-tools/response-contract.js";
 
 // Shared response-shape controls for the expert + batch tools (replacing the old
@@ -182,7 +183,7 @@ const MEMBER_PROJECTION_DESCRIPTION =
 const SIGNATURE_MODE_DESCRIPTION =
   "exact: descriptor required for kind=method; name-only (default): match by owner+name only.";
 const NAME_MODE_DESCRIPTION =
-  "auto (default): FQCN, or dotless name where allowed; fqcn: require FQCN.";
+  "auto (default) accepts unique short class names and member owners. fqcn disables short-name expansion.";
 
 export const listVersionsShape = {
   includeSnapshots: z.boolean().default(false),
@@ -776,7 +777,7 @@ export const resolveWorkspaceSymbolSchema = z
   .object(resolveWorkspaceSymbolShape)
   .superRefine((value, ctx) => {
     refineSymbolKindInput(value, ctx, {
-      fqcnRequired: true,
+      fqcnRequired: !isUnobfuscatedVersion(value.version),
       methodDescriptorRequired: true,
       methodDescriptorMessage: "descriptor is required when kind=method."
     });

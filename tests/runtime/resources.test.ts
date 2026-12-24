@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { McpServer } from "@modelcontextprotocol/server";
 
 import { createError, ERROR_CODES } from "../../src/errors.js";
+import { MappingService, type FindMappingInput } from "../../src/mapping-service.js";
 import { errorResource, objectResource } from "../../src/mcp-helpers.js";
 import { registerResources } from "../../src/resources.js";
+import { buildTestConfig, createVersionServiceStub, writeLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
 
 function createStubSourceService(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -123,6 +128,39 @@ test("find-member-mapping resource forwards owner for field/method lookups", asy
   assert.equal(receivedInput?.name, "tickServer");
   const payload = parseJsonResource(result);
   assert.equal(payload.result.resolved, true);
+});
+
+test("find-member-mapping resolves LivingEntity.travel like the full Mojang owner", async t => {
+  const root = await mkdtemp(join(tmpdir(), "member-resource-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeLoomTinyCache(root, [
+    "tiny\t2\t0\tofficial\tintermediary\tnamed",
+    "c\ta\tinter/A\tyarn/LivingEntity",
+    "\tm\t()V\tx\tmethod_1\tmove",
+    "c\tb\tinter/B\tyarn/Other",
+    "\tm\t()V\ty\tmethod_2\twalk"
+  ].join("\n"));
+  const mappings = [
+    "net.minecraft.world.entity.LivingEntity -> a:",
+    "    void travel() -> x",
+    "net.minecraft.Other -> b:",
+    "    void travel() -> y"
+  ].join("\n");
+  const service = new MappingService(
+    buildTestConfig(root, { sourceRepos: [] }), createVersionServiceStub("https://example.test/client.txt"),
+    async () => new Response(mappings)
+  );
+  const handler = captureResources({
+    findMapping: (input: FindMappingInput) => service.findMapping({ ...input, projectPath: root, gradleUserHome: root })
+  }).get("find-member-mapping")!.handler;
+  const lookup = async (owner: string) => parseJsonResource(await handler(
+    new URL(`mc://mappings/1.21.10/mojang/yarn/method/${owner}/travel`),
+    { version: "1.21.10", sourceMapping: "mojang", targetMapping: "yarn", kind: "method", owner, name: "travel" }
+  )).result;
+  const full = await lookup("net.minecraft.world.entity.LivingEntity");
+  assert.equal(full.resolvedSymbol.symbol, "yarn.LivingEntity.move()V");
+  const short = await lookup("LivingEntity");
+  assert.deepEqual({ ...short, querySymbol: full.querySymbol }, full);
 });
 
 test("objectResource wraps JSON resources in a structured result envelope", () => {

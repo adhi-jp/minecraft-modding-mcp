@@ -387,10 +387,11 @@ test("analyze-symbol task=workspace on an inferred 26.2 workspace without a mapp
 
 const NOT_VERIFIED_WARNING = /runtime bytecode lookup could not load class "net\.minecraft\.world\.item\.Item"/;
 
-test("resolveWorkspaceSymbol reports a short class name it could not check as mapping_unavailable, not not_found", async (t) => {
+test("resolveWorkspaceSymbol reports mapping_unavailable when the runtime JAR class list is unreadable", async (t) => {
   const root = await createLoomProject(t, "ws-unobf-short-name-", "26.2");
   const { service, probe } = await createService(root);
 
+  await writeFile(join(root, "client.jar"), "invalid jar");
   const result = await service.resolveWorkspaceSymbol({
     projectPath: root,
     version: "26.2",
@@ -401,12 +402,10 @@ test("resolveWorkspaceSymbol reports a short class name it could not check as ma
 
   assert.equal(result.status, "mapping_unavailable");
   assert.equal(result.resolved, false);
-  assert.deepEqual(probe.signatureRequests, [], "a short name never reaches the runtime jar");
+  assert.deepEqual(probe.jarRequests, ["26.2"]);
+  assert.deepEqual(probe.signatureRequests, []);
   assert.equal(result.workspaceDetection.resolved, true);
-  assert.ok(
-    result.warnings.some((warning) => warning.includes('short class name "Item" could not be checked')),
-    `expected the short-name reason, got ${JSON.stringify(result.warnings)}`
-  );
+  assert.match(result.warnings.join(" "), /class list of the Minecraft 26\.2 runtime JAR could not be read/);
 });
 
 test("resolveWorkspaceSymbol reports a runtime class it could not load as mapping_unavailable, not not_found", async (t) => {

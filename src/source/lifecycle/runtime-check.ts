@@ -1,5 +1,8 @@
 import { ERROR_CODES, isAppError } from "../../errors.js";
+import { ambiguousClasses, NESTED_CLASS_HINT } from "../../mapping/lookup.js";
+import { createClassSymbolRecord } from "../../mapping/parsers/symbol-records.js";
 import type { GetSignatureOutput } from "../../minecraft-explorer-service.js";
+import { binaryClassEntries } from "../nested-jars.js";
 import { readSymbolHierarchy, type SymbolHierarchyCache } from "./inherited-symbol.js";
 import type { SymbolResolutionOutput as MappingSymbolResolutionOutput } from "../../mapping-service.js";
 import type {
@@ -8,27 +11,12 @@ import type {
   SourceService
 } from "../../source-service.js";
 
-/**
- * What a runtime-bytecode existence check established.
- *
- * `verified` is true when the runtime jar answered: the class loaded and the member
- * lookup ran to completion, or the jar does not list the class (CLASS_NOT_FOUND with
- * `classEntry: "absent"`), which makes the result `not_found`. It is false when the
- * check could not be performed - a short class name, a member query without an owner,
- * or a class that failed to load for any other reason (unreadable jar, a listed class
- * entry that could not be read or parsed) - and `result` is then the fallback base with
- * the explanatory warning appended, so it still carries the caller's own status.
- */
+/** An absent or ambiguous class is a verified answer. A failed read is not. */
 interface UnobfuscatedRuntimeCheck {
   verified: boolean;
   result: CheckSymbolExistsOutput;
 }
 
-/**
- * check-symbol-exists's runtime fallback: the result of `runUnobfuscatedRuntimeCheck`
- * alone. Its callers keep the fallback base's status whenever the check could not be
- * performed, so they need no `verified` flag.
- */
 export async function checkSymbolExistsInUnobfuscatedRuntime(
   svc: SourceService,
   input: CheckSymbolExistsInput,
@@ -38,11 +26,18 @@ export async function checkSymbolExistsInUnobfuscatedRuntime(
   return (await runUnobfuscatedRuntimeCheck(svc, input, fallbackBase, hierarchy))?.result;
 }
 
-/**
- * Checks a symbol against the Minecraft runtime jar of an unobfuscated version, whose
- * names are the Mojang names. Undefined when the version or name is empty or the
- * runtime jar cannot be resolved.
- */
+function runtimeClassNames(entries: Set<string>, name: string): string[] {
+  const file = `${name}.class`;
+  if (entries.has(file)) return [name];
+  const matches: string[] = [];
+  for (const entry of entries) {
+    if (entry.endsWith(`/${file}`) && !entry.startsWith("META-INF/")) {
+      matches.push(entry.slice(0, -".class".length).replaceAll("/", "."));
+    }
+  }
+  return matches;
+}
+
 export async function runUnobfuscatedRuntimeCheck(
   svc: SourceService,
   input: CheckSymbolExistsInput,
@@ -54,19 +49,6 @@ export async function runUnobfuscatedRuntimeCheck(
   const owner = input.owner?.trim();
   if (!version || !name) {
     return undefined;
-  }
-
-  if (input.kind === "class" && input.nameMode !== "fqcn" && !name.includes(".")) {
-    return {
-      verified: false,
-      result: {
-        ...fallbackBase,
-        warnings: [
-          ...fallbackBase.warnings,
-          `Version ${version} is unobfuscated, but short class name "${name}" could not be checked against runtime bytecode without a fully-qualified name.`
-        ]
-      }
-    };
   }
 
   const querySymbol: MappingSymbolResolutionOutput["querySymbol"] =
@@ -91,27 +73,72 @@ export async function runUnobfuscatedRuntimeCheck(
             symbol: `${owner}.${name}${input.descriptor?.trim() ?? ""}`
           };
 
-  const targetClass = input.kind === "class" ? name : owner;
+  let targetClass = input.kind === "class" ? name : owner;
   if (!targetClass) {
     return { verified: false, result: fallbackBase };
   }
 
+  const missingClass = (warning: string): UnobfuscatedRuntimeCheck => ({
+    verified: true,
+    result: {
+      ...fallbackBase,
+      querySymbol,
+      resolved: false,
+      status: "not_found",
+      resolvedSymbol: undefined,
+      candidates: [],
+      candidateCount: 0,
+      warnings: [...fallbackBase.warnings, warning]
+    }
+  });
+
   const memberCache = input.kind === "class" || name === "<init>" || name === "<clinit>" ? undefined : hierarchy;
+  const auto = input.kind === "class" ? input.nameMode !== "fqcn" : input.nameMode === "auto";
+  const short = auto && !/[./]/.test(targetClass);
+  const jar = short || !memberCache
+    ? await svc.versionService.resolveVersionJar(version).catch(() => undefined)
+    : undefined;
+  if (short) {
+    const entries = jar && await binaryClassEntries(jar.jarPath);
+    if (!entries) {
+      return {
+        verified: false,
+        result: {
+          ...fallbackBase,
+          querySymbol,
+          status: "mapping_unavailable",
+          warnings: [
+            ...fallbackBase.warnings,
+            `The class list of the Minecraft ${version} runtime JAR could not be read.`
+          ]
+        }
+      };
+    }
+    const matches = runtimeClassNames(entries, targetClass);
+    if (!matches.length) {
+      return missingClass(`No top-level class in the Minecraft ${version} runtime JAR has the simple name "${targetClass}". ${NESTED_CLASS_HINT}`);
+    }
+    if (matches.length > 1) {
+      return {
+        verified: true,
+        result: {
+          ...fallbackBase, querySymbol,
+          ...ambiguousClasses(querySymbol, matches.map(createClassSymbolRecord), fallbackBase.warnings, input.maxCandidates)
+        }
+      };
+    }
+    targetClass = matches[0]!;
+  }
   let signature: GetSignatureOutput;
   try {
     if (memberCache) {
-      signature = await readSymbolHierarchy(svc, memberCache, version, targetClass);
+      signature = await readSymbolHierarchy(svc, memberCache, version, targetClass, jar?.jarPath, false);
     } else {
-      let jarPath: string;
-      try {
-        ({ jarPath } = await svc.versionService.resolveVersionJar(version));
-      } catch {
-        return undefined;
-      }
+      if (!jar) return undefined;
       // Workspace and mapping lookups include methods only.
       signature = await svc.explorerService.getSignature({
         fqn: targetClass,
-        jarPath,
+        jarPath: jar.jarPath,
         access: "all",
         includeInherited: input.kind === "method" && !hierarchy
       });
@@ -119,26 +146,19 @@ export async function runUnobfuscatedRuntimeCheck(
   } catch (error) {
     // Only a class entry the jar does not list is an answer. A listed entry that could not
     // be read or parsed, and any other failure, mean the lookup never completed.
-    const classMissing =
-      isAppError(error) &&
-      error.code === ERROR_CODES.CLASS_NOT_FOUND &&
-      error.details?.classEntry === "absent";
+    if (isAppError(error) && error.code === ERROR_CODES.CLASS_NOT_FOUND && error.details?.classEntry === "absent") {
+      return missingClass(`Class "${targetClass}" was not found in the Minecraft ${version} runtime jar; it does not exist (or is not in this jar).`);
+    }
     return {
-      verified: classMissing,
+      verified: false,
       result: {
         ...fallbackBase,
-        // The jar answered: a missing class (or a member's missing owner) does not exist.
-        ...(classMissing
-          ? { resolved: false, status: "not_found" as const, resolvedSymbol: undefined, candidates: [], candidateCount: 0 }
-          : {}),
         querySymbol,
         warnings: [
           ...fallbackBase.warnings,
-          classMissing
-            ? `Class "${targetClass}" was not found in the Minecraft ${version} runtime jar; it does not exist (or is not in this jar).`
-            : memberCache
-              ? `Members of "${targetClass}" could not be checked: ${error instanceof Error ? error.message : String(error)}`
-              : `Version ${version} is unobfuscated; runtime bytecode lookup could not load class "${targetClass}".`
+          memberCache
+            ? `Members of "${targetClass}" could not be checked: ${error instanceof Error ? error.message : String(error)}`
+            : `Version ${version} is unobfuscated; runtime bytecode lookup could not load class "${targetClass}".`
         ]
       }
     };
@@ -165,7 +185,7 @@ export async function runUnobfuscatedRuntimeCheck(
       resolved: true,
       status: "resolved",
       resolvedSymbol,
-      ...(memberCache && declaringClass && declaringClass !== owner ? { declaredBy: declaringClass } : {}),
+      ...(memberCache && declaringClass && declaringClass !== targetClass ? { declaredBy: declaringClass } : {}),
       candidates: resolvedSymbol
         ? [{
             ...resolvedSymbol,
@@ -196,8 +216,8 @@ export async function runUnobfuscatedRuntimeCheck(
   if (input.kind === "class") {
     return buildResolved({
       kind: "class",
-      name,
-      symbol: name
+      name: targetClass,
+      symbol: targetClass
     });
   }
 
@@ -208,7 +228,7 @@ export async function runUnobfuscatedRuntimeCheck(
     if (matched.length !== 1) {
       return buildUnresolved(matched.length > 1 ? "ambiguous" : "not_found");
     }
-    return buildResolved({ kind: "field", owner, name, symbol: `${owner}.${name}` }, nearest);
+    return buildResolved({ kind: "field", owner: targetClass, name, symbol: `${targetClass}.${name}` }, nearest);
   }
 
   // The runtime check accepts any overload in name-only mode. In exact mode
@@ -221,9 +241,9 @@ export async function runUnobfuscatedRuntimeCheck(
   if (!matched) return buildUnresolved("not_found");
   return buildResolved({
     kind: "method",
-    owner,
+    owner: targetClass,
     name,
     descriptor: matched.jvmDescriptor,
-    symbol: `${owner}.${name}${matched.jvmDescriptor ?? ""}`
+    symbol: `${targetClass}.${name}${matched.jvmDescriptor ?? ""}`
   }, matched.ownerFqn);
 }
