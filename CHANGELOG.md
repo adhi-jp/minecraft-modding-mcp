@@ -62,6 +62,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `symbol-map`, `symbol-check` and `class-mappings` now know the intermediary and Yarn names of classes that Minecraft ships without obfuscation, such as `RenderSystem`, and of their members. Previously they could report them as not found.
 - When several servers that share a cache start at the same moment, the first call of one of them no longer fails with `database is locked`.
 - A `dependency` target now also takes its version from the project's `build.gradle` or `build.gradle.kts`, for example from `"dev.example:lib:${project.lib_version}"`. Previously a version kept under another property name failed with `ERR_DEPENDENCY_VERSION_UNRESOLVED`. If the build scripts disagree or compute the version, the lookup does not guess.
+- `access-validate` and `project-validate` now check an access widener against a complete Minecraft JAR of the requested version. Previously a project's own build output, or a JAR with only the client or only the common classes, could make correct entries look invalid. Without a suitable JAR in the workspace, a Fabric widener is checked against the official client.
+- `access-validate` no longer checks an access transformer against a Forge or NeoForge JAR of another Minecraft version. It now names the JAR it found and the version that JAR is for.
 
 ### Performance
 

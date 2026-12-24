@@ -18,8 +18,7 @@
  *  - the Mojang client mappings of the mapping-service tests
  *    (`TEST_MOJANG_CLIENT_MAPPINGS`) for 1.21.10, so names translate through
  *    the real mapping service of a separate source service;
- *  - for the outcomes the fixtures cannot produce (another version's runtime
- *    jar, names in another namespace than the artifact's, a version target,
+ *  - for the outcomes the fixtures cannot produce (names in another namespace than the artifact's, a version target,
  *    per-class mapping outcomes), the tools run on stubbed services through
  *    `runCatalogTool`, as the verify-mixin-target and access widener service
  *    tests stub their dependencies.
@@ -483,50 +482,47 @@ test("only the entry whose own class could not be mapped is uncertain; a mapped 
   assert.deepEqual(validation.errors, ['line 3: Field "nope" not found in class "net.minecraft.class_1".']);
 });
 
-test("access-validate reports a widener checked against another version's jar as partial with a version-mismatch warning", async () => {
-  const reason = "Runtime evidence comes from Minecraft 1.21.9, not the requested 1.21.10; entries were checked against a different version's bytecode.";
-  const services = {
-    validateAccessWidener: async () => ({
-      headerVersion: "v2",
-      namespace: "official",
-      valid: true,
-      entries: [{ line: 2, kind: "accessible", targetKind: "class", target: "a/b/C", valid: true }],
-      summary: { total: 1, valid: 1, invalid: 0 },
-      approximate: true,
-      approximationReasons: [reason],
-      warnings: [reason]
-    })
-  } as unknown as CatalogServices;
-  const { envelope } = await direct(
-    accessValidateSpec,
-    { format: "access-widener", content: WIDENER, version: OBF_VERSION, mapping: "obfuscated", projectPath: NO_RUNTIME },
-    services
-  );
-  const validation = envelope.result!.validation;
-  assert.equal(validation.status, "partial", "another version's evidence is not plain success");
-  assert.equal(validation.approximate, true);
-  assert.deepEqual(validation.approximationReasons, [reason]);
-  assert.deepEqual(envelope.meta.warnings, [
-    { code: "version-mismatch", severity: "warning", message: `The file was checked against another version's runtime jar: ${reason}` }
-  ], "the reason comes once, as the version-mismatch warning");
+test("access-validate and the deprecated transformer tool agree on the exact NeoForge pre-release", async () => {
+  const projectPath = join(root, "neoforge-snapshot");
+  const jarPath = join(projectPath, "build/moddev/artifacts/neoforge-26.1.0.0-alpha.10+snapshot-6.jar");
+  await createJar(jarPath, { "a/b/C.class": buildClassFile(CLASS_C) });
+  const request = { projectPath, content: TRANSFORMER, version: "26.1-snapshot-6" };
+  const reply = await catalog("access-validate", { ...request, format: "access-transformer", mapping: "mojang" });
+  const legacy = await eightX("validate-access-transformer", { ...request, atNamespace: "mojang" });
+  assert.equal(reply.isError, false, reply.text);
+  assert.equal(legacy.isError, false, legacy.text);
+  assertSameAccessResult(reply, legacy, "NeoForge snapshot");
+  const validation = reply.envelope.result!.validation;
+  assert.equal(validation.status, "ok");
+  assert.equal(validation.provenance.version, request.version);
+  assert.equal(validation.provenance.jarPath, jarPath);
+  assert.equal(validation.approximate, undefined);
+  assert.equal(validation.approximationReasons, undefined);
+  assert.deepEqual(reply.envelope.meta.warnings ?? [], []);
 });
 
-test("access-validate fails like validate-access-widener when no runtime jar is found, with the hint and no retry call", async () => {
-  const content = "accessWidener v2 official\naccessible class a/b/C\n";
-  const legacy = await eightX("validate-access-widener", { content, version: OBF_VERSION, projectPath: NO_RUNTIME, scope: "loader", mapping: "obfuscated" });
-  for (const [label, form] of [["content", { content }], ["path", { path: WIDENER_FILE }]] as const) {
-    const reply = await catalog("access-validate", {
-      format: "access-widener",
-      ...form,
-      version: OBF_VERSION,
-      mapping: "obfuscated",
-      projectPath: NO_RUNTIME
-    });
-    assert.equal(reply.isError, true, label);
-    assertSameFailure(reply.envelope.error, legacy.envelope.error, label);
-    assert.equal(reply.envelope.error!.code, "ERR_CONTEXT_UNRESOLVED");
-    assert.equal(reply.envelope.meta.nextActions, undefined, `${label}: repeating the same call would fail the same way`);
-    assert.deepEqual(reply.envelope.error!.hints, ["Run Gradle tasks that populate the Loom cache before retrying."]);
+test("the access reference documents runtime sources, version evidence and exact verdicts", () => {
+  const reference = readFileSync("docs/tool-reference.md", "utf8");
+  const access = reference.split("### `access-validate`")[1]!.split("\n### ")[0]!;
+  for (const term of ["26.2.0.95", "+snapshot-6", "build/libs", "build/devlibs", "NeoFormRuntime", "minecraft-merged-patched.jar"]) {
+    assert.ok(access.includes(term), term);
+  }
+  assert.doesNotMatch(access, /approximate\?|approximationReasons|version-mismatch/);
+  assert.doesNotMatch(reference.split("### `project-validate`")[1]!.split("\n### ")[0]!, /approximate: true/);
+});
+
+test("access-validate matches validate-access-widener on the official client when no Loom jar is found", async () => {
+  const request = { version: OBF_VERSION, projectPath: NO_RUNTIME, mapping: "obfuscated" };
+  const legacy = await eightX("validate-access-widener", { ...request, content: BAD_WIDENER, scope: "loader" });
+  assert.equal(legacy.isError, false, legacy.text);
+  for (const [label, form] of [["content", { content: BAD_WIDENER }], ["path", { path: BAD_WIDENER_FILE }]] as const) {
+    const reply = await catalog("access-validate", { format: "access-widener", ...form, ...request });
+    assert.equal(reply.isError, false, label);
+    assertSameAccessResult(reply, legacy, label);
+    assert.equal(reply.envelope.result!.validation.provenance.appliedScope, "vanilla");
+    assert.deepEqual(reply.envelope.result!.validation.errors, ['line 3: Field "nope" not found in class "a.b.C".']);
+    assert.deepEqual(reply.envelope.meta.warnings ?? [], []);
+    assert.equal(reply.envelope.meta.nextActions, undefined);
   }
 });
 

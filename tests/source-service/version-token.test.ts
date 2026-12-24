@@ -8,6 +8,7 @@ import { ERROR_CODES } from "../../src/errors.ts";
 import {
   describeServedRuntimeJar,
   hasExactVersionToken,
+  hasLoaderRuntimeVersionToken,
   inferRuntimeJarMinecraftVersion
 } from "../../src/source/artifact-resolver.ts";
 import { withVersionApproximationFixture } from "../helpers/source-service-fixtures.ts";
@@ -46,6 +47,25 @@ test("hasExactVersionToken still matches a full pre-release id and ordinary path
   assert.equal(hasExactVersionToken("/cache/26.1/minecraft-26.1-merged-mojang.jar", "26.1"), true);
   // The prefix guard this predicate already carried stays in force.
   assert.equal(hasExactVersionToken("/cache/1.21.10/minecraft-merged.jar", "1.21.1"), false);
+});
+
+for (const [loader, version] of [
+  ["26.2.0.95", "26.2"],
+  ["26.4.1.5-beta", "26.4.1"],
+  ["26.1.2.130", "26.1.2"],
+  ["26.1.0.0-alpha.10+snapshot-6", "26.1-snapshot-6"],
+  ["26.1.0.0-beta+pre-3", "26.1-pre-3"],
+  ["26.1.0.0-beta+rc-1", "26.1-rc-1"]
+]) {
+  test(`NeoForge ${loader} supplies version evidence only for ${version}`, () => {
+    const jar = `neoforge-${loader}.jar`;
+    assert.equal(hasLoaderRuntimeVersionToken(jar, version), true);
+    assert.equal(hasLoaderRuntimeVersionToken(jar, version === "26.2" ? "26.2.1" : "26.1"), false);
+  });
+}
+
+test("the date after a NeoForge release candidate is outside the Minecraft id", () => {
+  assert.equal(inferRuntimeJarMinecraftVersion("neoforge-21.0.0-alpha.1.21-rc1.20240612.1.jar"), "1.21-rc1");
 });
 
 test("inferRuntimeJarMinecraftVersion reads the 26.1+ id families, not just 1.x", () => {
@@ -135,7 +155,7 @@ test("discoverAccessTransformerRuntimeCandidates drops a pre-release jar for lac
   assert.deepEqual(discovery.candidateArtifacts, []);
 });
 
-test("resolveAccessWidenerRuntimeArtifact reports a pre-release runtime jar as an approximation", async () => {
+test("resolveAccessWidenerRuntimeArtifact uses the release client when the cache holds only a pre-release", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await mkdtemp(join(tmpdir(), "aw-approx-"));
   const projectPath = join(root, "workspace");
@@ -153,6 +173,12 @@ test("resolveAccessWidenerRuntimeArtifact reports a pre-release runtime jar as a
   });
 
   const service = new SourceService(buildTestConfig(root));
+  const jarPath = join(root, "1.21.jar");
+  await createJar(jarPath, { "net/minecraft/world/item/Item.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe]) });
+  service.versionService.resolveVersionJar = async (version) => {
+    assert.equal(version, "1.21");
+    return { version, jarPath, source: "downloaded", clientJarUrl: "https://example.test/unused" };
+  };
   const provenance = await service.resolveAccessWidenerRuntimeArtifact({
     version: "1.21",
     awNamespace: "named",
@@ -161,16 +187,12 @@ test("resolveAccessWidenerRuntimeArtifact reports a pre-release runtime jar as a
     scope: "merged"
   });
 
-  // Pre-fix this answered version "1.21" with no approximation at all: the
-  // token predicate called the release-candidate path an exact match and the
-  // version reader could not tell the two ids apart.
-  assert.equal(provenance.version, "1.21-rc1");
-  assert.equal(provenance.requestedVersion, "1.21");
-  assert.equal(provenance.versionApproximated, true);
-  assert.ok(
-    provenance.resolutionNotes?.some((note) => note.includes("1.21-rc1")),
-    `Expected a served-version note, got: ${JSON.stringify(provenance.resolutionNotes)}`
-  );
+  assert.equal(provenance.jarPath, jarPath);
+  assert.equal(provenance.version, "1.21");
+  assert.equal(provenance.requestedVersion, undefined);
+  assert.equal(provenance.versionApproximated, undefined);
+  assert.equal(provenance.appliedScope, "vanilla");
+  assert.deepEqual(provenance.resolutionNotes, [provenance.scopeFallback?.reason]);
 });
 
 test("resolveArtifact strictVersion refuses a release-candidate source jar", async () => {

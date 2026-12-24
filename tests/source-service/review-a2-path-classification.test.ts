@@ -11,6 +11,7 @@ import {
 } from "../../src/source/artifact-resolver.ts";
 import type { Config } from "../../src/types.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
+import { withTempDir } from "../helpers/temp-dir.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -249,3 +250,24 @@ test("MinecraftExplorerService reports unknown minecraftVersion for a store arti
   );
   assert.equal(bareGroupVersion, "unknown");
 });
+
+test("project and subproject libraries cannot supply Minecraft classes to access files", () =>
+  withTempDir("access-libraries-", async (root) => {
+    const { SourceService } = await import("../../src/source-service.ts");
+    const service = new SourceService(buildTestConfig(root));
+    const input = { projectPath: root, gradleUserHome: join(root, "home"), version: "1.21.1", requestedScope: "loader" as const };
+    const runtime = join(root, "build/moddev/artifacts/neoforge-21.1.200.jar");
+    await createJar(runtime, { "a/b/C.class": buildClassFile({ internalName: "a/b/C" }) });
+    for (const dir of ["build", "module/build", ".gradle/module/build", ".gradle/loom-cache/module/build"]) {
+      for (const output of ["libs", "devlibs"]) {
+        await createJar(join(root, dir, output, "examplemod-neoforge-1.21.1-1.0.0.jar"), { "Mod.class": "" });
+        await createJar(join(root, dir, output, "minecraft-merged-mojang-1.21.1.jar"), { "Mod.class": "" });
+      }
+    }
+    const discovery = await service.discoverAccessTransformerRuntimeCandidates({
+      ...input, atNamespace: "mojang", loader: "neoforge"
+    });
+    assert.deepEqual(discovery.candidateArtifacts, [runtime]);
+    assert.equal(discovery.selected?.jarPath, runtime);
+    assert.deepEqual((await service.discoverAccessWidenerRuntimeCandidates(input)).candidateArtifacts, []);
+  }));

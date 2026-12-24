@@ -10,6 +10,7 @@ import {
   inferRuntimeJarMinecraftVersion
 } from "../../src/source/artifact-resolver.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
+import { withTempDir } from "../helpers/temp-dir.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -106,38 +107,50 @@ async function buildCrossLoaderWorkspace(): Promise<{ root: string; gradleUserHo
   return { root, gradleUserHome };
 }
 
-const AW_CONTENT = [
-  "accessWidener\tv2\tnamed",
-  "accessible\tmethod\tnet/minecraft/world/item/Item\tgetDescriptionId\t()Ljava/lang/String;",
-  ""
-].join("\n");
-
-test("validateAccessWidener refuses to certify a Fabric widener against a NeoForge runtime jar", async () => {
+test("validateAccessWidener checks a Fabric widener against the exact client when only a NeoForge jar exists", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
   const { root, gradleUserHome } = await buildCrossLoaderWorkspace();
   const service = new SourceService(buildTestConfig(root));
-
-  await assert.rejects(
-    () =>
-      (
-        service as unknown as {
-          validateAccessWidener: (input: Record<string, unknown>) => Promise<Record<string, any>>;
-        }
-      ).validateAccessWidener({
-        content: AW_CONTENT,
-        version: "1.21.11",
-        mapping: "mojang",
-        projectPath: root,
-        gradleUserHome
-      }),
-    (error: Error & { code?: string; details?: Record<string, unknown> }) => {
-      // Pre-fix this returned { valid: true } with provenance claiming 1.21.11.
-      assert.equal(error.code, "ERR_CONTEXT_UNRESOLVED");
-      assert.equal(error.details?.servedLoader, "neoforge");
-      assert.equal(error.details?.expectedLoader, "fabric");
-      assert.equal(error.details?.version, "1.21.10");
-      assert.equal(error.details?.requestedVersion, "1.21.11");
-      return true;
-    }
-  );
+  const jarPath = join(root, "client.jar");
+  await createJar(jarPath, {
+    "a/b/C.class": buildClassFile({
+      internalName: "a/b/C",
+      methods: [{ name: "m", descriptor: "()V", accessFlags: 0x0002 }]
+    })
+  });
+  service.versionService.resolveVersionJar = async (version) => {
+    assert.equal(version, "1.21.11");
+    return { version, jarPath, source: "downloaded", clientJarUrl: "https://example.test/unused" };
+  };
+  const result = await service.validateAccessWidener({
+    content: "accessWidener v2 official\naccessible method a/b/C m ()V\naccessible method a/b/C missing ()V",
+    version: "1.21.11",
+    projectPath: root,
+    gradleUserHome
+  });
+  assert.deepEqual(result.entries.map((entry) => entry.valid), [true, false]);
+  assert.equal(result.entries[0]?.resolvedRuntimeAccess, "private");
+  assert.equal(result.provenance?.jarPath, jarPath);
+  assert.equal(result.provenance.version, "1.21.11");
+  assert.equal(result.provenance.appliedScope, "vanilla");
+  assert.equal(result.provenance.loaderMismatch, undefined);
+  assert.equal(result.approximate, undefined);
+  assert.deepEqual(result.warnings, []);
 });
+
+test("NeoFormRuntime client and server downloads cannot stand in for a Mojang-named loader runtime", () =>
+  withTempDir("at-neoform-", async (root) => {
+    const { SourceService } = await import("../../src/source-service.ts");
+    const service = new SourceService(buildTestConfig(root));
+    const gradleUserHome = join(root, "home");
+    for (const side of ["client", "server"]) {
+      await createJar(join(gradleUserHome, "caches/neoformruntime/artifacts", `minecraft_1.21.11_${side}.jar`), {
+        "a/b/C.class": buildClassFile({ internalName: "a/b/C" })
+      });
+    }
+    const result = await service.discoverAccessTransformerRuntimeCandidates({
+      version: "1.21.11", gradleUserHome, requestedScope: "loader", atNamespace: "mojang", loader: "neoforge"
+    });
+    assert.deepEqual(result.candidateArtifacts, []);
+    assert.equal(result.selected, undefined);
+  }));

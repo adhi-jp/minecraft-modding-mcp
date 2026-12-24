@@ -1,3 +1,4 @@
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import fastGlob from "fast-glob";
 
 import { DECOMPILE_SIGNATURE_QUALIFIER, jarArtifactIdentity } from "../artifact-identity.js";
@@ -14,11 +15,7 @@ import { DEFERRED_SOURCE_INDEX } from "./binary-snapshot.js";
 import { applyMappingPipeline, reportedNamespace } from "../mapping-pipeline-service.js";
 import { parseCoordinate } from "../maven-resolver.js";
 import { resolveMojangTinyFile } from "../mojang-tiny-mapping-service.js";
-import {
-  detectFabricLikeInputNamespace,
-  listJavaEntries,
-  type JavaSourceScan
-} from "../source-jar-reader.js";
+import { detectFabricLikeInputNamespace, listJavaEntries, type JavaSourceScan } from "../source-jar-reader.js";
 import {
   type MappingVariant,
   resolveSourceTarget as resolveSourceTargetInternal
@@ -200,14 +197,21 @@ type VersionSourceDiscovery = {
   companionSourceJarPaths?: string[];
 };
 
-type RuntimeJarCandidate = {
+type WidenerRuntimeCandidate = {
+  jarPath: string;
+  insideProject: boolean;
+  namespace?: "intermediary" | "mojang";
+  loader: RuntimeLoader;
+};
+
+type TransformerRuntimeCandidate = {
   jarPath: string;
   score: number;
   appliedScope: ArtifactScope;
   origin: RuntimeValidationProvenance["origin"];
-  namespaceHint?: "intermediary" | "mojang" | "named";
+  mapping: AccessTransformerNamespace;
   /** How the candidate was tied to the requested Minecraft version. */
-  versionEvidence?: RuntimeVersionEvidence;
+  versionEvidence: RuntimeVersionEvidence;
 };
 
 /**
@@ -229,7 +233,6 @@ type MappingFallbackSuggestion = {
 };
 
 const VERSION_TOKEN_REGEX_CACHE = new Map<string, RegExp>();
-const LOADER_VERSION_TOKEN_REGEX_CACHE = new Map<string, RegExp>();
 
 function escapeRegexLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -298,37 +301,25 @@ export function hasExactVersionToken(path: string, version: string): boolean {
   return pattern.test(normalizedPath);
 }
 
-/**
- * True when a path carries the NeoForge/Forge loader version that corresponds
- * 1:1 to `mcVersion`.
- *
- * ModDevGradle names every artifact after the LOADER version and never after
- * Minecraft: MC 1.21.11 produces `build/moddev/artifacts/neoforge-21.11.38-beta-merged.jar`.
- * A plain `hasExactVersionToken(path, "1.21.11")` therefore rejected every
- * artifact of the canonical NeoForge workspace, which made
- * validate-access-transformer unusable there.
- *
- * NeoForge derives its version from Minecraft as `<minor>.<patch>.<build>`, so
- * `1.21.11` -> `21.11.<build>` and `1.21` -> `21.0.<build>`. The trailing dot
- * before the build number keeps `21.1.` from matching `21.10.5`.
- */
-export function hasLoaderRuntimeVersionToken(path: string, mcVersion: string): boolean {
-  const match = /^1\.(\d+)(?:\.(\d+))?$/.exec(mcVersion.trim());
-  if (!match) {
-    return false;
+// Dated NeoForge builds name the snapshot or release candidate between the
+// loader version and the build date. The numeric prefix describes the later release.
+const LEGACY_NEOFORGE_VERSION =
+  /(?:^|[^a-z0-9.])(20|21)\.(\d+)\.\d+(?:-[a-z]+\.(\d{2}w\d{2}[a-z]|1\.\d+(?:\.\d+)?-(?:pre|rc)\d+)\.\d{8}\.\d+)?/;
+
+function neoForgeMinecraftVersion(layout: string): string | undefined {
+  const legacy = LEGACY_NEOFORGE_VERSION.exec(layout);
+  if (legacy) {
+    return legacy[3] ?? (legacy[2] === "0" ? `1.${legacy[1]}` : `1.${legacy[1]}.${legacy[2]}`);
   }
-  const minor = match[1];
-  const patch = match[2] ?? "0";
-  const normalizedPath = normalizePathStyle(path).toLowerCase();
-  const cacheKey = `loader:${minor}.${patch}`;
-  const pattern =
-    LOADER_VERSION_TOKEN_REGEX_CACHE.get(cacheKey)
-    ?? rememberCachedRegex(
-      LOADER_VERSION_TOKEN_REGEX_CACHE,
-      cacheKey,
-      new RegExp(`(^|[^0-9a-z.])${minor}\\.${patch}\\.\\d`, "i")
-    );
-  return pattern.test(normalizedPath);
+  const modern = /(?:^|[^a-z0-9.])26\.(\d+)\.(\d+)\.\d+(?:-[a-z0-9.]+)?(?:\+((?:snapshot|pre|rc)-\d+))?/.exec(layout);
+  if (!modern) return undefined;
+  const [, minor, patch, prerelease] = modern;
+  const release = patch === "0" ? `26.${minor}` : `26.${minor}.${patch}`;
+  return prerelease ? `${release}-${prerelease}` : release;
+}
+
+export function hasLoaderRuntimeVersionToken(path: string, mcVersion: string): boolean {
+  return neoForgeMinecraftVersion(normalizePathStyle(path).toLowerCase()) === mcVersion.trim();
 }
 
 /**
@@ -411,23 +402,15 @@ export function inferRuntimeJarMinecraftVersion(path: string): string | undefine
   // A path that enters no layout root, such as a custom Gradle home's `loom-cache`, is read whole.
   const normalizedPath = runtimeJarLayoutTail(path) ?? normalizePathStyle(path).toLowerCase();
   const segments = normalizedPath.split("/");
-  for (const match of normalizedPath.matchAll(RUNTIME_JAR_VERSION_TOKEN_REGEX)) {
-    const token = match[1];
-    if (!token) {
-      continue;
-    }
-    if (LEGACY_MINECRAFT_VERSION_REGEX.test(token)) {
-      return token;
-    }
-    if (!isUnobfuscatedVersion(token)) {
-      continue;
-    }
-    // `match[0]` carries the leading boundary character, so the token starts at
-    // its end minus the token's own length.
-    const tokenStart = (match.index ?? 0) + match[0].length - token.length;
-    const segmentIndex = normalizedPath.slice(0, tokenStart).split("/").length - 1;
-    if (tokenPositionNamesMinecraft(segments, segmentIndex)) {
-      return token;
+  for (const [index, segment] of segments.entries()) {
+    const datedVersion = LEGACY_NEOFORGE_VERSION.exec(segment)?.[3];
+    if (datedVersion) return datedVersion;
+    for (const match of segment.matchAll(RUNTIME_JAR_VERSION_TOKEN_REGEX)) {
+      const token = match[1];
+      if (LEGACY_MINECRAFT_VERSION_REGEX.test(token) ||
+          (isUnobfuscatedVersion(token) && tokenPositionNamesMinecraft(segments, index))) {
+        return token;
+      }
     }
   }
   return undefined;
@@ -517,7 +500,10 @@ function runtimeJarLayoutTail(path: string): string | undefined {
  * three letters `srg`: inside a Loom cache the specific marker is the true one.
  */
 export function inferRuntimeJarLoader(path: string): RuntimeLoader {
-  const layoutPath = runtimeJarLayoutRelativePath(path);
+  return loaderFromLayout(runtimeJarLayoutRelativePath(path));
+}
+
+function loaderFromLayout(layoutPath: string): RuntimeLoader {
   if (
     layoutPath.includes("neoforge") ||
     layoutPath.includes("neoform") ||
@@ -525,11 +511,7 @@ export function inferRuntimeJarLoader(path: string): RuntimeLoader {
   ) {
     return "neoforge";
   }
-  if (
-    layoutPath.includes("fabric-loom") ||
-    layoutPath.includes("loom-cache") ||
-    layoutPath.includes("intermediary")
-  ) {
+  if (layoutPath.includes("fabric-loom") || layoutPath.includes("loom-cache")) {
     return "fabric";
   }
   if (
@@ -539,7 +521,7 @@ export function inferRuntimeJarLoader(path: string): RuntimeLoader {
   ) {
     return "forge";
   }
-  return "unknown";
+  return layoutPath.includes("intermediary") ? "fabric" : "unknown";
 }
 
 /**
@@ -569,19 +551,27 @@ export function describeServedRuntimeJar(input: {
   const servedVersion = inferRuntimeJarMinecraftVersion(input.jarPath);
   const versionApproximated =
     servedVersion !== undefined && servedVersion !== input.requestedVersion.trim();
-  const servedLoader = inferRuntimeJarLoader(input.jarPath);
-  const expectedLoader = input.expectedLoader;
+  if (versionApproximated) {
+    notes.push(
+      `Runtime jar is Minecraft ${servedVersion}, not the requested ${input.requestedVersion}; results are approximate.`
+    );
+  }
+  return {
+    version: versionApproximated && servedVersion ? servedVersion : input.requestedVersion,
+    ...(versionApproximated ? { requestedVersion: input.requestedVersion, versionApproximated: true } : {}),
+    ...describeRuntimeLoader(input.jarPath, input.expectedLoader, notes),
+    notes
+  };
+}
+
+function describeRuntimeLoader(jarPath: string, expectedLoader: RuntimeLoader | undefined, notes: string[]) {
+  const servedLoader = inferRuntimeJarLoader(jarPath);
   const loaderMismatch =
     expectedLoader !== undefined &&
     expectedLoader !== "unknown" &&
     servedLoader !== "unknown" &&
     servedLoader !== expectedLoader;
 
-  if (versionApproximated) {
-    notes.push(
-      `Runtime jar is Minecraft ${servedVersion}, not the requested ${input.requestedVersion}; results are approximate.`
-    );
-  }
   if (loaderMismatch) {
     notes.push(
       `Runtime jar is a ${servedLoader} artifact while the workspace is ${expectedLoader}; its bytecode differs from the ${expectedLoader} runtime.`
@@ -589,45 +579,32 @@ export function describeServedRuntimeJar(input: {
   }
 
   return {
-    version: versionApproximated && servedVersion ? servedVersion : input.requestedVersion,
-    ...(versionApproximated ? { requestedVersion: input.requestedVersion, versionApproximated: true } : {}),
     servedLoader,
     ...(expectedLoader ? { expectedLoader } : {}),
-    ...(loaderMismatch ? { loaderMismatch: true } : {}),
-    notes
+    ...(loaderMismatch ? { loaderMismatch: true } : {})
   };
 }
 
-function inferMergedRuntimeNamespaceHint(
-  path: string
-): RuntimeJarCandidate["namespaceHint"] {
-  const normalizedPath = normalizePathStyle(path).toLowerCase();
-  if (
-    normalizedPath.includes("merged-intermediary-v2") ||
-    normalizedPath.includes("merged-intermediary")
-  ) {
-    return "intermediary";
-  }
-  if (
-    normalizedPath.includes("minecraft-merged-mojang") ||
-    normalizedPath.includes("merged-mojang")
-  ) {
-    return "mojang";
-  }
-  if (normalizedPath.includes("merged-named")) {
-    return "named";
-  }
-  return undefined;
+// A version in a directory cannot overrule a conflicting jar name, or vice versa.
+function conflictingRuntimeVersion(layout: string, version: string): string | undefined {
+  const file = basename(layout);
+  return [
+    inferRuntimeJarMinecraftVersion(file),
+    neoForgeMinecraftVersion(file),
+    inferRuntimeJarMinecraftVersion(layout),
+    neoForgeMinecraftVersion(layout)
+  ].find((found) => found !== undefined && found !== version);
 }
 
-function runtimeJarNamespaceHintScore(hint: RuntimeJarCandidate["namespaceHint"]): number {
-  if (hint === "intermediary" || hint === "mojang") {
-    return 8_000;
-  }
-  if (hint === "named") {
-    return 1_000;
-  }
-  return 0;
+function insideDirectory(path: string, directory: string): boolean {
+  const child = normalizePathStyle(relative(directory, path));
+  return child !== ".." && !child.startsWith("../") && !isAbsolute(child);
+}
+
+function incompleteRuntimeJarReason(file: string): string | undefined {
+  if (file.includes("client-extra") || file.includes("minecraft-resources")) return "contains only resources";
+  if (/(?:^|-)(?:common|client-?only)(?:[.-]|$)/.test(file)) return "is only one half of a split runtime";
+  return undefined;
 }
 
 function normalizeAccessTransformerNamespace(
@@ -972,31 +949,28 @@ export async function probeMinecraftArtifact(
   };
 }
 
-export async function discoverAccessWidenerRuntimeCandidates(_svc: SourceService, input: {
+export async function discoverAccessWidenerRuntimeCandidates(svc: SourceService, input: {
   version: string;
   projectPath?: string;
   gradleUserHome?: string;
   requestedScope: ArtifactScope;
-}): Promise<{ searchedPaths: string[]; candidateArtifacts: string[]; selected?: RuntimeJarCandidate }> {
-  const normalizedProjectPath = normalizeOptionalProjectPath(input.projectPath);
-  const normalizedProjectPathLower = normalizedProjectPath
-    ? normalizePathStyle(normalizedProjectPath).toLowerCase()
-    : undefined;
-  const searchRoots = buildVersionSourceSearchRoots({
-    projectPath: normalizedProjectPath,
-    gradleUserHome: input.gradleUserHome
-  });
-  const searchedPaths: string[] = [];
-  const candidates: RuntimeJarCandidate[] = [];
-  const seen = new Set<string>();
+}): Promise<{
+  searchedPaths: string[];
+  candidateArtifacts: string[];
+  selected?: WidenerRuntimeCandidate;
+  expectedLoader?: RuntimeLoader;
+}> {
+  const projectPath = normalizeOptionalProjectPath(input.projectPath);
+  const expectedLoader = projectPath ? await detectWorkspaceRuntimeLoader(svc, projectPath) : undefined;
+  const requiredLoader = expectedLoader === "forge" || expectedLoader === "neoforge" ? expectedLoader : "fabric";
+  const searchedPaths = buildVersionSourceSearchRoots({ projectPath, gradleUserHome: input.gradleUserHome });
+  const candidates: WidenerRuntimeCandidate[] = [];
 
-  for (const root of searchRoots) {
-    searchedPaths.push(root);
-    let discovered: string[] = [];
+  for (const root of searchedPaths) {
+    let discovered: string[];
     try {
-      discovered = await fastGlob.glob(["**/*minecraft*.jar", "**/*merged*.jar"], {
+      discovered = await fastGlob.glob("**/*minecraft-*merged*.jar", {
         cwd: root,
-        absolute: true,
         onlyFiles: true,
         ignore: ["**/*sources.jar", "**/node_modules/**", "**/.git/**", "**/build/**", "**/out/**"]
       });
@@ -1004,60 +978,42 @@ export async function discoverAccessWidenerRuntimeCandidates(_svc: SourceService
       continue;
     }
 
-    for (const candidatePath of discovered) {
-      const normalizedPath = normalizePathStyle(candidatePath);
-      if (seen.has(normalizedPath)) {
-        continue;
-      }
-      seen.add(normalizedPath);
+    const insideProject = projectPath !== undefined && insideDirectory(root, projectPath);
+    for (const path of discovered) {
+      const layout = normalizePathStyle(path).toLowerCase();
+      const file = basename(layout);
+      if (incompleteRuntimeJarReason(file)) continue;
+      // Inside Loom, an explicit loader subdirectory identifies patched bytecode.
+      const detected = loaderFromLayout(layout);
+      const loader = detected === "unknown" ? "fabric" : detected;
+      if (loader !== requiredLoader || (loader === "fabric" && file.includes("patched"))) continue;
+      const exact = hasExactVersionToken(layout, input.version) ||
+        (loader === "neoforge" && hasLoaderRuntimeVersionToken(layout, input.version));
+      if (!exact || conflictingRuntimeVersion(`${basename(root)}/${layout}`, input.version)) continue;
 
-      const lower = normalizedPath.toLowerCase();
-      if (!lower.includes("minecraft")) {
-        continue;
-      }
-
-      const exactVersionMatch = hasExactVersionToken(normalizedPath, input.version);
-      const looksMerged = lower.includes("minecraft-merged") || lower.includes("/merged/") || lower.includes("-merged");
-      const namespaceHint = inferMergedRuntimeNamespaceHint(normalizedPath);
-      const appliedScope: ArtifactScope =
-        looksMerged
-          ? "merged"
-          : input.requestedScope === "loader"
-            ? "merged"
-            : input.requestedScope;
-
-      const score =
-        (exactVersionMatch ? 5_000 : 0) +
-        (looksMerged ? 4_000 : 0) +
-        runtimeJarNamespaceHintScore(namespaceHint) +
-        (normalizedProjectPathLower && lower.startsWith(normalizedProjectPathLower) ? 2_000 : 0) +
-        (lower.includes("loom-cache") || lower.includes("/caches/fabric-loom/") ? 500 : 0) +
-        (lower.includes("minecraft-client") || lower.includes("client") ? 100 : 0);
-
+      const hint = loader === "fabric"
+        ? /^minecraft-(?:[0-9][^-]*-)?merged-(intermediary|mojang)[.-]/.exec(file)?.[1]
+        : /-merged-(intermediary|mojang)[.-]/.exec(file)?.[1];
+      if (loader === "fabric" && !hint) continue;
       candidates.push({
-        jarPath: normalizedPath,
-        score,
-        appliedScope,
-        origin:
-          lower.includes("loom-cache") || lower.includes("/caches/fabric-loom/")
-            ? "loom-cache"
-            : "local-jar",
-        namespaceHint
+        jarPath: normalizePathStyle(resolve(root, path)),
+        insideProject,
+        namespace: hint === "intermediary" || hint === "mojang" ? hint : undefined,
+        loader
       });
     }
   }
 
-  candidates.sort((left, right) => {
-    if (right.score !== left.score) {
-      return right.score - left.score;
-    }
-    return left.jarPath.localeCompare(right.jarPath);
-  });
-
+  // Every surviving jar is exact. Prefer the workspace's own output, then path
+  // order so filesystem enumeration never decides between equivalent jars.
+  candidates.sort((left, right) =>
+    Number(right.insideProject) - Number(left.insideProject) || left.jarPath.localeCompare(right.jarPath)
+  );
   return {
     searchedPaths,
     candidateArtifacts: candidates.slice(0, 20).map((candidate) => candidate.jarPath),
-    selected: candidates[0]
+    selected: candidates[0],
+    expectedLoader
   };
 }
 
@@ -1070,23 +1026,25 @@ export async function discoverAccessTransformerRuntimeCandidates(_svc: SourceSer
   loader: WorkspaceProjectLoader | "unknown";
   /** Minecraft version the workspace itself declares, when it could be read. */
   projectMinecraftVersion?: string;
-}): Promise<{ searchedPaths: string[]; candidateArtifacts: string[]; selected?: RuntimeJarCandidate }> {
+}): Promise<{
+  searchedPaths: string[];
+  candidateArtifacts: string[];
+  selected?: TransformerRuntimeCandidate;
+  rejectedArtifact?: string;
+}> {
   const normalizedProjectPath = normalizeOptionalProjectPath(input.projectPath);
-  const normalizedProjectPathLower = normalizedProjectPath
-    ? normalizePathStyle(normalizedProjectPath).toLowerCase()
+  // Only a versionless build output can rely on the project's declaration.
+  const projectBuild = normalizedProjectPath && input.projectMinecraftVersion?.trim() === input.version.trim()
+    ? resolve(normalizedProjectPath, "build")
     : undefined;
-  // A jar inside the caller's own build directory belongs to the version that
-  // workspace declares, whatever its filename says.
-  const projectAnchorAllowed =
-    normalizedProjectPathLower !== undefined &&
-    input.projectMinecraftVersion !== undefined &&
-    input.projectMinecraftVersion.trim() === input.version.trim();
   const searchRoots = buildLoaderRuntimeSearchRoots({
     projectPath: normalizedProjectPath,
     gradleUserHome: input.gradleUserHome
   });
   const searchedPaths: string[] = [];
-  const candidates: RuntimeJarCandidate[] = [];
+  const candidates: TransformerRuntimeCandidate[] = [];
+  let rejectedArtifact: string | undefined;
+  let rejectedLoaderRuntime: string | undefined;
   const seen = new Set<string>();
 
   const globs = [
@@ -1112,12 +1070,17 @@ export async function discoverAccessTransformerRuntimeCandidates(_svc: SourceSer
         cwd: root,
         absolute: true,
         onlyFiles: true,
-        ignore: ["**/*sources.jar", "**/node_modules/**", "**/.git/**", "**/out/**"]
+        ignore: [
+          "**/*sources.jar", "**/node_modules/**", "**/.git/**", "**/out/**",
+          "**/build/{libs,devlibs}/**",
+          ...(basename(root) === "build" ? ["{libs,devlibs}/**"] : [])
+        ]
       });
     } catch {
       continue;
     }
 
+    const insideProject = normalizedProjectPath !== undefined && insideDirectory(root, normalizedProjectPath);
     for (const candidatePath of discovered) {
       const normalizedPath = normalizePathStyle(candidatePath);
       if (seen.has(normalizedPath)) {
@@ -1125,18 +1088,29 @@ export async function discoverAccessTransformerRuntimeCandidates(_svc: SourceSer
       }
       seen.add(normalizedPath);
 
-      const lower = normalizedPath.toLowerCase();
-      const insideProject = normalizedProjectPathLower !== undefined && lower.startsWith(normalizedProjectPathLower);
+      const lower = normalizePathStyle(relative(root, candidatePath)).toLowerCase();
+      const file = basename(lower);
+      if (/\/neoformruntime\/artifacts\/minecraft_[^/]+_(?:client|server)\.jar$/i.test(normalizedPath)) continue;
+      const conflictingVersion = conflictingRuntimeVersion(lower, input.version);
+      const incomplete = incompleteRuntimeJarReason(file);
+      if (conflictingVersion || incomplete) {
+        const builtFor = conflictingVersion ?? inferRuntimeJarMinecraftVersion(lower) ?? neoForgeMinecraftVersion(lower);
+        const artifact = `${basename(normalizedPath)}${builtFor ? ` for Minecraft ${builtFor}` : ""}`;
+        const reason = incomplete ? `${artifact} ${incomplete}.` : `Found ${artifact}.`;
+        const loader = inferRuntimeJarLoader(normalizedPath);
+        if (!incomplete && (loader === "forge" || loader === "neoforge")) {
+          rejectedLoaderRuntime ??= reason;
+        }
+        rejectedArtifact ??= reason;
+        continue;
+      }
       // Positive version evidence is REQUIRED; the three forms are ranked so a
       // verbatim Minecraft version always beats an inferred one.
-      const versionEvidence: RuntimeVersionEvidence | undefined = hasExactVersionToken(
-        normalizedPath,
-        input.version
-      )
+      const versionEvidence: RuntimeVersionEvidence | undefined = hasExactVersionToken(lower, input.version)
         ? "exact-token"
-        : hasLoaderRuntimeVersionToken(normalizedPath, input.version)
+        : hasLoaderRuntimeVersionToken(lower, input.version)
           ? "loader-token"
-          : projectAnchorAllowed && insideProject
+          : root === projectBuild
             ? "project-anchored"
             : undefined;
       if (!versionEvidence) {
@@ -1147,16 +1121,8 @@ export async function discoverAccessTransformerRuntimeCandidates(_svc: SourceSer
       const looksSrg = lower.includes("srg");
       const looksForge = lower.includes("forge");
       const looksNeoForge = lower.includes("neoforge") || lower.includes("moddev") || lower.includes("neoform");
-      const looksPatchedRuntime = lower.includes("patched") || lower.includes("client-extra") || lower.includes("joined");
-      // client-extra / *-minecraft-resources jars carry resources ONLY, so they
-      // can never answer a class lookup. They stay selectable (a workspace that
-      // has nothing else still gets an answer) but must lose to any real
-      // classes jar.
-      const looksResourcesOnly = lower.includes("client-extra") || lower.includes("minecraft-resources");
-      const appliedScope: ArtifactScope =
-        looksMerged
-          ? "merged"
-          : "loader";
+      const looksPatchedRuntime = lower.includes("patched") || lower.includes("joined");
+      const appliedScope: ArtifactScope = looksMerged ? "merged" : "loader";
 
       if (input.atNamespace === "srg" && !looksSrg) {
         continue;
@@ -1177,14 +1143,18 @@ export async function discoverAccessTransformerRuntimeCandidates(_svc: SourceSer
         (input.loader === "forge" && looksForge ? 1_500 : 0) +
         (input.loader === "neoforge" && looksNeoForge ? 1_500 : 0) +
         (input.requestedScope === appliedScope ? 1_000 : 0) +
-        (looksMerged ? -500 : 0) +
-        (looksResourcesOnly ? -6_000 : 0);
+        (looksMerged ? -500 : 0);
 
       candidates.push({
         jarPath: normalizedPath,
         score,
         appliedScope,
         origin: "local-jar",
+        mapping: looksSrg
+          ? "srg"
+          : input.loader === "neoforge" || lower.includes("moddev") || lower.includes("neoforge")
+            ? "mojang"
+            : "obfuscated",
         versionEvidence
       });
     }
@@ -1200,7 +1170,8 @@ export async function discoverAccessTransformerRuntimeCandidates(_svc: SourceSer
   return {
     searchedPaths,
     candidateArtifacts: candidates.slice(0, 20).map((candidate) => candidate.jarPath),
-    selected: candidates[0]
+    selected: candidates[0],
+    rejectedArtifact: rejectedLoaderRuntime ?? rejectedArtifact
   };
 }
 
@@ -1219,13 +1190,19 @@ export async function resolveAccessWidenerRuntimeArtifact(svc: SourceService, in
     version = detected ?? version;
   }
 
-  const expectedLoader: RuntimeLoader | undefined = normalizedProjectPath
-    ? await detectWorkspaceRuntimeLoader(svc, normalizedProjectPath)
-    : undefined;
-
   const requestedScope: ArtifactScope = input.scope ?? (normalizedProjectPath ? "loader" : "vanilla");
-  if (requestedScope === "vanilla") {
+  const discovery = requestedScope === "vanilla"
+    ? undefined
+    : await svc.discoverAccessWidenerRuntimeCandidates({
+        version,
+        projectPath: normalizedProjectPath,
+        gradleUserHome: input.gradleUserHome,
+        requestedScope
+      });
+  const expectedLoader = discovery?.expectedLoader;
+  if (!discovery || (!discovery.selected && expectedLoader !== "forge" && expectedLoader !== "neoforge")) {
     const versionJar = await svc.versionService.resolveVersionJar(version);
+    const reason = `Validation used the official Minecraft ${version} client because no compatible merged jar with an explicit namespace was found.`;
     return {
       version: versionJar.version,
       jarPath: versionJar.jarPath,
@@ -1233,16 +1210,14 @@ export async function resolveAccessWidenerRuntimeArtifact(svc: SourceService, in
       appliedScope: "vanilla",
       requestedMapping: input.awNamespace,
       mappingApplied: "obfuscated",
-      origin: "version-jar"
+      origin: "version-jar",
+      ...(discovery ? {
+        scopeFallback: { requested: requestedScope, applied: "vanilla", reason },
+        resolutionNotes: [reason]
+      } : {})
     };
   }
 
-  const discovery = await svc.discoverAccessWidenerRuntimeCandidates({
-    version,
-    projectPath: normalizedProjectPath,
-    gradleUserHome: input.gradleUserHome,
-    requestedScope
-  });
   if (!discovery.selected) {
     throw createError({
       code: ERROR_CODES.CONTEXT_UNRESOLVED,
@@ -1253,7 +1228,7 @@ export async function resolveAccessWidenerRuntimeArtifact(svc: SourceService, in
         projectPath: normalizedProjectPath,
         searchedPaths: discovery.searchedPaths,
         candidateArtifacts: discovery.candidateArtifacts,
-        nextAction: "Provide projectPath for a Loom workspace with generated runtime jars, or run Gradle tasks that populate the Loom cache before retrying.",
+        nextAction: `Run the project's Gradle build for Minecraft ${version} to generate the ${expectedLoader} runtime jar.`,
         ...buildSuggestedCall({
           tool: "validate-access-widener",
           params: {
@@ -1266,60 +1241,32 @@ export async function resolveAccessWidenerRuntimeArtifact(svc: SourceService, in
     });
   }
 
-  const appliedScope = discovery.selected.appliedScope;
-  const scopeFallback =
-    requestedScope !== appliedScope
-      ? {
-          requested: requestedScope,
-          applied: appliedScope,
-          reason: requestedScope === "loader"
-            ? "Fabric loader runtime validation currently reuses the merged runtime jar."
-            : "Selected runtime jar matched a nearby merged artifact."
-        }
-      : undefined;
-
-  let detectedMapping: "obfuscated" | "intermediary" | "mojang";
-  const notes: string[] = [];
-  if (scopeFallback) {
-    notes.push(scopeFallback.reason);
-  }
-  if (isUnobfuscatedVersion(version)) {
-    detectedMapping = "obfuscated";
-  } else if (
-    discovery.selected.namespaceHint === "intermediary" ||
-    discovery.selected.namespaceHint === "mojang"
-  ) {
-    detectedMapping = discovery.selected.namespaceHint;
+  const selected = discovery.selected;
+  const scopeFallback = requestedScope === "loader"
+    ? { requested: requestedScope, applied: "merged", reason: "Loader validation used the merged runtime jar." }
+    : undefined;
+  const resolutionNotes = scopeFallback ? [scopeFallback.reason] : [];
+  let mappingApplied: SourceMapping;
+  if (isUnobfuscatedVersion(version) && selected.namespace !== "intermediary") {
+    mappingApplied = "obfuscated";
+  } else if (selected.namespace) {
+    mappingApplied = selected.namespace;
   } else {
-    const detection = await detectFabricLikeInputNamespace(discovery.selected.jarPath);
-    detectedMapping = detection.fromNamespace;
-    if (detection.warnings.length > 0) {
-      notes.push(...detection.warnings);
-    }
+    const detection = await detectFabricLikeInputNamespace(selected.jarPath);
+    mappingApplied = detection.fromNamespace;
+    resolutionNotes.push(...detection.warnings);
   }
-
-  // Provenance must describe the jar that was SERVED, never the request.
-  const served = describeServedRuntimeJar({
-    jarPath: discovery.selected.jarPath,
-    requestedVersion: version,
-    expectedLoader
-  });
-  notes.push(...served.notes);
-
   return {
-    version: served.version,
-    jarPath: discovery.selected.jarPath,
-    ...(served.requestedVersion ? { requestedVersion: served.requestedVersion } : {}),
-    ...(served.versionApproximated ? { versionApproximated: true } : {}),
-    servedLoader: served.servedLoader,
-    ...(served.expectedLoader ? { expectedLoader: served.expectedLoader } : {}),
-    ...(served.loaderMismatch ? { loaderMismatch: true } : {}),
+    version,
+    jarPath: selected.jarPath,
+    servedLoader: selected.loader,
+    ...(expectedLoader ? { expectedLoader } : {}),
     requestedScope,
-    appliedScope,
+    appliedScope: "merged",
     requestedMapping: input.awNamespace,
-    mappingApplied: detectedMapping,
-    origin: discovery.selected.origin,
-    resolutionNotes: notes.length > 0 ? notes : undefined,
+    mappingApplied,
+    origin: "loom-cache",
+    resolutionNotes: resolutionNotes.length ? resolutionNotes : undefined,
     scopeFallback
   };
 }
@@ -1406,7 +1353,7 @@ export async function resolveAccessTransformerRuntimeArtifact(svc: SourceService
   // The workspace's own declared version is read whenever a project is given:
   // preferProjectVersion decides whether it OVERRIDES the requested version,
   // but discovery needs it either way to anchor project-local artifacts whose
-  // filenames carry only a loader version.
+  // filenames give no Minecraft version.
   const projectMinecraftVersion = normalizedProjectPath
     ? await svc.workspaceMappingService.detectProjectMinecraftVersion(normalizedProjectPath)
     : undefined;
@@ -1451,7 +1398,9 @@ export async function resolveAccessTransformerRuntimeArtifact(svc: SourceService
   if (!discovery.selected) {
     throw createError({
       code: ERROR_CODES.CONTEXT_UNRESOLVED,
-      message: "Could not resolve a runtime jar for Access Transformer validation.",
+      message: discovery.rejectedArtifact
+        ? `${discovery.rejectedArtifact} Run the project's Gradle build for Minecraft ${version} to generate a complete runtime jar.`
+        : "Could not resolve a runtime jar for Access Transformer validation.",
       details: {
         version,
         requestedScope,
@@ -1468,20 +1417,13 @@ export async function resolveAccessTransformerRuntimeArtifact(svc: SourceService
               projectMinecraftVersion && projectMinecraftVersion !== version
                 ? ` (the workspace declares ${projectMinecraftVersion}; retry with version="${projectMinecraftVersion}" or preferProjectVersion=true)`
                 : ""
-            }. Run the Gradle task that populates transformed runtime artifacts (NeoForge/ModDevGradle writes them under build/moddev/artifacts), then retry.`
+            }. Run the project's Gradle build for Minecraft ${version} to populate transformed runtime artifacts, then retry.`
           : "Provide projectPath for a Forge/NeoForge workspace with generated runtime jars, or run the Gradle tasks that populate transformed runtime artifacts before retrying."
       }
     });
   }
 
   const selected = discovery.selected;
-  const selectedLower = selected.jarPath.toLowerCase();
-  const mappingApplied: AccessTransformerNamespace =
-    input.atNamespace === "srg" || selectedLower.includes("srg")
-      ? "srg"
-      : loader === "neoforge" || selectedLower.includes("moddev") || selectedLower.includes("neoforge")
-        ? "mojang"
-        : "obfuscated";
   const scopeFallback =
     requestedScope !== selected.appliedScope
       ? {
@@ -1495,7 +1437,7 @@ export async function resolveAccessTransformerRuntimeArtifact(svc: SourceService
 
   const resolutionNotes = [
     ...(scopeFallback ? [scopeFallback.reason] : []),
-    ...(selected.versionEvidence && selected.versionEvidence !== "exact-token"
+    ...(selected.versionEvidence !== "exact-token"
       ? [
           selected.versionEvidence === "loader-token"
             ? `Runtime jar matched Minecraft ${version} through its loader version token (ModDevGradle names artifacts after the loader, not Minecraft).`
@@ -1504,27 +1446,16 @@ export async function resolveAccessTransformerRuntimeArtifact(svc: SourceService
       : [])
   ];
 
-  const servedAt = describeServedRuntimeJar({
-    jarPath: selected.jarPath,
-    requestedVersion: version,
-    // An access transformer is a Forge/NeoForge artifact; the workspace loader
-    // refines that when it is known.
-    expectedLoader: loader === "forge" ? "forge" : loader === "neoforge" ? "neoforge" : undefined
-  });
-  resolutionNotes.push(...servedAt.notes);
-
+  const expectedLoader = loader === "forge" || loader === "neoforge" ? loader : undefined;
+  const served = describeRuntimeLoader(selected.jarPath, expectedLoader, resolutionNotes);
   return {
-    version: servedAt.version,
+    version,
     jarPath: selected.jarPath,
-    ...(servedAt.requestedVersion ? { requestedVersion: servedAt.requestedVersion } : {}),
-    ...(servedAt.versionApproximated ? { versionApproximated: true } : {}),
-    servedLoader: servedAt.servedLoader,
-    ...(servedAt.expectedLoader ? { expectedLoader: servedAt.expectedLoader } : {}),
-    ...(servedAt.loaderMismatch ? { loaderMismatch: true } : {}),
+    ...served,
     requestedScope,
     appliedScope: selected.appliedScope,
     requestedMapping: input.atNamespace,
-    mappingApplied,
+    mappingApplied: selected.mapping,
     origin: selected.origin,
     resolutionNotes: resolutionNotes.length > 0 ? resolutionNotes : undefined,
     scopeFallback

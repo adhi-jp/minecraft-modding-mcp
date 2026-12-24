@@ -2232,40 +2232,121 @@ test("project-validate marks access entries, statuses and errors as access-valid
   }
 });
 
-test("an access widener checked against another version's jar is partial with a version-mismatch warning", async () => {
-  const reason = "Runtime evidence comes from Minecraft 1.21.9, not the requested 1.21.10; entries were checked against a different version's bytecode.";
-  const services = {
-    workspaceMappingService: {
-      detectProjectMinecraftVersion: async () => OBF_VERSION,
-      inspectCompileMapping: async () => ({ detection: { resolved: false, evidence: [], warnings: [] }, undeclared: false })
-    },
-    validateAccessWidener: async () => ({
-      headerVersion: "v2",
-      namespace: "official",
-      valid: true,
-      entries: [{ line: 2, kind: "accessible", targetKind: "class", target: "a/b/C", valid: true }],
-      summary: { total: 1, valid: 1, invalid: 0 },
-      approximate: true,
-      approximationReasons: [reason],
-      warnings: [reason]
-    })
-  } as unknown as CatalogServices;
-  const reply = await runCatalogTool(projectValidateSpec, { projectPath: WIDENER_ONLY, detail: "full" }, { ...stubRuntime({}), services });
-  const envelope = reply.structuredContent as Envelope;
-  checkReply("project-validate", { envelope, text: (reply.content as Array<{ text: string }>)[0]!.text });
+for (const [layout, version, files] of [
+  ["modern merged", MOJ_VERSION, ["26.1/minecraft-merged-mojang.jar"]],
+  ["modern split", MOJ_VERSION, ["26.1/minecraft-common.jar", "26.1/minecraft-client-only.jar", "1.21.10/minecraft-merged-intermediary.jar"]],
+  ["legacy split", OBF_VERSION, ["1.21.10/minecraft-common.jar", "1.21.10/minecraft-client-only.jar"]],
+  ["unknown namespace", OBF_VERSION, ["1.21.10/minecraft-merged.jar"]],
+  ["empty", OBF_VERSION, []],
+  ["intermediary", OBF_VERSION, ["1.21.10/minecraft-merged-intermediary.jar", "1.21.10/aaa/neoforge/minecraft-merged-intermediary.jar"]]
+] as const) {
+  test(`project-validate and access-validate agree on widener entries for the ${layout} layout`, async () => {
+    const merged = layout === "intermediary" || layout === "modern merged";
+    const mapping = layout === "intermediary" ? "intermediary" : "obfuscated";
+    const projectPath = writeProject(`widener-cache-${layout}`, {
+      version, accessWidener: "invalid", widenerHeader: mapping === "intermediary" ? mapping : "official"
+    });
+    for (const file of files) {
+      const jarPath = join(projectPath, ".gradle/loom-cache", file);
+      if (merged && !file.includes("neoforge")) {
+        mkdirSync(join(jarPath, ".."), { recursive: true });
+        writeFileSync(jarPath, clientJars.get(version)!);
+      } else {
+        await createJar(jarPath, { "other.class": "" });
+      }
+    }
+    const path = join(projectPath, RESOURCES, "example.accesswidener");
+    const request = { projectPath, version, mapping };
+    const single = await catalog("access-validate", { ...request, path, format: "access-widener" });
+    const batch = await catalog("project-validate", { ...request, discover: ["access-wideners"], detail: "full" });
+    assert.equal(single.isError, false, single.text);
+    assert.equal(batch.isError, false, batch.text);
+    const validation = single.envelope.result!.validation;
+    const [item] = batch.envelope.result!.project.items;
+    for (const output of [validation, item]) {
+      assert.equal(output.status, "invalid");
+      assert.deepEqual(output.errors, ['line 3: Field "nope" not found in class "a.b.C".']);
+      assert.deepEqual(output.summary, { total: 2, valid: 1, invalid: 1 });
+      assert.equal(output.approximate, undefined);
+      assert.equal(output.provenance.version, version);
+      assert.equal(output.provenance.requestedScope, "loader");
+      assert.equal(output.provenance.appliedScope, merged ? "merged" : "vanilla");
+      assert.equal(output.provenance.origin, merged ? "loom-cache" : "version-jar");
+      assert.equal(output.provenance.mappingApplied, mapping);
+      assert.deepEqual(output.provenance.resolutionNotes, [output.provenance.scopeFallback.reason]);
+    }
+    assert.deepEqual(validation.entries.map((entry: Record<string, any>) => entry.resolvedInRuntime), [true, false]);
+    assert.deepEqual(item.issues, [validation.entries[1]]);
+    assert.deepEqual(single.envelope.meta.warnings ?? [], []);
+    assert.ok(!batch.envelope.meta.warnings?.some((warning) =>
+      warning.code === "version-mismatch" || warning.message.includes(item.provenance.scopeFallback.reason)));
+  });
+}
+
+for (const [file, builtFor] of [
+  ["neoforge-21.10.64.jar", "1.21.10"],
+  ["neoforge-21.11.64-client-extra.jar", "1.21.11"],
+  ["minecraft-resources-1.21.11.jar", "1.21.11"]
+]) {
+  test(`project-validate and access-validate explain why ${file} cannot validate transformers`, async () => {
+    const version = "1.21.11";
+    const projectPath = writeProject(file, { version, accessTransformer: true });
+    writeFileSync(join(projectPath, "build.gradle"), "plugins { id 'net.neoforged.moddev' version '2.0.140' }");
+    const path = join(projectPath, RESOURCES, "META-INF/accesstransformer.cfg");
+    writeFileSync(path, "public a.b.C d\npublic a.b.C missing\n");
+    const dir = join(projectPath, "build/moddev/artifacts");
+    await createJar(join(dir, file), { "assets/data": "" });
+    const request = { projectPath, version, mapping: "mojang" };
+    const single = () => catalog("access-validate", { ...request, path, format: "access-transformer" });
+    const batch = () => catalog("project-validate", { ...request, discover: ["access-transformers"], detail: "full" });
+    const failure = (await single()).envelope.error;
+    const [item] = (await batch()).envelope.result!.project.items;
+    assert.equal(failure?.code, "ERR_CONTEXT_UNRESOLVED");
+    assert.equal(item.status, "error");
+    for (const reason of [failure!.detail, item.errors[0]]) {
+      assert.ok(reason.includes(file), reason);
+      assert.ok(reason.includes(builtFor), reason);
+      assert.match(reason, /Gradle build.*1\.21\.11/);
+    }
+    await createJar(join(dir, "neoforge-21.11.65.jar"), {
+      "a/b/C.class": buildClassFile({
+        internalName: "a/b/C",
+        fields: [{ name: "d", descriptor: "I", accessFlags: 0x0002 }]
+      })
+    });
+    const validation = (await single()).envelope.result!.validation;
+    const [checked] = (await batch()).envelope.result!.project.items;
+    assert.deepEqual(validation.entries.map((entry: Record<string, any>) => entry.valid), [true, false]);
+    assert.deepEqual(checked.issues, [validation.entries[1]]);
+    assert.deepEqual(checked.errors, validation.errors);
+    assert.equal(checked.errors.length, 1);
+    assert.match(checked.errors[0], /missing/);
+  });
+}
+
+test("project-validate reports an error until the upgraded project has an exact transformer runtime", async () => {
+  const projectPath = writeProject("upgraded-neoforge", { version: "26.2", accessTransformer: true });
+  writeFileSync(join(projectPath, "build.gradle"), "plugins { id 'net.neoforged.moddev' version '2.0.140' }");
+  const dir = join(projectPath, "build/moddev/artifacts");
+  const classes = { "a/b/C.class": buildClassFile({ internalName: "a/b/C" }) };
+  await createJar(join(dir, "neoforge-26.1.0.5.jar"), classes);
+  const validate = () => catalog("project-validate", { projectPath, discover: ["access-transformers"], detail: "full" });
+  const stale = (await validate()).envelope.result!.project;
+  assert.equal(stale.status, "partial");
+  assert.equal(stale.items[0].status, "error");
+  assert.match(stale.items[0].errors[0], /neoforge-26\.1\.0\.5\.jar.*Minecraft 26\.1.*Gradle build.*26\.2/);
+  const jarPath = join(dir, "neoforge-26.2.0.95.jar");
+  await createJar(jarPath, classes);
+  const { envelope } = await validate();
   const project = envelope.result!.project;
-  const widener = join(WIDENER_ONLY, RESOURCES, "example.accesswidener");
-  assert.deepEqual(project.items.map((item: Record<string, any>) => [item.path, item.status, item.approximate]), [[widener, "partial", true]]);
-  assert.equal(project.status, "partial", "another version's evidence is not plain success");
-  assert.deepEqual(
-    envelope.meta.warnings?.filter((warning) => warning.code === "version-mismatch"),
-    [{ code: "version-mismatch", severity: "warning", message: `${widener} was checked against another version's runtime jar: ${reason}` }]
-  );
-  assert.deepEqual(
-    envelope.meta.warnings?.filter((warning) => warning.message.includes(reason)).map((warning) => warning.code),
-    ["version-mismatch"],
-    "the reason is stated once, in the file's version-mismatch warning, as access-validate states it"
-  );
+  assert.equal(project.status, "ok");
+  const [item] = project.items;
+  assert.equal(item.status, "ok");
+  assert.equal(item.provenance.jarPath, jarPath);
+  assert.equal(item.provenance.version, "26.2");
+  assert.equal(item.approximate, undefined);
+  assert.equal(item.approximationReasons, undefined);
+  assert.ok(!envelope.meta.warnings?.some((warning) => warning.code === "version-mismatch"));
 });
 
 test("a mixin file that cannot be read is named as a mixin file by both tools", async () => {

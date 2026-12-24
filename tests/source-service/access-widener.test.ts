@@ -222,7 +222,7 @@ test("SourceService validateAccessWidener resolves merged runtime artifacts and 
   const root = await mkdtemp(join(tmpdir(), "service-validate-aw-runtime-aware-"));
   const gradleUserHome = join(root, "gradle-home");
   const loomCacheDir = join(gradleUserHome, "loom-cache", "runtime");
-  const binaryJarPath = join(loomCacheDir, "minecraft-merged-1.21.10.jar");
+  const binaryJarPath = join(loomCacheDir, "minecraft-merged-intermediary-1.21.10.jar");
   const sourceJarPath = join(loomCacheDir, "minecraft-merged-1.21.10-sources.jar");
 
   await createJar(binaryJarPath, {
@@ -236,18 +236,6 @@ test("SourceService validateAccessWidener resolves merged runtime artifacts and 
         { name: "<init>", descriptor: "()V", accessFlags: 0x0001 },
         { name: "method_1234", descriptor: "()V", accessFlags: 0x0001 }
       ]
-    }),
-    // Additional intermediary-style classes so namespace detection scores intermediary > mojang
-    "net/minecraft/class_1937.class": buildClassFile({
-      internalName: "net/minecraft/class_1937",
-      accessFlags: 0x0001,
-      fields: [{ name: "field_2000", descriptor: "Z", accessFlags: 0x0004 }],
-      methods: [{ name: "method_2000", descriptor: "()V", accessFlags: 0x0001 }]
-    }),
-    "net/minecraft/class_1938.class": buildClassFile({
-      internalName: "net/minecraft/class_1938",
-      accessFlags: 0x0001,
-      methods: [{ name: "method_2001", descriptor: "()V", accessFlags: 0x0001 }]
     })
   });
   await createJar(sourceJarPath, {
@@ -386,7 +374,7 @@ test("SourceService validateAccessWidener prefers explicit mapped merged jars ov
 
     assert.equal(discovery.selected?.jarPath, explicitJarPath);
     assert.ok(discovery.candidateArtifacts.includes(explicitJarPath));
-    assert.ok(discovery.candidateArtifacts.includes(ambiguousJarPath));
+    assert.ok(!discovery.candidateArtifacts.includes(ambiguousJarPath));
     assert.ok(discovery.candidateArtifacts.every((candidate) => !candidate.includes("#namespace=")));
 
     const provenance = await (
@@ -410,10 +398,11 @@ test("SourceService validateAccessWidener prefers explicit mapped merged jars ov
   });
 });
 
-test("SourceService validateAccessWidener runtime-aware mode fails when no runtime jar can be resolved", async () => {
+test("SourceService validateAccessWidener fails when no Forge runtime jar can be resolved", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
   const root = await mkdtemp(join(tmpdir(), "service-validate-aw-runtime-missing-"));
   const gradleUserHome = join(root, "gradle-home");
+  await writeFile(join(root, "build.gradle"), "plugins { id 'net.minecraftforge.gradle' version '6.0' }");
   const service = new SourceService(buildTestConfig(root));
 
   await withGradleUserHome(gradleUserHome, async () => {
@@ -510,7 +499,7 @@ test("SourceService validateAccessTransformer infers mojang namespace from NeoFo
     "build",
     "moddev",
     "runtime",
-    "minecraft-client-extra-1.21.10.jar"
+    "minecraft-joined-1.21.10.jar"
   );
   await mkdir(join(root, "build", "moddev", "runtime"), { recursive: true });
   await writeFile(
@@ -584,7 +573,7 @@ test("SourceService validateAccessWidener remaps class references inside method 
   const root = await mkdtemp(join(tmpdir(), "aw-descriptor-remap-"));
   const gradleUserHome = join(root, "gradle-home");
   const loomCacheDir = join(gradleUserHome, "loom-cache", "runtime");
-  const binaryJarPath = join(loomCacheDir, "minecraft-merged-1.21.10.jar");
+  const binaryJarPath = join(loomCacheDir, "minecraft-merged-intermediary-1.21.10.jar");
   const sourceJarPath = join(loomCacheDir, "minecraft-merged-1.21.10-sources.jar");
 
   // Binary jar: class uses intermediary names with class-referencing descriptors
@@ -872,56 +861,51 @@ test("SourceService remapSignatureMembers logs warning when resolveMethodMapping
   );
 });
 
-test("SourceService validateAccessWidener runtime-aware namespace detection warnings appear in provenance.resolutionNotes", async () => {
+test("SourceService validateAccessWidener explains the client fallback for an ambiguous merged jar", async () => {
   const { SourceService } = await import("../../src/source-service.ts");
-  const root = await mkdtemp(join(tmpdir(), "ns-detect-notes-"));
-  const gradleUserHome = join(root, "gradle-home");
-  const loomCacheDir = join(gradleUserHome, "loom-cache", "runtime");
-  const binaryJarPath = join(loomCacheDir, "minecraft-merged-1.21.10.jar");
-  const sourceJarPath = join(loomCacheDir, "minecraft-merged-1.21.10-sources.jar");
-
-  // Create a jar with NO class entries at all — namespace detection will warn and fallback
-  await createJar(binaryJarPath, {
-    "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\n"
-  });
-  await createJar(sourceJarPath, {
-    "net/minecraft/server/Main.java": "package net.minecraft.server; public class Main {}"
-  });
-
-  const service = new SourceService(buildTestConfig(root));
-  (service as unknown as { mappingService: unknown }).mappingService = {
-    async findMapping(input: { kind: string; name: string; sourceMapping: string; targetMapping: string }) {
-      if (input.kind === "class" && input.name === "net.minecraft.server.Main" && input.sourceMapping === "intermediary" && input.targetMapping === "yarn") {
-        return exactClassMapping("net.minecraft.server.MinecraftServer");
-      }
-      if (input.kind === "class" && input.name === "net.minecraft.server.MinecraftServer" && input.sourceMapping === "yarn" && input.targetMapping === "intermediary") {
-        return exactClassMapping("net.minecraft.server.Main");
-      }
-      return { resolved: false, status: "not_found", candidates: [], candidateCount: 0, warnings: [] };
-    }
-  };
-  (service as unknown as { versionService: unknown }).versionService = {
-    async resolveVersionJar() {
-      assert.fail("should use runtime artifact");
-    }
-  };
-
-  await withGradleUserHome(gradleUserHome, async () => {
-    const result = await (service as unknown as { validateAccessWidener: (input: Record<string, unknown>) => Promise<Record<string, any>> }).validateAccessWidener({
-      content: "accessWidener v2 named\naccessible class net/minecraft/server/MinecraftServer\n",
+  await withTempDir("ns-detect-notes-", async (root) => {
+    const gradleUserHome = join(root, "gradle-home");
+    await createJar(join(gradleUserHome, "loom-cache/runtime/minecraft-merged-1.21.10.jar"), {
+      "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\n"
+    });
+    const jarPath = join(root, "client.jar");
+    await createJar(jarPath, {
+      "a/b/C.class": buildClassFile({ internalName: "a/b/C" })
+    });
+    const service = new SourceService(buildTestConfig(root));
+    service.versionService.resolveVersionJar = async (version) => ({
+      version, jarPath, source: "downloaded", clientJarUrl: "https://example.test/unused"
+    });
+    const result = await service.validateAccessWidener({
+      content: "accessWidener v2 official\naccessible class a/b/C\naccessible field a/b/C missing I\n",
       version: "1.21.10",
       projectPath: root,
+      gradleUserHome,
       scope: "merged"
     });
-
-    // Namespace detection should have warned about empty jar and fallen back to intermediary
-    assert.ok(result.provenance, "provenance should be present");
-    assert.equal(result.provenance.mappingApplied, "intermediary");
-    assert.ok(result.provenance.resolutionNotes, "resolutionNotes should be present");
-    const notes = result.provenance.resolutionNotes as string[];
-    assert.ok(
-      notes.some((n: string) => n.includes("Could not inspect class entries")),
-      `resolutionNotes should contain namespace detection warning, got: ${JSON.stringify(notes)}`
-    );
+    assert.deepEqual(result.entries.map((entry) => entry.valid), [true, false]);
+    assert.equal(result.provenance?.mappingApplied, "obfuscated");
+    assert.match(result.provenance.scopeFallback?.reason ?? "", /namespace/);
+    assert.deepEqual(result.provenance.resolutionNotes, [result.provenance.scopeFallback?.reason]);
+    assert.deepEqual(result.warnings, []);
   });
 });
+
+test("merged 26.1 Mojang names are the runtime names for both official and mojang headers", () =>
+  withTempDir("aw-modern-merged-", async (root) => {
+    const { SourceService } = await import("../../src/source-service.ts");
+    const service = new SourceService(buildTestConfig(root));
+    const jarPath = join(root, ".gradle/loom-cache/26.1/minecraft-merged-mojang.jar");
+    await createJar(jarPath, { "a/b/C.class": buildClassFile({ internalName: "a/b/C" }) });
+    service.mappingService.findMapping = async () => assert.fail("runtime names need no mapping");
+    for (const header of ["official", "mojang"]) {
+      const result = await service.validateAccessWidener({
+        projectPath: root, gradleUserHome: join(root, "home"), version: "26.1",
+        content: `accessWidener v2 ${header}\naccessible class a/b/C\naccessible field a/b/C missing I`
+      });
+      assert.deepEqual(result.warnings, []);
+      assert.equal(result.provenance?.jarPath, jarPath);
+      assert.equal(result.provenance.mappingApplied, "obfuscated");
+      assert.deepEqual(result.entries.map((entry) => entry.valid), [true, false]);
+    }
+  }));

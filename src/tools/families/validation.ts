@@ -649,7 +649,7 @@ const projectValidateInput = z.strictObject({
   scope: z
     .enum(ARTIFACT_SCOPES)
     .optional()
-    .describe("Jar to check; omitted: vanilla for mixins, loader for wideners and transformers."),
+    .describe("Defaults to vanilla for mixins and loader for access files. Wideners can use the exact vanilla client outside Forge and NeoForge."),
   detail: detailSchema("summary").describe("standard adds issues and file lists; full adds task evidence and provenance.")
 });
 
@@ -801,9 +801,7 @@ function accessFileItem(
     ...(detail === "full"
       ? defined({
           summary: output.summary,
-          provenance: output.provenance,
-          approximate: output.approximate,
-          approximationReasons: output.approximationReasons
+          provenance: output.provenance
         })
       : {})
   };
@@ -814,8 +812,6 @@ type AccessFileOutput = {
   entries?: Array<{ valid?: boolean; line?: number; issue?: string }>;
   summary?: unknown;
   provenance?: unknown;
-  approximate?: boolean;
-  approximationReasons?: string[];
   warnings?: string[];
 };
 
@@ -823,22 +819,6 @@ type AccessFileOutput = {
 function entryError(entry: { line?: number; issue?: string }): string {
   const issue = entry.issue ?? "invalid entry";
   return /^line \d+:/i.test(issue) ? issue : `line ${entry.line}: ${issue}`;
-}
-
-/** A `version-mismatch` warning for each access file checked against another version's jar. */
-function approximationWarnings(paths: readonly string[], records: ReadonlyMap<string, FileRecord>): CatalogWarning[] {
-  const warnings: CatalogWarning[] = [];
-  for (const path of paths) {
-    const output = records.get(path)?.output as AccessFileOutput | undefined;
-    if (output?.approximate !== true) continue;
-    const reasons = output.approximationReasons ?? [];
-    warnings.push({
-      code: "version-mismatch",
-      severity: "warning",
-      message: `${path} was checked against another version's runtime jar${reasons.length > 0 ? `: ${reasons.join(" ")}` : "."}`
-    });
-  }
-  return warnings;
 }
 
 function itemCountsByStatus(items: readonly ProjectItem[]) {
@@ -1054,13 +1034,6 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
       throw catalogServiceError(caught);
     }
     const summary = summaryResult.summary as { status: string; nextActions?: Array<{ tool: string; params: Record<string, unknown> }> };
-    // An access file's approximation reasons are stated in its version-mismatch
-    // warning, as access-validate states them, so the service's copies are left out.
-    const approximationReasons = new Set(
-      [...discovered["access-wideners"], ...discovered["access-transformers"]].flatMap(
-        (path) => (records.get(path)?.output as AccessFileOutput | undefined)?.approximationReasons ?? []
-      )
-    );
     // Each mixin config's class warnings, said with the class they belong to.
     const mixinWarnings = discovered.mixins.map((path) => {
       const output = records.get(path)?.output as unknown as ValidateMixinOutput | undefined;
@@ -1068,7 +1041,6 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
     });
     const serviceWarnings = [
       ...(summaryResult.warnings ?? [])
-        .filter((warning) => !approximationReasons.has(warning))
         .filter((warning) => !mixinWarnings.some(({ classWarnings }) => classWarnings.has(warning)))
         .map(catalogServiceText),
       ...mixinWarnings.flatMap(({ attributed }) => attributed)
@@ -1133,10 +1105,6 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
       )
     ];
     const status = overallStatus(items.map((item) => item.status));
-    const accessWarnings = approximationWarnings(
-      [...discovered["access-wideners"], ...discovered["access-transformers"]],
-      records
-    );
     const nextActions =
       input.detail === "summary"
         ? items.some((item) => item.status !== "ok")
@@ -1159,7 +1127,7 @@ export const projectValidateSpec: CatalogToolSpec<ProjectValidateInput> = {
           ...(input.detail !== "summary" ? { workspace: workspaceBlock(projectPath, discovered) } : {})
         }
       },
-      warnings: [...warnings, ...accessWarnings, ...serviceWarnings],
+      warnings: [...warnings, ...serviceWarnings],
       nextActions
     };
   }
@@ -1183,18 +1151,18 @@ const ACCESS_MAPPINGS_BY_FORMAT: Readonly<Record<AccessFormat, readonly string[]
 
 const accessValidateInput = z
   .strictObject({
-    format: z.enum(ACCESS_FORMATS).describe("access-widener (Fabric) or access-transformer (Forge, NeoForge)."),
+    format: z.enum(ACCESS_FORMATS).describe("access-widener (Fabric, Quilt) or access-transformer (Forge, NeoForge)."),
     content: nonEmptyString.optional().describe("The file's text."),
     path: nonEmptyString.optional().describe("The file to read."),
     version: nonEmptyString.describe("Minecraft version to check against."),
     mapping: z
       .enum(ACCESS_MAPPINGS)
       .describe("Namespace of the file's names; srg: transformers; intermediary, yarn: wideners."),
-    projectPath: nonEmptyString.optional().describe("Workspace whose runtime jar to check against."),
+    projectPath: nonEmptyString.optional().describe("Workspace to search for a runtime jar of the requested version."),
     scope: z
       .enum(ARTIFACT_SCOPES)
       .optional()
-      .describe("Jar: vanilla, merged or loader; default loader with projectPath, else vanilla.")
+      .describe("Defaults to loader with projectPath, otherwise vanilla. For merged or loader, wideners outside Forge and NeoForge fall back to the exact vanilla client.")
   })
   .superRefine((value, ctx) => {
     const given = (["content", "path"] as const).filter((key) => value[key] !== undefined);
@@ -1291,7 +1259,7 @@ function accessEntries(
 /**
  * `invalid` when an entry definitely fails or the file itself is rejected
  * (its header, a malformed line); `partial` when its only failures are
- * uncertain or it was checked against another version's jar; else `ok`.
+ * uncertain. Otherwise the status is `ok`.
  */
 function accessStatus(output: AccessOutput, entries: ReturnType<typeof accessEntries>): CatalogStatus {
   const failed = entries.filter((entry) => entry.valid === false);
@@ -1300,7 +1268,7 @@ function accessStatus(output: AccessOutput, entries: ReturnType<typeof accessEnt
   if (output.valid === false && (failed.length === 0 || output.warnings.some((warning) => LINE_WARNING.test(warning)))) {
     return "invalid";
   }
-  if (failed.length > 0 || output.approximate === true) return "partial";
+  if (failed.length > 0) return "partial";
   return "ok";
 }
 
@@ -1320,9 +1288,9 @@ function accessErrors(entries: ReturnType<typeof accessEntries>, warnings: reado
 export const accessValidateSpec: CatalogToolSpec<AccessValidateInput> = {
   name: "access-validate",
   description:
-    "Check an access widener or access transformer against a Minecraft version's bytecode, entry by entry. " +
-    "Pass format, exactly one of content or path, version, and mapping (the file's namespace; required, it " +
-    "overrides a widener header). scope picks the jar; projectPath defaults it to loader. " +
+    "Check an access widener or access transformer against Minecraft bytecode. Pass format, content or path, " +
+    "version and mapping (overrides the widener header). With projectPath, scope defaults to loader. " +
+    "Fabric and Quilt wideners can use the same version's official client. " +
     'Example: {"format":"access-widener","path":"/p/m.accesswidener","version":"1.21.10","mapping":"intermediary"}',
   annotations: { readOnlyHint: true },
   inputSchema: accessValidateInput,
@@ -1369,24 +1337,11 @@ export const accessValidateSpec: CatalogToolSpec<AccessValidateInput> = {
 
     const entries = accessEntries(output, input.format);
     const status = accessStatus(output, entries);
-    const approximationReasons = output.approximationReasons ?? [];
-    const serviceWarnings = output.warnings
-      .filter((warning) => !approximationReasons.includes(warning))
-      .map(catalogServiceText);
+    const serviceWarnings = output.warnings.map(catalogServiceText);
     // An invalid file says why: its definite entry failures, and the lines
     // the service rejected (its header, a malformed line), which are the only
     // reason when no entry failed. Every other warning stays in meta.warnings.
     const errors = status === "invalid" ? accessErrors(entries, serviceWarnings) : [];
-    const warnings: Array<string | CatalogWarning> = [];
-    if (output.approximate === true) {
-      warnings.push({
-        code: "version-mismatch",
-        severity: "warning",
-        message:
-          "The file was checked against another version's runtime jar" +
-          (approximationReasons.length > 0 ? `: ${approximationReasons.join(" ")}` : ".")
-      });
-    }
     const widener = output as Partial<ValidateAccessWidenerOutput>;
     return {
       result: {
@@ -1397,14 +1352,10 @@ export const accessValidateSpec: CatalogToolSpec<AccessValidateInput> = {
           ...defined({ headerVersion: widener.headerVersion, namespace: widener.namespace }),
           entries,
           summary: output.summary,
-          ...defined({
-            provenance: output.provenance,
-            approximate: output.approximate,
-            approximationReasons: output.approximationReasons
-          })
+          ...defined({ provenance: output.provenance })
         }
       },
-      warnings: [...warnings, ...serviceWarnings]
+      warnings: serviceWarnings
     };
   }
 };
