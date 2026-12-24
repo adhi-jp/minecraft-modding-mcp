@@ -187,6 +187,17 @@ test("intermediary existence checks return intermediary descriptors before and a
   }
 });
 
+test("Yarn existence checks return Yarn descriptors", async t => {
+  const { service, query } = await fixture(t);
+  for (const descriptor of [undefined, "()Lcustom/Client;"]) {
+    const result = await service.checkSymbolExists({
+      ...query, kind: "method", owner: "custom.Client", name: "getClient", sourceMapping: "yarn",
+      descriptor, signatureMode: descriptor ? "exact" : "name-only"
+    });
+    assert.equal(result.resolvedSymbol?.descriptor, "()Lcustom/Client;");
+  }
+});
+
 test("a Maven-first fallback is shared until the next call and its warning clears when Yarn recovers", async t => {
   const options = { priority: "maven-first" as const, offline: true };
   const { service, query, calls } = await fixture(t, options);

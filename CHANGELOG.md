@@ -75,6 +75,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - When the version of a library module is unknown but the project declares the package that bundles it, such as Fabric API, the error now offers a call that opens that package. Previously two hints sent the caller back and forth.
 - In Yarn names, `mixin-validate`, `symbol-check` and `symbol-map` now find classes and members that Yarn leaves unnamed, such as `method_34723` or an anonymous class. Previously mixins that target them were reported as wrong.
 - The first `mixin-validate` call with `scope: "loader"` or `"merged"` could spend 40 seconds preparing the JAR and then fail with `ERR_STAGE_BUDGET_PRE_PARSE`. It now continues with the finished JAR.
+- `symbol-check` in Yarn names now returns the descriptor of a method in Yarn names. Previously the descriptor used intermediary class names such as `net/minecraft/class_2338`.
 
 ### Performance
 

@@ -226,6 +226,28 @@ test("class member tables list each method once and never borrow the name of an 
   }
 });
 
+test("a Yarn descriptor names a class that the file lists without an intermediary name", async () => {
+  const { service, root } = await createSplitMappingService("yarn-only-class-");
+  const gradleUserHome = join(root, "user-home");
+  try {
+    await writeFabricLoomTinyCache(gradleUserHome, [
+      "tiny\t2\t0\tofficial\tintermediary\tnamed",
+      "c\ta\tnet/minecraft/class_1\tnet/minecraft/util/Holder",
+      "\tm\t()Lb;\tg\tmethod_1\tget",
+      "c\tb\t\tnet/minecraft/util/Result"
+    ].join("\n"), "1.21.4");
+    for (const descriptor of [undefined, "()Lnet/minecraft/util/Result;"]) {
+      const result = await service.checkSymbolExists({
+        version: "1.21.4", kind: "method", owner: "net.minecraft.util.Holder", name: "get", descriptor,
+        signatureMode: descriptor ? "exact" : "name-only", sourceMapping: "yarn", gradleUserHome
+      });
+      assert.equal(result.resolvedSymbol?.descriptor, "()Lnet/minecraft/util/Result;");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const MOJANG_DESCRIPTOR = "(Lnet/minecraft/core/BlockPos;)Z";
 
 async function createSplitMappingService(prefix: string, clientMappings = SPLIT_MOJANG_CLIENT_MAPPINGS) {

@@ -1348,9 +1348,14 @@ export class MappingService {
       status: SymbolResolutionStatus
     ): SymbolExistenceOutput => {
       const candidates = matched.map((record) => {
-        // An official-first Tiny file stores even intermediary methods with obfuscated descriptors.
-        if (sourceMapping === "intermediary" && record.descriptor) {
-          const descriptor = this.descriptorBetween(graph, "obfuscated", sourceMapping, record.descriptor);
+        // Tiny rows store obfuscated or intermediary descriptors, whichever namespace the method name is in.
+        if ((sourceMapping === "intermediary" || sourceMapping === "yarn") && record.descriptor) {
+          let descriptor = this.descriptorBetween(graph, "obfuscated", sourceMapping, record.descriptor);
+          if (sourceMapping === "yarn") {
+            // A file can list a class without its intermediary or without its Yarn name.
+            descriptor = this.descriptorBetween(graph, "obfuscated", "intermediary", descriptor);
+            descriptor = this.descriptorBetween(graph, "intermediary", "yarn", descriptor);
+          }
           record = createMethodSymbolRecord(record.owner!, record.name, descriptor);
         }
         return toResolutionCandidate(toLookupCandidate(record));
