@@ -229,6 +229,7 @@ for (const file of ["neoforge-26.1.0.5.jar", "minecraft-patched-26.1.0.5.jar"]) 
 
 for (const [version, file] of [
   ["26.1", ".gradle/repositories/ng_dummy_ng/net/neoforged/neoforge/26.1.0.5/neoforge-26.1.0.5.jar"],
+  ["25w45a", "build/moddev/artifacts/minecraft-patched-25w45a.jar"],
   ["25w45a", "build/moddev/artifacts/neoforge-21.11.0-alpha.25w45a.20251107.1.jar"],
   ["1.21-rc1", "build/moddev/artifacts/neoforge-21.0.0-alpha.1.21-rc1.20240612.1.jar"]
 ]) {
@@ -242,6 +243,7 @@ for (const [version, file] of [
       assertEntries(result);
       assert.equal(result.provenance?.jarPath, jarPath);
       assert.equal(result.provenance.version, version);
+      await writeFile(join(root, "gradle.properties"), "minecraft_version=1.21.11\n");
       const release = version === "25w45a" ? "1.21.11" : version === "1.21-rc1" ? "1.21" : "26.2";
       await assert.rejects(service.validateAccessTransformer({ ...input, version: release }), { code: "ERR_CONTEXT_UNRESOLVED" });
     }));

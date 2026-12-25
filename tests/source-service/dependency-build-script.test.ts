@@ -438,6 +438,20 @@ test("property reads, matching declarations and labels preserve a root version",
   });
 });
 
+test("a quote in a Groovy slashy pattern cannot expose a commented dependency", async t => {
+  const { root, detect } = await workspace(t);
+  const build = join(root, "build.gradle");
+  const comment = '// don\'t use "org.demo:lib:0.9"\n';
+  for (const pattern of ["def pattern = /'/\n", "def pattern = /'/; ", "def match = 'abc' =~ /'/; "]) {
+    await writeFile(build, pattern + comment);
+    assert.equal((await detect("org.demo", "lib")).resolved, false, pattern);
+    await writeFile(build, pattern + comment + 'implementation "org.demo:lib:1.1"');
+    assert.equal((await detect("org.demo", "lib")).version, "1.1", pattern);
+  }
+  await writeFile(build, 'def ratio = 8 / 2\nimplementation "org.demo:lib:1.1"\n' + comment);
+  assert.equal((await detect("org.demo", "lib")).version, "1.1");
+});
+
 test("mapping detection resumes stripping comments after an unbalanced interpolation", async (t) => {
   const { root } = await workspace(t);
   const service = new WorkspaceMappingService();

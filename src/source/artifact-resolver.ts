@@ -407,7 +407,7 @@ export function inferRuntimeJarMinecraftVersion(path: string): string | undefine
     if (datedVersion) return datedVersion;
     for (const match of segment.matchAll(RUNTIME_JAR_VERSION_TOKEN_REGEX)) {
       const token = match[1];
-      if (LEGACY_MINECRAFT_VERSION_REGEX.test(token) ||
+      if (LEGACY_MINECRAFT_VERSION_REGEX.test(token) || /^\d{2}w\d{2}[a-z]$/.test(token) ||
           (isUnobfuscatedVersion(token) && tokenPositionNamesMinecraft(segments, index))) {
         return token;
       }
@@ -1698,10 +1698,11 @@ export function buildArtifactContentsSummary(_svc: SourceService, input: {
   };
 }
 
-function minecraftNamesFallback(version: string, requested: "yarn" | "intermediary"): MappingFallbackSuggestion {
+async function minecraftNamesFallback(svc: SourceService, version: string, requested: "yarn" | "intermediary"): Promise<MappingFallbackSuggestion> {
   const [, minor, patch = "0"] = /^1\.(\d+)(?:\.(\d+))?/.exec(version) ?? [];
-  const beforeMojang = Number(minor) < 14 || (Number(minor) === 14 && Number(patch) < 4) ||
-    version.startsWith("1.14.4-");
+  const beforeMojang = minor === undefined
+    ? !await svc.versionService.resolveVersionMappings(version).then(info => info.clientMappingsUrl).catch(() => undefined)
+    : Number(minor) < 14 || (Number(minor) === 14 && Number(patch) < 4) || version.startsWith("1.14.4-");
   const names = requested === "yarn" ? "Yarn" : "intermediary";
   return {
     ...buildSuggestedCall({
@@ -1730,7 +1731,7 @@ export async function buildMappingFallbackSuggestedCall(svc: SourceService, args
   const isVanillaMojang = scope === "vanilla" && effectiveMapping === "mojang";
 
   if (kind === "version" && (effectiveMapping === "yarn" || effectiveMapping === "intermediary")) {
-    return minecraftNamesFallback(value, effectiveMapping);
+    return minecraftNamesFallback(svc, value, effectiveMapping);
   }
 
   if (process.env.WORKSPACE_FALLBACK_LEGACY === "1") {

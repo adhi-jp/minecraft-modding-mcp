@@ -106,8 +106,8 @@ export const CATALOG_TOOL_PURPOSES: Readonly<Record<string, Readonly<Record<DocL
     ja: "Mixin のソース・ファイル・設定、またはプロジェクトで見つけた設定を Minecraft バージョンのバイトコードに照らして検証し、`@Inject` のハンドラーと注入箇所も確認する"
   },
   "access-validate": {
-    en: "Validate one access widener or access transformer, given as text or a file, entry by entry against a Minecraft version's bytecode",
-    ja: "1 つの Access Widener または Access Transformer (テキストまたはファイル) を、エントリごとに Minecraft バージョンのバイトコードに照らして検証する"
+    en: "Check each entry in an access widener or transformer (text or file) against bytecode for the requested release or snapshot",
+    ja: "1 つの Access Widener または Access Transformer (テキストまたはファイル) を、指定したリリースまたはスナップショットのバイトコードに照らしてエントリごとに検証する"
   },
   "mixin-verify-target": {
     en: "Check that a mixin's target method or field exists in a JAR and get @Shadow, @Accessor, or @Invoker advice",

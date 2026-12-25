@@ -20,6 +20,7 @@ import { createJar } from "../helpers/zip.ts";
 for (const spec of CATALOG_TOOL_SPECS) registerToolSchema(spec.name, spec.inputSchema);
 
 for (const [version, mapping] of [
+  ["19w14a", "obfuscated"], ["25w45a", "mojang"],
   ["1.21.10", "mojang"], ["1.14.4", "mojang"], ["1.14.4-pre7", "obfuscated"], ["1.14.3", "obfuscated"]
 ] as const) {
   test(`Yarn workspace and version targets offer an executable ${mapping} resolve for ${version}`, async t => {
@@ -46,6 +47,9 @@ for (const [version, mapping] of [
       assert.equal(requested, version);
       return { version, jarPath: client, source: "downloaded", clientJarUrl: "cache:index" };
     });
+    t.mock.method(services.versionService, "resolveVersionMappings", async () => ({
+      version, clientMappingsUrl: mapping === "mojang" ? "cache:mappings" : undefined
+    }));
     t.mock.method(services.mappingService, "checkMappingHealth", async () => ({ mojangMappingsAvailable: mapping === "mojang" }));
     t.mock.method(services.mappingService, "findMapping", async ({ kind, name, sourceMapping, targetMapping }) => {
       if (sourceMapping === "yarn" && targetMapping === "mojang" && kind === "class" && name === "example.World") {

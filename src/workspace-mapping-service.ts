@@ -104,11 +104,10 @@ function gradleScriptKind(filePath: string): GradleScriptKind {
  * rest of the script. Newlines inside a removed block comment are preserved so the
  * remaining declarations keep their line structure.
  *
- * The two dialects differ in three places, which is why `scriptKind` is threaded in
- * from the file name rather than guessed from the text: Kotlin block comments NEST
+ * The dialect comes from the file name: Kotlin block comments NEST
  * (Groovy's do not), a Kotlin raw string `"""..."""` has NO escape sequences (so
  * honoring `\` there would let a literal ending in a backslash hide its own
- * terminator), and the dollar-slashy literal `$/ ... /$` is Groovy-only.
+ * terminator), and slashy and dollar-slashy literals are Groovy-only.
  *
  * When a construct is ambiguous the scanner keeps the text instead of dropping it: a
  * false mapping conflict is a smaller failure than a declaration that never reaches
@@ -125,7 +124,13 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
   let index = 0;
   function escaped(closer: string): boolean {
     if (closer === "/$") return content[index] === "$" && (content[index + 1] === "$" || content[index + 1] === "/");
+    if (closer === "/") return content[index] === "\\" && content[index + 1] === "/";
     return content[index] === "\\" && !(closer.length === 3 && scriptKind === "kotlin");
+  }
+  function startsGroovyExpression(): boolean {
+    let previous = output.length - 1;
+    while (/\s/.test(output[previous] ?? "")) previous -= 1;
+    return previous < 0 || "=(,[{:~".includes(output[previous]!);
   }
   while (index < content.length) {
     const char = content[index]!;
@@ -157,11 +162,11 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
       }
       continue;
     }
-    // The plain slashy form `/.../` is deliberately NOT recognized — `/` is also the
-    // division operator, so `a / b / c` is indistinguishable from a literal without
-    // parsing expressions, and mistaking code for a literal would hide real comments.
+    // A slash can start a literal where an operand is expected. Leave division
+    // and ambiguous uses, such as a slash after a bare identifier, as code.
+    const slashy = scriptKind === "groovy" && char === "/" && startsGroovyExpression();
     const dollarSlashy = scriptKind === "groovy" && char === "$" && content[index + 1] === "/";
-    if (dollarSlashy || char === '"' || char === "'") {
+    if (slashy || dollarSlashy || char === '"' || char === "'") {
       if (content.startsWith(char + "mappings" + char, index)) possibleCalls.push(output.length);
       const start = output.length;
       const delimiter = dollarSlashy ? "$/" : content.startsWith(char.repeat(3), index) ? char.repeat(3) : char;
@@ -175,7 +180,8 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
       while (index < content.length && closers.length) {
         const closer = closers.at(-1)!;
         const current = content[index]!;
-        // A one-line literal cannot hold a line break: this quote opened none.
+        // An unmatched quote in a Groovy slashy pattern must not consume the next line's comment.
+        if (!slashy && closers.length === 1 && quote.length === 1 && (current === "\n" || current === "\r")) break;
         if (content.startsWith(closer, index)) {
           if (closer === "}" && closers.length === 2) expressions.push(content.slice(expressionStart, index));
           closers.pop();
@@ -207,8 +213,15 @@ function scanGradleScript(content: string, scriptKind: GradleScriptKind) {
           closers.length = 0;
         }
       }
-      output += content.slice(from, index);
-      if (!closers.length) strings.push({ start, end: output.length, delimiter });
+      const literal = content.slice(from, index);
+      if (slashy && !closers.length) {
+        // Ignore declarations inside a regex. Keep the delimiters so a
+        // following division operator still has a left operand.
+        output += `/${literal.slice(1, -1).replace(/[^\r\n]/g, " ")}/`;
+      } else {
+        output += literal;
+        if (!closers.length) strings.push({ start, end: output.length, delimiter });
+      }
       continue;
     }
     if ((content.startsWith("mappings", index) || content.startsWith("add", index)) &&

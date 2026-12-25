@@ -302,7 +302,7 @@ A `dependency` target without an explicit version rechecks the files used to inf
 | `mod-remap` | Remap a Fabric or Quilt mod JAR to Yarn or Mojang names (preview unless `apply` is set) | `remap-mod-jar`, `analyze-mod` (`remap`) |
 | `project-validate` | Find and validate a Loom workspace's mixin configs, access wideners, and on request access transformers, with each file's status | `validate-project` (`project-summary`) |
 | `mixin-validate` | Validate Mixin source, files, configs, or a project's discovered configs against a Minecraft version's bytecode, including `@Inject` handlers and injection points | `validate-mixin`, `validate-project` (`mixin`) |
-| `access-validate` | Validate one access widener or access transformer, given as text or a file, entry by entry against a Minecraft version's bytecode | `validate-access-widener`, `validate-access-transformer`, `validate-project` (`access-widener`, `access-transformer`) |
+| `access-validate` | Check each entry in an access widener or transformer (text or file) against bytecode for the requested release or snapshot | `validate-access-widener`, `validate-access-transformer`, `validate-project` (`access-widener`, `access-transformer`) |
 | `mixin-verify-target` | Check that a mixin's target method or field exists in a JAR and get @Shadow, @Accessor, or @Invoker advice | `verify-mixin-target` |
 | `nbt-decode` | Decode Java Edition NBT bytes (base64, gzip or uncompressed) into a typed JSON document | `nbt-to-json` |
 | `nbt-encode` | Encode a typed NBT JSON document into Java Edition NBT bytes as base64, optionally gzip-compressed | `json-to-nbt` |
