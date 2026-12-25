@@ -102,8 +102,8 @@ export const CATALOG_TOOL_PURPOSES: Readonly<Record<string, Readonly<Record<DocL
     ja: "Loom ワークスペースの Mixin 設定・Access Widener (求めれば Access Transformer も) を見つけて検証し、ファイルごとの状態を返す"
   },
   "mixin-validate": {
-    en: "Validate Mixin source, files, configs, or a project's discovered configs against a Minecraft version's bytecode",
-    ja: "Mixin のソース・ファイル・設定、またはプロジェクトで見つけた設定を Minecraft バージョンのバイトコードに照らして検証する"
+    en: "Validate Mixin source, files, configs, or a project's discovered configs against a Minecraft version's bytecode, including `@Inject` handlers and injection points",
+    ja: "Mixin のソース・ファイル・設定、またはプロジェクトで見つけた設定を Minecraft バージョンのバイトコードに照らして検証し、`@Inject` のハンドラーと注入箇所も確認する"
   },
   "access-validate": {
     en: "Validate one access widener or access transformer, given as text or a file, entry by entry against a Minecraft version's bytecode",

@@ -289,7 +289,7 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 | `mod-search` | Mod の JAR の Java ソースからクラス名・メソッドとフィールドの宣言・テキストを検索する | `search-mod-source`, `analyze-mod` (`search`) |
 | `mod-remap` | Fabric / Quilt の Mod の JAR を Yarn または Mojang の名前にリマップする (`apply` を指定しない限りプレビュー) | `remap-mod-jar`, `analyze-mod` (`remap`) |
 | `project-validate` | Loom ワークスペースの Mixin 設定・Access Widener (求めれば Access Transformer も) を見つけて検証し、ファイルごとの状態を返す | `validate-project` (`project-summary`) |
-| `mixin-validate` | Mixin のソース・ファイル・設定、またはプロジェクトで見つけた設定を Minecraft バージョンのバイトコードに照らして検証する | `validate-mixin`, `validate-project` (`mixin`) |
+| `mixin-validate` | Mixin のソース・ファイル・設定、またはプロジェクトで見つけた設定を Minecraft バージョンのバイトコードに照らして検証し、`@Inject` のハンドラーと注入箇所も確認する | `validate-mixin`, `validate-project` (`mixin`) |
 | `access-validate` | 1 つの Access Widener または Access Transformer (テキストまたはファイル) を、エントリごとに Minecraft バージョンのバイトコードに照らして検証する | `validate-access-widener`, `validate-access-transformer`, `validate-project` (`access-widener`, `access-transformer`) |
 | `mixin-verify-target` | Mixin の対象メソッドまたはフィールドが JAR に存在するか確認し、@Shadow・@Accessor・@Invoker のどれを使うかの助言を得る | `verify-mixin-target` |
 | `nbt-decode` | Java Edition の NBT バイト列 (base64、gzip または非圧縮) を型付き JSON ドキュメントにデコードする | `nbt-to-json` |

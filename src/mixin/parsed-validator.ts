@@ -57,13 +57,16 @@ export function prepareInjectorChecks(
   parsed: ParsedMixin,
   targetMembers: Map<string, ResolvedTargetMembers>,
   mappingFailedTargets?: Set<string>,
-  remapFailedMembers?: Map<string, Set<string>>
+  remapFailedMembers?: Map<string, Set<string>>,
+  withinBudget = true
 ): InjectorChecks {
-  const selections = selectInjectors(parsed, targetMembers, mappingFailedTargets, remapFailedMembers);
+  const selections = withinBudget
+    ? selectInjectors(parsed, targetMembers, mappingFailedTargets, remapFailedMembers)
+    : (parsed.injectors ?? []).map(injector => ({ injector, targets: [] }));
   return {
     results: selections.map(selection => ({
       ...selection,
-      handler: checkHandler(selection, parsed),
+      handler: withinBudget ? checkHandler(selection, parsed) : "unchecked",
       point: selection.injector.points.some(needsPointCheck) ? "unchecked" : "ok"
     }))
   };
@@ -241,7 +244,9 @@ export function validateParsedMixin(
     if (point === "unchecked") injectionPoints++;
     if (typeof handler === "string" && typeof point === "string") continue;
     const patched = patchSource ?? (injector.points.some(targetsLoaderClass) ? "Loader" : undefined);
-    const note = patched ? `${patched} patches were not checked.` : undefined;
+    const note = patched === undefined ? undefined : provenance?.appliedScope === "vanilla"
+      ? `${patched} patches were not checked.`
+      : `Could not confirm whether ${patched} patches affect this finding.`;
     const report = (kind: ValidationIssue["kind"], finding: InjectorCheck) => {
       if (typeof finding === "string") return;
       issues.push({

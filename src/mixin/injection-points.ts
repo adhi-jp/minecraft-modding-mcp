@@ -10,6 +10,7 @@ export type InstructionLookup = {
   runtimeName(method: SignatureMember): string;
   read(method: SignatureMember): Promise<MemberInstruction[] | undefined>;
   translate(ref: MemberInstruction, wanted?: Target): Promise<Partial<MemberInstruction>>;
+  outOfTime?(): boolean;
 };
 
 export function needsPointCheck(point: ParsedPoint): boolean {
@@ -81,6 +82,7 @@ async function suggest(
   const fallback = new Set<string>();
   let localOverload = false;
   for (const ref of refs) {
+    if (lookup.outOfTime?.()) break;
     const candidates = wanted.filter(target => target.name && sameOperation(ref, target) &&
       !(target.assign && ref.descriptor.endsWith(")V")));
     if (!candidates.length) continue;
@@ -107,9 +109,11 @@ async function containingMethods(
   let overloadCount = 0;
   let count = 0;
   let single: string | undefined;
+  scan:
   for (const target of selection.targets) {
     methods:
     for (const other of [...target.methods, ...target.constructors]) {
+      if (lookup.outOfTime?.()) break scan;
       if (selection.methods?.includes(other)) continue;
       const runtimeName = lookup.runtimeName(other);
       const lambda = other.isSynthetic && (runtimeName.startsWith("lambda$") || other.name.startsWith("lambda$"));
@@ -120,6 +124,7 @@ async function containingMethods(
       let overload: string | undefined;
       for (const ref of body) {
         for (const point of wanted) {
+          if (lookup.outOfTime?.()) break scan;
           if (!(await fits(lookup, ref, point))) {
             if (count || overload || localOverload || point.kind !== "method" ||
               !point.owner || !point.name || !point.descriptor) continue;
@@ -159,7 +164,13 @@ async function containingMethods(
   return `A matching instruction occurs in ${matches.join(", ")}${more}. Check which method to select.`;
 }
 
-export async function checkPoints(selection: InjectorSelection, lookup: InstructionLookup): Promise<InjectorCheck> {
+type PointCheck = InjectorCheck | { message: string; handlerMismatch: true; suggestions?: never };
+
+export async function checkPoints(
+  selection: InjectorSelection,
+  lookup: InstructionLookup,
+  handlers?: ReadonlyMap<SignatureMember, InjectorCheck>
+): Promise<PointCheck> {
   const { injector, methods } = selection;
   const points = injector.points.filter(needsPointCheck);
   if (!methods || injector.optionalPoint) return "unchecked";
@@ -170,23 +181,36 @@ export async function checkPoints(selection: InjectorSelection, lookup: Instruct
     if (!target) return "unchecked";
     wanted.push(target);
   }
-  const refs: MemberInstruction[] = [];
+  const bodies: { refs: MemberInstruction[]; handler: InjectorCheck }[] = [];
   let matched = points.length < injector.points.length;
+  let jointMatch = matched;
+  let jointUncertain = false;
   for (const method of methods) {
+    if (lookup.outOfTime?.()) return "unchecked";
     const body = await lookup.read(method);
     if (!body) return "unchecked";
-    refs.push(...body);
+    bodies.push({ refs: body, handler: handlers?.get(method) ?? "ok" });
   }
   for (const [i, target] of wanted.entries()) {
     let found = false;
     let uncertain = false;
-    for (const ref of refs) {
-      const match = await fits(lookup, ref, target);
-      if (match) {
-        found = true;
-        break;
+    bodiesForPoint:
+    for (const { refs, handler } of bodies) {
+      for (const ref of refs) {
+        if (lookup.outOfTime?.()) return "unchecked";
+        const match = await fits(lookup, ref, target);
+        if (match) {
+          found = true;
+          jointMatch ||= handler === "ok";
+          jointUncertain ||= handler === "unchecked";
+          if (jointMatch || points[i].restricted) break bodiesForPoint;
+          break;
+        }
+        if (match === undefined) {
+          uncertain = true;
+          jointUncertain ||= typeof handler === "string";
+        }
       }
-      if (match === undefined) uncertain = true;
     }
     if (found) {
       matched = true;
@@ -195,10 +219,21 @@ export async function checkPoints(selection: InjectorSelection, lookup: Instruct
       return "unchecked";
     }
   }
-  if (matched) return "ok";
+  if (matched) {
+    if (jointMatch) return "ok";
+    if (jointUncertain || !injector.requiresInjection) return "unchecked";
+    return {
+      handlerMismatch: true,
+      message: "No selected method that accepts this @Inject handler contains the requested injection point."
+    };
+  }
 
-  const { suggestions, localOverload } = await suggest(lookup, refs, wanted);
-  const elsewhere = await containingMethods(selection, lookup, wanted, localOverload);
+  const { suggestions, localOverload } = lookup.outOfTime?.()
+    ? { suggestions: [], localOverload: false }
+    : await suggest(lookup, bodies.flatMap(body => body.refs), wanted);
+  const elsewhere = lookup.outOfTime?.()
+    ? undefined
+    : await containingMethods(selection, lookup, wanted, localOverload);
   const requested = points.map(point => `${point.value} "${point.target}"` +
     (point.opcode === undefined ? "" : ` with opcode ${point.opcode}`)).join(" or ");
   const selected = methods.map(m => m.ownerFqn + "." + m.name + m.jvmDescriptor).join(", ");

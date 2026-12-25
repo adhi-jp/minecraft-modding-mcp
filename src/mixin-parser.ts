@@ -49,6 +49,7 @@ export type ParsedInjector = {
   incomplete: boolean;
   points: ParsedPoint[];
   optionalPoint: boolean;
+  requiresInjection?: boolean;
   parameters?: string[];
   callback?: "CallbackInfo" | "CallbackInfoReturnable";
   locals?: boolean;
@@ -1071,6 +1072,7 @@ export function parseMixinSource(source: string): ParsedMixin {
         annotation, line: lineNum, selectors, ...handler, locals: attrs.has("locals"),
         incomplete: unreadable > 0 || !selectors.length || attrs.has("target"),
         points: parsePoints(attrs, literals),
+        requiresInjection: /^[1-9]\d*$/.test(attrs.get("require") ?? ""),
         optionalPoint: inGroup || optional ||
           attrs.get("remap") === "false" || (owner !== undefined && noRemap.has(owner))
       });

@@ -82,11 +82,13 @@ export async function explainInheritedMembers(
   const runtimeNames = requestedMapping === signatureLookupMapping ||
     isUnobfuscatedIdentityPair(version, requestedMapping, signatureLookupMapping);
   for (const miss of missing) {
+    if (performance.now() >= ctx.validationDeadline) break;
     if (miss.issue.severity !== "error" || !miss.names.some(name => name && name !== "<init>" && name !== "<clinit>")) continue;
     const fqn = ctx.targetMembers.get(miss.targetName)!.runtimeName;
     const owner = qualifiedMixinTarget(ctx.parsed, miss.targetName) ?? miss.targetName;
     const kind = miss.issue.kind === "field-not-found" ? "field" : "method";
     for (const name of miss.names) {
+      if (performance.now() >= ctx.validationDeadline) break;
       try {
         let declaredBy: string | undefined;
         if (runtimeNames) {
@@ -445,12 +447,14 @@ export async function runTargetLookupStage(svc: SourceService, ctx: MutableMixin
     }
   }
 
-  if (ctx.targetMembers.size > 0) {
+  if (ctx.targetMembers.size > 0 && performance.now() < ctx.validationDeadline) {
     const parameters = new Set(ctx.parsed.injectors?.flatMap(injector =>
       injector.parameters?.map(type => type.replace(/\[\]/g, "")) ?? []));
     for (const parameter of parameters) {
+      if (performance.now() >= ctx.validationDeadline) break;
       if (/^(?:boolean|byte|char|double|float|int|long|short)$/.test(parameter)) continue;
-      await resolveImport(ctx.parsed, parameter, exists);
+      await resolveImport(ctx.parsed, parameter, async name =>
+        performance.now() < ctx.validationDeadline && await exists(name));
     }
   }
 

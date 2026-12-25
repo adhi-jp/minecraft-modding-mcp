@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 
 import { SourceService } from "../../src/source-service.ts";
@@ -58,7 +59,7 @@ async function setup(t: test.TestContext) {
   ].join("\n"));
   const reads = t.mock.method(service.explorerService, "getInstructionReader");
   const lookups = t.mock.method(service.mappingService, "lookupMethodStrict");
-  return async (method: string, at: string,
+  const run = async (method: string, at: string,
     parameters = method === selector ? "CallbackInfoReturnable<Boolean> ci" : "CallbackInfo ci",
     loader?: string, annotation = "Inject") => {
     if (loader) {
@@ -87,6 +88,7 @@ class M {
     assert.ok(calleeLookups.length <= 1, "repeated references share the inherited name lookup");
     return output.results[0].result!;
   };
+  return Object.assign(run, { service, jarPath, root, reads });
 }
 
 const selector = "tryMoveItems(Lnet/minecraft/Level;)Z";
@@ -199,4 +201,44 @@ test("a mapped lambda selector uses its mapped name and an unmapped lambda says 
   assert.match(unmapped.message, /lambda\$t\$1/);
   assert.match(unmapped.message, /no mapped name/i);
   assert.match(unmapped.message, /method\s*=\s*"lambda\$t\$1"/);
+});
+
+test("a loader-scope injector warning states uncertainty about the finding", async t => {
+  const { service, jarPath, root } = await setup(t);
+  await mkdir(join(root, "META-INF"), { recursive: true });
+  await writeFile(join(root, "META-INF", "neoforge.mods.toml"), "");
+  Object.assign(service, {
+    resolveArtifact: async () => ({ binaryJarPath: jarPath, mappingApplied: "obfuscated", warnings: [] })
+  });
+  const output = await service.validateMixin({
+    version: "1.21", mapping: "mojang", scope: "loader", projectPath: root, reportMode: "full",
+    input: { mode: "inline", source: `@Mixin(net.minecraft.HopperBlockEntity.class) class M {
+      @Inject(method="checkFallDamage", at=@At("HEAD")) void wrong(CallbackInfoReturnable ci) {}
+    }` }
+  });
+  const result = output.results[0].result!;
+  assert.equal(result.provenance?.appliedScope, "loader");
+  assert.deepEqual(result.issues.map(issue => [issue.kind, issue.severity, issue.confidence]),
+    [["handler-parameters-mismatch", "warning", "uncertain"]]);
+  assert.match(result.issues[0].confidenceReason ?? "", /whether NeoForge patches affect this finding/i);
+});
+
+test("a completed target at the source deadline does not start injector checks", async t => {
+  const { service, reads } = await setup(t);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const output = await service.validateMixin({
+    version: "1.21", mapping: "mojang",
+    input: { mode: "inline", source: `@Mixin(net.minecraft.HopperBlockEntity.class) class M {
+      @Inject(method="checkFallDamage", at=@At(value="INVOKE", target="absent()V")) void hook(CallbackInfo ci) {}
+    }` }
+  }, {
+    __testHooks: { beforeTargetIter: async () => { elapsed = 95_000; } }
+  });
+  const result = output.results[0].result!;
+  assert.equal(result.targetOutcomes?.[0].status, "ok");
+  assert.equal(result.summary.degradedReason, undefined);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.unchecked, { injectionPoints: 1, handlerParameters: 1 });
+  assert.equal(reads.mock.callCount(), 0);
 });

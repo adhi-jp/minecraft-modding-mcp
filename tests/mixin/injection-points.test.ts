@@ -49,12 +49,13 @@ async function fixture(t: test.TestContext) {
     ]
   })])));
   await stubClientJarWithMappings(service, "1.21", jarPath);
-  return async (at: string, method = '"two"', options = "", annotation = "Inject", prefix = "", targets = "A.class") => {
+  return async (at: string, method = '"two"', options = "", annotation = "Inject", prefix = "",
+    targets = "A.class", parameters = "long v, CallbackInfo ci") => {
     const source = `@Mixin(${targets})
 class M {
   ${prefix}
   @${annotation}(method = ${method}, at = ${at}${options})
-  void handler(long v, CallbackInfo ci) {}
+  void handler(${parameters}) {}
 }`;
     const output = await service.validateMixin({
       version: "1.21", mapping: "obfuscated", input: { mode: "inline", source }
@@ -255,6 +256,29 @@ test("arrays and multiple owners accept a match anywhere, but a lambda is a sepa
   assert.deepEqual(lambda.issues, []);
   const absent = await run(`{${point("missing")}, ${point("other")}}`);
   assert.equal(absent.issues[0]?.kind, "injection-point-not-found");
+});
+
+test("a required injection needs one method that accepts both its handler and its point", async t => {
+  const run = await fixture(t);
+  const check = (at: string, options: string, parameters: string) =>
+    run(at, '{"one(I)V", "two(J)V"}', options, "Inject", "", "A.class", parameters);
+  for (const at of [point("run(I)V"), point("flag:Z", "FIELD")]) {
+    const disjoint = await check(at, ", require = 1", "int v, CallbackInfo ci");
+    assert.deepEqual(disjoint.issues.map(issue => issue.kind), ["handler-parameters-mismatch"]);
+    assert.match(disjoint.issues[0].message, /No selected method.*handler.*injection point/i);
+    assert.equal(disjoint.unchecked, undefined);
+
+    const match = await check(at, ", require = 1", "long v, CallbackInfo ci");
+    assert.deepEqual(match.issues, []);
+    assert.equal(match.unchecked, undefined);
+
+    const unknownRequirement = await check(at, "", "int v, CallbackInfo ci");
+    assert.deepEqual(unknownRequirement.issues, []);
+    assert.deepEqual(unknownRequirement.unchecked, { injectionPoints: 1 });
+  }
+  const restricted = await check(point("run(I)V", "INVOKE", ", ordinal = 0"), ", require = 1", "int v, CallbackInfo ci");
+  assert.deepEqual(restricted.issues, []);
+  assert.deepEqual(restricted.unchecked, { injectionPoints: 1 });
 });
 
 test("optional, ambiguous, restricted and unreadable points cannot prove a missing injection", async t => {

@@ -10,7 +10,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Added
 
 - `file-list` accepts `entries: "jar"` to browse every file in the backing JAR, including `assets/` and `data/`, without Java or decompilation, even for dependencies with no sources jar. For Minecraft versions before 26.1 the listing shows the client JAR as shipped, with obfuscated class names. The default, `entries: "source"`, still lists indexed Java sources.
-- `mixin-validate` and `project-validate` now check the parameters and callback type of `@Inject` handlers, and whether the selected method contains the call or field access that an `INVOKE`, `INVOKE_ASSIGN` or `FIELD` target names. Previously such mistakes passed as `ok` and showed only when the game applied the mixin. A new `unchecked` field counts the injectors that these checks could not decide, for example because of a `slice`.
+- `mixin-validate` and `project-validate` now check the parameters and callback type of `@Inject` handlers, and whether the selected method contains the call or field access that an `INVOKE`, `INVOKE_ASSIGN` or `FIELD` target names. Previously such mistakes passed as `ok` and showed only when the game applied the mixin. For an `@Inject` with an explicit positive `require`, the handler and injection point must match the same method. A new `unchecked` field counts the injectors that these checks could not decide, for example because of a `slice`.
 
 ### Fixed
 
@@ -76,7 +76,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - Up to 32 calls can now wait while `project-validate`, or `mixin-validate` with `discover: true`, is running. Previously the third waiting call failed with `ERR_LIMIT_EXCEEDED`. A call that reaches its deadline while it waits now says that it never started.
 - When the version of a library module is unknown but the project declares the package that bundles it, such as Fabric API, the error now offers a call that opens that package. Previously two hints sent the caller back and forth.
 - In Yarn names, `mixin-validate`, `symbol-check` and `symbol-map` now find classes and members that Yarn leaves unnamed, such as `method_34723` or an anonymous class. Previously mixins that target them were reported as wrong.
-- The first `mixin-validate` call with `scope: "loader"` or `"merged"` could spend 40 seconds preparing the JAR and then fail with `ERR_STAGE_BUDGET_PRE_PARSE`. It now continues with the finished JAR.
+- The first `mixin-validate` call with `scope: "loader"` or `"merged"` could spend 40 seconds preparing the JAR and then fail with `ERR_STAGE_BUDGET_PRE_PARSE`. It now continues with the finished JAR. Once the time budget for a source runs out, the validator skips further injector scans and suggestions.
 - `symbol-check` in Yarn names now returns the descriptor of a method in Yarn names. Previously the descriptor used intermediary class names such as `net/minecraft/class_2338`.
 - `mixin-validate` and `project-validate` no longer report these correct mixins as wrong: classes imported with a wildcard, accessors for names in capitals such as `getMAX_AGE`, `@Invoker` methods such as `createLevel` for a constructor, `@Shadow` fields with an initial value, and method selectors that name their class with dots.
 - An injector whose method is missing is now a warning if the mixin still applies, because it sets `require = 0` or because another selector in its `method` list matches. Lists with one name per mod loader were reported as errors.
