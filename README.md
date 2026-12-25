@@ -299,7 +299,7 @@ A `dependency` target without an explicit version rechecks the files used to inf
 | `registry-read` | Read a version's generated registries: names and entry counts, and the entries on request | `get-registry-data` |
 | `mod-inspect` | Read a mod JAR's loader, metadata, entrypoints, mixin configs, dependencies, and nested JARs, and on request its class names | `analyze-mod-jar`, `decompile-mod-jar`, `analyze-mod` (`summary`, `decompile`) |
 | `mod-search` | Search a mod JAR's Java source for class names, method and field declarations, or text | `search-mod-source`, `analyze-mod` (`search`) |
-| `mod-remap` | Remap a Fabric or Quilt mod JAR to Yarn or Mojang names (preview unless `apply` is set) | `remap-mod-jar`, `analyze-mod` (`remap`) |
+| `mod-remap` | Remap a Fabric or Quilt mod JAR to Yarn or Mojang names (preview the inferred Minecraft version and output path unless `apply` is set) | `remap-mod-jar`, `analyze-mod` (`remap`) |
 | `project-validate` | Find and validate a Loom workspace's mixin configs, access wideners, and on request access transformers, with each file's status | `validate-project` (`project-summary`) |
 | `mixin-validate` | Validate Mixin source, files, configs, or a project's discovered configs against a Minecraft version's bytecode, including `@Inject` handlers and injection points | `validate-mixin`, `validate-project` (`mixin`) |
 | `access-validate` | Check each entry in an access widener or transformer (text or file) against bytecode for the requested release or snapshot | `validate-access-widener`, `validate-access-transformer`, `validate-project` (`access-widener`, `access-transformer`) |

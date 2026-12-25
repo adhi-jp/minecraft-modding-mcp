@@ -94,8 +94,8 @@ export const CATALOG_TOOL_PURPOSES: Readonly<Record<string, Readonly<Record<DocL
     ja: "Mod の JAR の Java ソースからクラス名・メソッドとフィールドの宣言・テキストを検索する"
   },
   "mod-remap": {
-    en: "Remap a Fabric or Quilt mod JAR to Yarn or Mojang names (preview unless `apply` is set)",
-    ja: "Fabric / Quilt の Mod の JAR を Yarn または Mojang の名前にリマップする (`apply` を指定しない限りプレビュー)"
+    en: "Remap a Fabric or Quilt mod JAR to Yarn or Mojang names (preview the inferred Minecraft version and output path unless `apply` is set)",
+    ja: "Fabric / Quilt の Mod の JAR を Yarn または Mojang の名前にリマップする (`apply` を指定しない限り推定した Minecraft バージョンと出力先をプレビュー)"
   },
   "project-validate": {
     en: "Find and validate a Loom workspace's mixin configs, access wideners, and on request access transformers, with each file's status",

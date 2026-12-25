@@ -72,6 +72,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - When a mixin names a member that does not exist, the suggestions now start with names that extend it, such as `hurtServer` for `hurt`.
 - `project-validate` no longer reports an error for `minecraft.artifact.resolved` only because the names of the client JAR could not be confirmed.
 - When Minecraft sources are not available in Yarn or intermediary names, the reply now suggests resolving the version in Mojang names and passing its `artifactId` together with the names you use. For older releases and snapshots without Mojang mappings it suggests the obfuscated names.
+- `mod-remap` now prefers a required Minecraft version over an earlier optional dependency in Quilt metadata. If a required constraint cannot be read, the preview asks for a version instead of picking the optional release.
 - `mod-remap` now warns that mixins keep some names of the input JAR, such as `@Shadow` members and the names in the refmap.
 - Up to 32 calls can now wait while `project-validate`, or `mixin-validate` with `discover: true`, is running. Previously the third waiting call failed with `ERR_LIMIT_EXCEEDED`. A call that reaches its deadline while it waits now says that it never started.
 - When the version of a library module is unknown but the project declares the package that bundles it, such as Fabric API, the error now offers a call that opens that package. Previously two hints sent the caller back and forth.

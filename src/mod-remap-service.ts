@@ -72,14 +72,19 @@ export function extractMinecraftVersion(
     return undefined;
   }
 
-  const mcDep = dependencies.find((dep) => dep.modId === "minecraft" && dep.kind !== "conflicts");
-  if (!mcDep?.versionRange) {
-    return undefined;
+  let fallback: string | undefined;
+  let unsupportedRequiredRange = false;
+  for (const dep of dependencies) {
+    if (dep.modId !== "minecraft" || dep.kind === "conflicts") continue;
+    const range = dep.versionRange?.trim();
+    const version = range?.match(/\d+\.\d+(?:\.\d+)?/)?.[0];
+    if (dep.kind === "required") {
+      if (version) return version;
+      if (range && range !== "*") unsupportedRequiredRange = true;
+    }
+    fallback ??= version;
   }
-
-  // Try to extract exact version from ranges like ">=1.20.4", "~1.20.4", "1.20.4", "^1.20.4"
-  const match = mcDep.versionRange.match(/(\d+\.\d+(?:\.\d+)?)/);
-  return match?.[1];
+  return unsupportedRequiredRange ? undefined : fallback;
 }
 
 async function detectInputNamespaceForLoader(

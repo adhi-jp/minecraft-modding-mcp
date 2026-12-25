@@ -979,6 +979,32 @@ test("mod-remap preview explains an invalid id before requesting a version", asy
   assert.equal(envelope.meta.nextActions![0]!.template, true);
 });
 
+test("mod-remap prefers the required Minecraft version to an earlier optional Quilt dependency", async () => {
+  const jarPath = join(root, "optional.jar");
+  for (const [required, expected] of [[{ any: ["1.21.4"] }, "1.21.4"], ["*", "1.20.1"]]) {
+    const depends = [
+      { id: "minecraft", optional: true, versions: "1.20.1" },
+      { id: "minecraft", versions: required }
+    ];
+    await createJar(jarPath, { "quilt.mod.json": JSON.stringify({ quilt_loader: { id: "demo", depends } }) });
+    const { envelope } = await catalog("mod-remap", { jarPath, toMapping: "mojang" });
+    assert.equal(envelope.result!.remap.version, expected);
+  }
+});
+
+test("mod-remap asks for a version when a required Minecraft constraint cannot be read", async () => {
+  const jarPath = join(root, "required-snapshot.jar");
+  const required = { id: "minecraft", versions: "25w45a" };
+  const optional = { id: "minecraft", optional: true, versions: "1.20.1" };
+  for (const depends of [[required, optional], [optional, required]]) {
+    await createJar(jarPath, { "quilt.mod.json": JSON.stringify({ quilt_loader: { id: "demo", depends } }) });
+    const { envelope } = await catalog("mod-remap", { jarPath, toMapping: "mojang" });
+    assert.equal(envelope.result!.remap.version, undefined);
+    assert.ok(envelope.meta.warnings?.some((warning) => warning.code === "version-unresolved"));
+    assert.equal(envelope.meta.nextActions?.[0]?.params.version, "<minecraft-version>");
+  }
+});
+
 test("mod-remap preview never selects a Minecraft version from a Fabric conflict or break", async () => {
   const jarPath = join(root, "conflict.jar");
   for (const key of ["conflicts", "breaks"]) {
