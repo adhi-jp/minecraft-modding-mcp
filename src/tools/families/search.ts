@@ -9,6 +9,7 @@ import {
   compileSearchRegex,
   FABRIC_API_GROUP,
   FABRIC_MODULE_SEARCH_WARNING_OPENING,
+  OWN_SOURCE_NOTICE,
   FABRIC_UMBRELLA_WARNING_OPENING,
   MAX_REGEX_QUERY_LENGTH,
   TOKEN_INDEX_DISABLED,
@@ -367,7 +368,9 @@ function followUp(
     target.kind === "dependency" &&
     target.projectPath !== undefined &&
     target.dependencyVersion === undefined &&
-    (output.warnings ?? []).some((warning) => warning.startsWith(FABRIC_MODULE_SEARCH_WARNING_OPENING))
+    (output.warnings ?? []).some((warning) =>
+      warning.startsWith(FABRIC_MODULE_SEARCH_WARNING_OPENING) ||
+      warning.startsWith(OWN_SOURCE_NOTICE + FABRIC_MODULE_SEARCH_WARNING_OPENING))
   ) {
     return {
       tool: "source-search",

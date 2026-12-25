@@ -500,6 +500,7 @@ before(async () => {
     SHELL_ARTIFACT,
     SHELL_WITH_OWN_CLASS,
     FABRIC_UMBRELLA_ARTIFACT,
+    { ...FABRIC_UMBRELLA_ARTIFACT, artifactId: "fabric-own-source", files: SHELL_WITH_OWN_CLASS.files, symbols: SHELL_WITH_OWN_CLASS.symbols },
     FABRIC_UMBRELLA_NO_VERSIONS,
     OTHER_COORDINATE_SHELL,
     BUDGET_ARTIFACT,
@@ -1365,6 +1366,11 @@ test("the Fabric API module retry requires the exact version from the umbrella",
     assert.match(messages(reply)[0]!, /fabric-lifecycle-events-v1:4\.1\.9\+ffef5f675d/);
     assert.equal(reply.meta.nextActions, undefined, JSON.stringify(target));
   }
+
+  resolvedArtifactId = "fabric-own-source";
+  const own = await run(umbrella);
+  assert.equal(own.result!.status, "not_found");
+  assert.deepEqual(own.meta.nextActions, viaProject.meta.nextActions);
 
   resolvedArtifactId = FABRIC_UMBRELLA_NO_VERSIONS.artifactId;
   const noVersions = await run(umbrella);

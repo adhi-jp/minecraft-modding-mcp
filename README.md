@@ -283,7 +283,7 @@ A `dependency` target without an explicit version rechecks the files used to inf
 | `version-list` | List Minecraft versions from Mojang metadata and mark the locally cached ones | `list-versions`, `inspect-minecraft` (`versions`) |
 | `artifact-resolve` | Resolve a version, JAR, coordinate, workspace, or dependency target to a reusable artifact | `resolve-artifact`, `inspect-minecraft` (`artifact`) |
 | `artifact-index` | Rebuild the cached file and symbol index of an artifact | `index-artifact` |
-| `file-list` | Page through indexed Java source paths (default) or all files in the backing jar (`entries: "jar"`), including `assets/` and `data/` | `list-artifact-files`, `inspect-minecraft` (`list-files`) |
+| `file-list` | Page through indexed Java source paths (default) or all files in the backing jar (`entries: "jar"`), including `assets/` and `data/` in binary-only dependencies | `list-artifact-files`, `inspect-minecraft` (`list-files`) |
 | `file-read` | Read one file inside an artifact with a byte limit | `get-artifact-file`, `inspect-minecraft` (`file`) |
 | `class-find` | Find fully qualified class names from a simple or qualified name, including nested JARs | `find-class`, `inspect-minecraft` (`class-overview`) |
 | `source-read` | Read the source of 1-50 classes (outline, line window, or full file) from Minecraft, dependency, or mod JARs | `batch-class-source`, `get-class-source`, `decompile-mod-jar`, `get-mod-class-source`, `inspect-minecraft` (`class-source`), `analyze-mod` (`class-source`) |

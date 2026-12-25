@@ -452,7 +452,7 @@ async function createFabricBinaryJar(jarPath: string, modId: string): Promise<vo
   });
 }
 
-for (const order of ["source first", "mod first", "concurrent"] as const) {
+for (const order of ["source first", "mod first", "concurrent", "listing first"] as const) {
   test(`source and mod searches share one decompilation of an unchanged local binary (${order})`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "shared-decompile-"));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -479,7 +479,14 @@ for (const order of ["source first", "mod first", "concurrent"] as const) {
       const result = await mod.searchModSource({ jarPath, query: "to.en", searchType: "content" });
       assert.deepEqual(result.hits.map((hit) => hit.file), ["com/example/Demo.java"]);
     };
-    if (order === "concurrent") {
+    if (order === "listing first") {
+      const listed = await source.resolveArtifact({ target: { kind: "jar", value: jarPath }, mapping: "obfuscated" }, "jar-entries");
+      assert.ok(listed.qualityFlags.includes("source-index-deferred"));
+      assert.equal(generate.mock.callCount(), 0);
+      await searchSource();
+      await searchMod();
+      assert.equal(generate.mock.calls[0]?.arguments[0]?.args.at(-2), listed.binaryJarPath);
+    } else if (order === "concurrent") {
       await Promise.all([searchSource(), searchMod()]);
     } else {
       await (order === "source first" ? searchSource() : searchMod());

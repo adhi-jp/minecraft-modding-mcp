@@ -1678,6 +1678,29 @@ test("a version target with mapping mojang that cannot be remapped offers the sa
   );
 });
 
+test("file-list opens a binary-only Maven artifact by coordinate and dependency without Java", async () => {
+  for (const kind of ["coordinate", "dependency"] as const) {
+    const dir = join(root, "m2", "example", kind, "1.0");
+    mkdirSync(dir, { recursive: true });
+    await createJar(join(dir, `${kind}-1.0.jar`), {
+      "example/Main.class": buildClassFile({ internalName: "example/Main" }),
+      "assets/example.txt": "resource"
+    });
+    const target = kind === "coordinate"
+      ? { kind, coordinate: `example:${kind}:1.0` }
+      : { kind, group: "example", name: kind, dependencyVersion: "1.0" };
+    const ids = new Set<string>();
+    for (const prefix of ["assets/", "example/"]) {
+      const { envelope } = await catalog("file-list", { target, entries: "jar", prefix });
+      assert.deepEqual(envelope.result?.files,
+        [prefix === "assets/" ? "assets/example.txt" : "example/Main.class"], JSON.stringify(envelope.error));
+      assert.match(envelope.result!.artifact.artifactId, /^[a-f0-9]{64}$/);
+      ids.add(envelope.result!.artifact.artifactId);
+    }
+    assert.equal(ids.size, 1);
+  }
+});
+
 test("file-list pages a cold binary jar without Java when the prefix is omitted", async () => {
   const binary = join(root, "cold.jar");
   await createJar(binary, { "assets/b": "", "a/A.class": buildClassFile({ internalName: "a/A" }), "assets/a": "" });

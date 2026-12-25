@@ -669,6 +669,7 @@ function fabricModuleSpec(fileName: string): string | undefined {
   return isSafeMavenSegment(name, "artifactId") && isSafeMavenVersionToken(version) ? `${name}:${version}` : undefined;
 }
 
+export const OWN_SOURCE_NOTICE = "This search covers the shell's own indexed source. ";
 const SHELL_WARNING_OPENING =
   "This artifact is a Jar-in-Jar shell: its own index holds none of the bundled classes, so this search cannot find them.";
 
@@ -798,7 +799,7 @@ export async function searchClassSource(svc: SourceService, input: SearchClassSo
     const emptyShell = isShellJar && !hasIndexedFiles(svc, artifact.artifactId);
     if (isShellJar) {
       const warning = shellJarWarning(artifact);
-      searchWarnings.push(emptyShell ? warning : `This search covers the shell's own indexed source. ${warning}`);
+      searchWarnings.push(emptyShell ? warning : OWN_SOURCE_NOTICE + warning);
     }
     let translatedInfo: SearchClassSourceOutput["translatedQuery"];
     let query = originalQuery;

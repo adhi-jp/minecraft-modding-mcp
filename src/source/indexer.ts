@@ -331,6 +331,9 @@ export async function buildRebuiltArtifactData(svc: SourceService, resolved: Res
         artifactIdCandidate: resolved.artifactId,
         timeoutMs: 120_000,
         maxMemoryMb: svc.config.decompileMaxMemoryMb,
+        cacheKeyPath: decompileInputJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)
+          ? resolved.provenance?.resolvedFrom?.binaryJarPath
+          : undefined,
         signature: resolved.artifactId
       });
       files = decompileResult.javaFiles.map((entry) => ({

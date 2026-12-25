@@ -9,7 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
-- `file-list` accepts `entries: "jar"` to browse every file in the backing JAR, including `assets/` and `data/`, without Java or decompilation. For Minecraft versions before 26.1 the listing shows the client JAR as shipped, with obfuscated class names. The default, `entries: "source"`, still lists indexed Java sources.
+- `file-list` accepts `entries: "jar"` to browse every file in the backing JAR, including `assets/` and `data/`, without Java or decompilation, even for dependencies with no sources jar. For Minecraft versions before 26.1 the listing shows the client JAR as shipped, with obfuscated class names. The default, `entries: "source"`, still lists indexed Java sources.
 - `mixin-validate` and `project-validate` now check the parameters and callback type of `@Inject` handlers, and whether the selected method contains the call or field access that an `INVOKE`, `INVOKE_ASSIGN` or `FIELD` target names. Previously such mistakes passed as `ok` and showed only when the game applied the mixin. A new `unchecked` field counts the injectors that these checks could not decide, for example because of a `slice`.
 
 ### Fixed
@@ -55,6 +55,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - When it translates names, `mixin-verify-target` now finds constructors, methods that the class overrides, and methods whose names the mappings leave unchanged, such as `close`. Previously the call failed because the name could not be translated. It also no longer reports a match for a method that belongs to an unrelated class.
 - `access-validate` now lists the correct descriptors when an access widener names an existing method, constructor or field with the wrong descriptor. Previously it reported the member as not found.
 - `mixin-verify-target` and `mixin-validate` now name the superclass or interface that declares a member the target class only inherits. Previously the reply only said that the member was not found.
+- When a Fabric API jar has classes of its own, a search miss still offers a retry on a bundled module with its exact version.
 - A mod with up to eight classes of its own that bundles other JARs was treated as an empty container, so its own classes could not be found or read. `class-find` now lists them before the bundled classes. `source-read`, `source-search`, `file-list` and `artifact-index` decompile and index them on first use.
 - `class-mappings` could show the intermediary or Yarn name of a different method for one that these mappings do not list for the class, such as an override. It now leaves the name out. In Mojang and intermediary names, a method that several mapping files list no longer appears twice.
 - In intermediary names, `symbol-check` could report a single method as `ambiguous`, even with its full descriptor, when two mapping files list it. Each method now counts once.
@@ -89,7 +90,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - Broad symbol searches use less memory. With no path filter, indexed text searches read matches and their source together.
 - Mapping lookups use less memory when several names or descriptors lead to a single result. This reduces the cost of keeping multiple Minecraft versions in memory.
 - Indexing and searching a sources JAR can read several Java files at a time. Repeated class lookups in multi-module JARs such as Fabric API reuse the class lists of bundled modules.
-- `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it. Using both tools could run Java twice and keep two copies of the generated source.
+- `source-search` and `mod-search` share the decompiled output of the same local binary JAR when neither remaps it, even after `file-list` has opened the binary. Using both tools could run Java twice and keep two copies of the generated source.
 - `mod-search` reduces the cost of scanning decompiled files. `nbt-patch` avoids rechecking every sibling after each edit to a large list, array or compound.
 - For versions before 26.1, `mixin-validate`, `member-list`, `class-diff` and `access-validate` translate method names in a fraction of the time. Validating a mixin for a large class such as `ServerPlayer` could take several seconds.
 - `class-mappings` lists a class much faster on versions before 26.1. A page of a large class such as `Zombie` could take more than ten seconds.

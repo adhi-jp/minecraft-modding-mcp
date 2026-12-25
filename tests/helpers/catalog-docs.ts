@@ -30,8 +30,8 @@ export const CATALOG_TOOL_PURPOSES: Readonly<Record<string, Readonly<Record<DocL
     ja: "アーティファクトのファイル / シンボルのキャッシュ済みインデックスを再構築する"
   },
   "file-list": {
-    en: 'Page through indexed Java source paths (default) or all files in the backing jar (`entries: "jar"`), including `assets/` and `data/`',
-    ja: 'インデックス済みの Java ソースのパス（既定）または `assets/` や `data/` を含む JAR 内の全ファイル（`entries: "jar"`）をページ単位で一覧する'
+    en: 'Page through indexed Java source paths (default) or all files in the backing jar (`entries: "jar"`), including `assets/` and `data/` in binary-only dependencies',
+    ja: 'インデックス済みの Java ソースのパス（既定）または バイナリのみの依存先でも `assets/` や `data/` を含む JAR 内の全ファイル（`entries: "jar"`）をページ単位で一覧する'
   },
   "file-read": {
     en: "Read one file inside an artifact with a byte limit",

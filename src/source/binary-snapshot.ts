@@ -42,7 +42,8 @@ export async function withBinarySnapshot(
   try {
     await copyFile(jarPath, temporary, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
     const { contentSha256, contentLength } = await digestFile(temporary);
-    if (`${contentSha256}:${DECOMPILE_SIGNATURE_QUALIFIER}` !== signature) {
+    // Maven coordinates carry the bare digest. Direct jar paths qualify it for decompilation.
+    if (signature !== contentSha256 && signature !== `${contentSha256}:${DECOMPILE_SIGNATURE_QUALIFIER}`) {
       throw createError({
         code: ERROR_CODES.ARTIFACT_RESOLUTION_FAILED,
         message: "The binary jar changed during resolution. Retry with the current jar.",

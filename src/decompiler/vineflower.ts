@@ -33,6 +33,8 @@ interface DecompileBinaryOptions {
   timeoutMs?: number;
   maxMemoryMb?: number;
   signature?: string;
+  /** Original binary path for a verified snapshot of the same artifact. */
+  cacheKeyPath?: string;
   artifactIdCandidate?: string;
 }
 
@@ -209,7 +211,7 @@ async function decompileWithReader<T>(
   readFiles: (dir: string, names: string[]) => Promise<T[]>
 ): Promise<DecompileResult<T>> {
   const normalized = normalizeBinaryJarPath(binaryJarPath);
-  const outputDir = decompileOutputDir(cacheDir, normalized, options?.signature ?? basename(normalized));
+  const outputDir = decompileOutputDir(cacheDir, options?.cacheKeyPath ?? normalized, options?.signature ?? basename(normalized));
   const key = resolve(outputDir);
   const previous = pendingOutputs.get(key);
   const run = () => prepareDecompiledFiles(normalized, outputDir, options, readFiles);
