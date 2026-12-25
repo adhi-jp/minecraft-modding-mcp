@@ -13,6 +13,7 @@ export type ConcreteFramingMode = Exclude<FramingMode, "unknown">;
 type ParsedJsonRpcFrame = {
   message: JSONRPCMessage;
   mode: ConcreteFramingMode;
+  bodyBytes: number;
 };
 
 /**
@@ -351,12 +352,12 @@ export class JsonRpcFrameReader {
         }
 
         const modeBefore = this.mode;
-        const message =
+        const frame =
           this.mode === "content-length"
             ? this.readContentLengthMessage()
             : this.readLineDelimitedMessage();
 
-        if (!message) {
+        if (!frame) {
           if (this.mode !== modeBefore) {
             continue;
           }
@@ -364,10 +365,7 @@ export class JsonRpcFrameReader {
         }
 
         try {
-          handlers.onFrame({
-            message,
-            mode: this.mode
-          });
+          handlers.onFrame(frame);
         } catch (handlerError) {
           // The frame HANDLER threw, not the framer. This frame's bytes are
           // already consumed and the framing state describes the stream
@@ -571,6 +569,10 @@ export class JsonRpcFrameReader {
     if (!inHeaderAccumulation && this.buffer.includes(0x0a)) {
       return;
     }
+    // A split CRLF must have the same body limit as a contiguous CRLF.
+    if (!inHeaderAccumulation && this.buffer.length === this.maxFrameBytes + 1 && this.buffer.at(-1) === 0x0d) {
+      return;
+    }
 
     const observedBytes = this.buffer.length;
     const description =
@@ -654,7 +656,7 @@ export class JsonRpcFrameReader {
     return "line";
   }
 
-  private readLineDelimitedMessage(): JSONRPCMessage | undefined {
+  private readLineDelimitedMessage(): ParsedJsonRpcFrame | undefined {
     while (true) {
       const newlineIndex = this.buffer.indexOf(0x0a);
       if (newlineIndex === -1) {
@@ -703,11 +705,11 @@ export class JsonRpcFrameReader {
         return undefined;
       }
 
-      return parseJsonRpcMessage(line);
+      return { message: parseJsonRpcMessage(line), mode: "line", bodyBytes: lineBytes };
     }
   }
 
-  private readContentLengthMessage(): JSONRPCMessage | undefined {
+  private readContentLengthMessage(): ParsedJsonRpcFrame | undefined {
     this.awaitedFrameEnd = -1;
     this.awaitedBodyStart = -1;
 
@@ -820,7 +822,8 @@ export class JsonRpcFrameReader {
       );
     }
 
-    const frameEnd = messageStart + Number(contentLength);
+    const bodyBytes = Number(contentLength);
+    const frameEnd = messageStart + bodyBytes;
     if (this.buffer.length < frameEnd) {
       this.awaitedFrameEnd = frameEnd;
       this.awaitedBodyStart = messageStart;
@@ -842,13 +845,13 @@ export class JsonRpcFrameReader {
       // two have already desynchronized the stream. Line framing keeps its
       // recoverable parse errors; its newline proves the boundary.
       throw new JsonRpcFramingFatalError(
-        `Content-Length frame body of ${Number(contentLength)} bytes is not valid JSON ` +
+        `Content-Length frame body of ${bodyBytes} bytes is not valid JSON ` +
         `(${asError(parseError).message}); the declared length cannot be trusted to delimit the ` +
         "next frame, so the stdio session is terminated."
       );
     }
     // Valid JSON of exactly the declared length: the frame boundary is proven,
     // so a JSON-RPC schema violation is an ordinary message-level error.
-    return parseJSONRPCMessage(payload);
+    return { message: parseJSONRPCMessage(payload), mode: "content-length", bodyBytes };
   }
 }

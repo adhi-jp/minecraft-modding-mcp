@@ -12,6 +12,7 @@ import {
   encodeJsonRpcMessage,
   isJsonRpcFramingFatalError,
   JsonRpcFrameReader,
+  loadMaxFrameBytes,
   type ConcreteFramingMode
 } from "./json-rpc-framing.js";
 import { log } from "./logger.js";
@@ -332,6 +333,13 @@ type QueuedRequest = {
   pending: PendingRequest;
 };
 
+type QueueByteLimit = {
+  queuedCount: number;
+  queuedBytes: number;
+  incomingBytes: number;
+  maxQueuedBytes: number;
+};
+
 type CleanupState = {
   pid: number;
   status: "pending" | "accepted" | "unresolved";
@@ -613,15 +621,21 @@ export function buildSupervisorQueueLimitReply(
   id: RequestId,
   method: string,
   toolName?: string,
-  toolArgs?: Record<string, unknown>
+  toolArgs?: Record<string, unknown>,
+  byteLimit?: QueueByteLimit
 ): JSONRPCResponse {
+  const byteDetail = byteLimit === undefined ? undefined
+    : `The MCP supervisor request queue holds ${byteLimit.queuedBytes} bytes. ` +
+      `Adding this ${byteLimit.incomingBytes}-byte request would exceed the queue limit of ${byteLimit.maxQueuedBytes} bytes.`;
   if (method !== "tools/call") {
     return {
       jsonrpc: "2.0",
       id,
       error: {
         code: -32000,
-        message: "MCP supervisor request queue is full."
+        message: byteDetail === undefined
+          ? "MCP supervisor request queue is full."
+          : `${byteDetail} Retry after the supervisor queue drains.`
       }
     } as JSONRPCResponse;
   }
@@ -630,7 +644,7 @@ export function buildSupervisorQueueLimitReply(
     error: {
       type: "about:blank/mcp/limit-exceeded",
       title: "Supervisor queue limit exceeded",
-      detail: "The MCP supervisor request queue is full.",
+      detail: byteDetail ?? "The MCP supervisor request queue is full.",
       status: 413,
       code: "ERR_LIMIT_EXCEEDED",
       instance: `urn:mcp:request:${String(id)}`,
@@ -644,7 +658,7 @@ export function buildSupervisorQueueLimitReply(
       queue: {
         reason: "supervisor-request-queue",
         maxQueued: MAX_SUPERVISOR_QUEUE,
-        queuedCount: MAX_SUPERVISOR_QUEUE
+        queuedCount: byteLimit?.queuedCount ?? MAX_SUPERVISOR_QUEUE
       },
       ...aliasDeprecationMeta(toolName, toolArgs)
     }
@@ -1007,7 +1021,8 @@ export class StdioSupervisor {
   private readonly timerClearer: NonNullable<SupervisorOptions["timerClearer"]>;
   private readonly workerSpawner: () => ChildProcessWithoutNullStreams;
   private readonly treeTerminator: ((pid: number) => boolean | Promise<boolean>) | undefined;
-  private readonly clientReader = new JsonRpcFrameReader();
+  private readonly clientMaxFrameBytes = loadMaxFrameBytes();
+  private readonly clientReader = new JsonRpcFrameReader({ maxFrameBytes: this.clientMaxFrameBytes });
   private readonly workerReaders = new Map<ChildProcessWithoutNullStreams, JsonRpcFrameReader>();
   private readonly queuedRequests: QueuedRequest[] = [];
   private readonly queuedNotifications: JSONRPCMessage[] = [];
@@ -1128,12 +1143,10 @@ export class StdioSupervisor {
    */
   private lastInboundClientMode: ConcreteFramingMode = DEFAULT_CLIENT_MODE;
   /**
-   * Per-frame framing mode of every inbound client message, keyed by message
-   * object identity. Lets admission (createPendingRequest), queued-message
-   * flushes, and initialize replay recover the ORIGINATING frame's mode long
-   * after the frame was parsed.
+   * The original framing mode and body size follow the exact message through
+   * admission, queue draining and initialize replay.
    */
-  private readonly inboundFrameModes = new WeakMap<object, ConcreteFramingMode>();
+  private readonly inboundFrames = new WeakMap<JSONRPCMessage, { mode: ConcreteFramingMode; bodyBytes: number }>();
   private initializeRequest: JSONRPCRequest | undefined;
   private initializedNotification: JSONRPCNotification | undefined;
   /**
@@ -1227,8 +1240,8 @@ export class StdioSupervisor {
 
   private readonly handleClientData = (chunk: Buffer): void => {
     this.clientReader.processChunk(chunk, {
-      onFrame: ({ message, mode }) => {
-        this.inboundFrameModes.set(message as object, mode);
+      onFrame: ({ message, mode, bodyBytes }) => {
+        this.inboundFrames.set(message, { mode, bodyBytes });
         this.lastInboundClientMode = mode;
         this.handleClientMessage(message);
       },
@@ -1258,7 +1271,7 @@ export class StdioSupervisor {
 
   /** The captured per-frame mode of an inbound client message, if known. */
   private modeForMessage(message: JSONRPCMessage | undefined): ConcreteFramingMode | undefined {
-    return message === undefined ? undefined : this.inboundFrameModes.get(message as object);
+    return message === undefined ? undefined : this.inboundFrames.get(message)?.mode;
   }
 
   private readonly handleClientError = (error: Error): void => {
@@ -1712,16 +1725,9 @@ export class StdioSupervisor {
       return;
     }
     const dispatchImmediately = this.canDispatchImmediately(pending);
-    if (!dispatchImmediately && this.queuedRequests.length >= MAX_SUPERVISOR_QUEUE) {
-      this.writeSyntheticReply(
-        pending,
-        buildSupervisorQueueLimitReply(
-          pending.id,
-          pending.method ?? message.method,
-          pending.toolName,
-          pending.toolArgsRedacted
-        )
-      );
+    const overflow = dispatchImmediately ? undefined : this.queueLimitReply(message, pending);
+    if (overflow) {
+      this.writeSyntheticReply(pending, overflow);
       this.drainQueue();
       return;
     }
@@ -2043,10 +2049,29 @@ export class StdioSupervisor {
     return this.validateBarrierKey === undefined;
   }
 
+  private queueLimitReply(message: JSONRPCRequest, pending: PendingRequest): JSONRPCResponse | undefined {
+    const queuedCount = this.queuedRequests.length;
+    let byteLimit: QueueByteLimit | undefined;
+    if (queuedCount < MAX_SUPERVISOR_QUEUE) {
+      // Sum the live FIFO on admission so cancellation, dispatch, and replay
+      // release bytes without maintaining a second accounting state.
+      const queuedBytes = this.queuedRequests.reduce((total, entry) =>
+        total + (this.inboundFrames.get(entry.message)?.bodyBytes ?? 0), 0);
+      const incomingBytes = this.inboundFrames.get(message)?.bodyBytes ?? 0;
+      const maxQueuedBytes = 2 * this.clientMaxFrameBytes;
+      if (queuedBytes + incomingBytes <= maxQueuedBytes) return undefined;
+      byteLimit = { queuedCount, queuedBytes, incomingBytes, maxQueuedBytes };
+    }
+    return buildSupervisorQueueLimitReply(
+      pending.id, pending.method ?? message.method, pending.toolName, pending.toolArgsRedacted, byteLimit
+    );
+  }
+
   private forwardRequest(message: JSONRPCRequest, pending: PendingRequest): void {
     const child = this.child;
     if (!child || child.stdin.destroyed) {
-      if (this.queuedRequests.length < MAX_SUPERVISOR_QUEUE) {
+      const overflow = this.queueLimitReply(message, pending);
+      if (!overflow) {
         this.queuedRequests.push({ message, pending });
       } else {
         if (pending.deadlineTimer) this.timerClearer(pending.deadlineTimer);
@@ -2062,15 +2087,7 @@ export class StdioSupervisor {
         if (this.validateBarrierKey === abandonedKey && this.runningValidateKey !== abandonedKey) {
           this.validateBarrierKey = undefined;
         }
-        this.writeSyntheticReply(
-          pending,
-          buildSupervisorQueueLimitReply(
-            pending.id,
-            pending.method ?? message.method,
-            pending.toolName,
-            pending.toolArgsRedacted
-          )
-        );
+        this.writeSyntheticReply(pending, overflow);
       }
       this.scheduleRestart();
       return;

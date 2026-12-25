@@ -4,6 +4,7 @@ import test from "node:test";
 
 import type { JSONRPCMessage, JSONRPCRequest } from "@modelcontextprotocol/server";
 
+import { encodeJsonRpcMessage } from "../../src/json-rpc-framing.ts";
 import { MAX_SUPERVISOR_QUEUE, StdioSupervisor } from "../../src/stdio-supervisor.ts";
 import { skipWithoutCapability } from "../helpers/runtime-capabilities.ts";
 
@@ -26,6 +27,8 @@ type Harness = {
   currentRetryReservation?: { notBefore: number; delayMs: number };
   clientInitialized?: boolean;
   spawnsProcessGroupLeaders: boolean;
+  canDispatchImmediately(pending: unknown): boolean;
+  handleClientData(chunk: Buffer): void;
   handleClientMessage(message: JSONRPCMessage): void;
   handleValidateProjectDeadline(key: string): void;
   handleWorkerMessage(child: FakeChild, message: JSONRPCMessage): void;
@@ -251,6 +254,93 @@ for (const [label, tool, args] of LONG_RUNNING_CALLS) {
       id: 5,
       error: { code: -32000, message: "MCP supervisor request queue is full." }
     });
+  });
+}
+
+for (const framing of ["line", "content-length"] as const) {
+  test(`queued ${framing} requests use the original body bytes and release capacity on drain`, (t) => {
+    const maxFrameBytes = 1024 * 1024;
+    const previousLimit = process.env.MCP_MAX_FRAME_BYTES;
+    const { supervisor, outbound, workerWrites } = (() => {
+      process.env.MCP_MAX_FRAME_BYTES = String(maxFrameBytes);
+      try {
+        return createHarness();
+      } finally {
+        if (previousLimit === undefined) delete process.env.MCP_MAX_FRAME_BYTES;
+        else process.env.MCP_MAX_FRAME_BYTES = previousLimit;
+      }
+    })();
+    t.after(() => clearHarnessTimers(supervisor));
+    const child = supervisor.child as FakeChild;
+    const answer = (id: number) =>
+      supervisor.handleWorkerMessage(child, { jsonrpc: "2.0", id, result: { content: [] } });
+    const sendFullFrame = (id: number) => {
+      const body = JSON.stringify(modernCall(id, "nbt-patch", { typedJson: "雪".repeat(300_000) }));
+      const padding = " ".repeat(maxFrameBytes - Buffer.byteLength(body));
+      supervisor.handleClientData(Buffer.from(framing === "line"
+        ? `${body}${padding}\r\n`
+        : `Content-Length: ${maxFrameBytes}\r\n\r\n${body}${padding}`));
+    };
+
+    supervisor.handleClientMessage(modernCall(1, "project-validate", { projectPath: PROJECT_PATH }));
+    sendFullFrame(2);
+    sendFullFrame(3);
+    assert.deepEqual(supervisor.queuedRequests.map(entry => entry.pending.id), [2, 3]);
+    supervisor.handleClientData(encodeJsonRpcMessage(modernCall(4, "version-list"), framing));
+    supervisor.handleClientData(encodeJsonRpcMessage({
+      jsonrpc: "2.0", id: 5, method: "tools/list", params: { _meta: modernMeta() }
+    }, framing));
+    assert.deepEqual(supervisor.queuedRequests.map(entry => entry.pending.id), [2, 3]);
+    const overflow = outbound.find(entry => "id" in entry && entry.id === 4) as {
+      result?: { structuredContent?: {
+        error?: { code?: string; detail?: string; hints?: string[] };
+        meta?: { queue?: { reason?: string; queuedCount?: number; maxQueued?: number } };
+      } };
+    } | undefined;
+    const problem = overflow?.result?.structuredContent;
+    assert.equal(problem?.error?.code, "ERR_LIMIT_EXCEEDED");
+    assert.match(problem?.error?.detail ?? "", /queue.*2097152 bytes/i);
+    assert.match(problem?.error?.hints?.[0] ?? "", /retry.*queue/i);
+    assert.deepEqual(problem?.meta?.queue, {
+      reason: "supervisor-request-queue", maxQueued: MAX_SUPERVISOR_QUEUE, queuedCount: 2
+    });
+    const plain = outbound.find(entry => "id" in entry && entry.id === 5) as { error?: { code?: number } } | undefined;
+    assert.equal(plain?.error?.code, -32000);
+
+    // A worker that becomes unavailable at dispatch must use the same budget.
+    const canDispatch = supervisor.canDispatchImmediately;
+    const scheduleRestart = supervisor.scheduleRestart;
+    try {
+      supervisor.canDispatchImmediately = () => true;
+      supervisor.scheduleRestart = () => {};
+      child.stdin.destroyed = true;
+      supervisor.handleClientData(encodeJsonRpcMessage(modernCall(8, "version-list"), framing));
+    } finally {
+      child.stdin.destroyed = false;
+      supervisor.scheduleRestart = scheduleRestart;
+      supervisor.canDispatchImmediately = canDispatch;
+    }
+    const fallback = outbound.find(entry => "id" in entry && entry.id === 8) as typeof overflow;
+    assert.equal(fallback?.result?.structuredContent?.error?.code, "ERR_LIMIT_EXCEEDED");
+    assert.deepEqual(fallback?.result?.structuredContent?.meta?.queue, problem?.meta?.queue);
+    assert.deepEqual(supervisor.queuedRequests.map(entry => entry.pending.id), [2, 3]);
+
+    supervisor.handleClientData(encodeJsonRpcMessage({
+      jsonrpc: "2.0", method: "notifications/cancelled",
+      params: { _meta: modernMeta(), requestId: 3 }
+    }, framing));
+    sendFullFrame(9);
+    assert.deepEqual(supervisor.queuedRequests.map(entry => entry.pending.id), [2, 9]);
+    answer(1);
+    assert.deepEqual(forwardedIds(workerWrites), [1, 2, 9]);
+    answer(2);
+    answer(9);
+    supervisor.handleClientMessage(modernCall(6, "project-validate", { projectPath: PROJECT_PATH }));
+    sendFullFrame(4);
+    sendFullFrame(7);
+    assert.deepEqual(supervisor.queuedRequests.map(entry => entry.pending.id), [4, 7]);
+    answer(6);
+    assert.deepEqual(forwardedIds(workerWrites), [1, 2, 9, 6, 4, 7]);
   });
 }
 

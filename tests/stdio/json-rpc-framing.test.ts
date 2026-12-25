@@ -44,6 +44,38 @@ function createHarness(maxFrameBytes: number): {
   };
 }
 
+test("an exact-limit line survives a split CRLF but a bare CR counts toward the limit", () => {
+  const body = JSON.stringify(NORMAL_MESSAGE);
+  for (const suffix of ["\n", " \n"]) {
+    const harness = createHarness(Buffer.byteLength(body));
+    harness.process(Buffer.from(body + "\r"));
+    assert.deepEqual(harness.errors, []);
+    harness.process(Buffer.from(suffix));
+    assert.equal(harness.errors.length, suffix === "\n" ? 0 : 1);
+    assert.deepEqual(harness.frames, suffix === "\n" ? [NORMAL_MESSAGE] : []);
+  }
+});
+
+test("each frame reports its original JSON body bytes", () => {
+  const reader = new JsonRpcFrameReader({ maxFrameBytes: 128 });
+  const frames: Array<{ mode: string; bodyBytes: number }> = [];
+  const line = Buffer.from(' {"jsonrpc":"2.0","id":"雪","method":"ping"}  ');
+  const contentLength = Buffer.from('{"jsonrpc":"2.0","id":"猫","method":"ping"}\n');
+  reader.processChunk(Buffer.concat([
+    line,
+    Buffer.from(`\r\nContent-Length: ${contentLength.length}\r\n\r\n`),
+    contentLength
+  ]), {
+    onFrame: ({ mode, bodyBytes }) => frames.push({ mode, bodyBytes }),
+    onError: (error) => { throw error; }
+  });
+
+  assert.deepEqual(frames, [
+    { mode: "line", bodyBytes: line.length },
+    { mode: "content-length", bodyBytes: contentLength.length }
+  ]);
+});
+
 test("oversized Content-Length frames report the limit and preserve the next frame", () => {
   // The provable-resynchronization arm: the ENTIRE declared body is already in
   // the reader's buffer, so dropping exactly those bytes is a bounded
