@@ -20,7 +20,7 @@ export function readSymbolHierarchy(
   const read = async () => {
     const signature = await svc.explorerService.getSignature({
       fqn, jarPath: jarPath ?? (await svc.versionService.resolveVersionJar(version)).jarPath,
-      access: "all", includeInherited: true, includeSynthetic
+      access: "all", includeInherited: true, includeSynthetic, forSymbolLookup: true
     });
     // The explorer returns the owner, its superclass chain, then interfaces.
     // Private declarations on the owner itself still count.

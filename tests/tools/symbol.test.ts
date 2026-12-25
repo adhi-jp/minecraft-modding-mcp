@@ -262,7 +262,13 @@ before(async () => {
   await createJar(unobfuscatedJar, {
     "net/minecraft/Child.class": buildClassFile({
       internalName: "net/minecraft/Child", superInternalName: "net/minecraft/Parent",
+      interfaceInternalNames: ["net/minecraft/Face"],
       fields: [{ name: "own", descriptor: "I", accessFlags: 2 }]
+    }),
+    "net/minecraft/Face.class": buildClassFile({
+      internalName: "net/minecraft/Face", accessFlags: 0x0601,
+      fields: [{ name: "CONST", descriptor: "I", accessFlags: 0x0019 }],
+      methods: [{ name: "helper", descriptor: "()V", accessFlags: 9 }]
     }),
     "net/minecraft/Parent.class": buildClassFile({
       internalName: "net/minecraft/Parent", superInternalName: "net/minecraft/Base",
@@ -273,6 +279,7 @@ before(async () => {
       ],
       methods: [
         { name: "tick", descriptor: "()V", accessFlags: 1 },
+        { name: "make", descriptor: "()V", accessFlags: 9 },
         { name: "secret", descriptor: "()V", accessFlags: 2 },
         { name: "<init>", descriptor: "()V", accessFlags: 1 }
       ]
@@ -1034,6 +1041,9 @@ test("class-mappings offers a runnable member-list only for resolved short runti
     assert.match(listed.text, /namedMethod/);
     for (const className of ["Missing", "Broken", "Twin"]) {
       const miss = await catalog("class-mappings", { ...query, className });
+      if (className === "Twin") {
+        assert.ok(miss.envelope.meta.warnings?.some(w => w.message.includes("one.Twin") && w.message.includes("two.Twin")));
+      }
       assert.equal(miss.envelope.result!.className, className);
       assert.equal(miss.envelope.result!.classIdentity[mapping], className);
       assert.ok(!miss.envelope.meta.nextActions?.some(a => a.tool === "member-list"));
@@ -1177,6 +1187,17 @@ test("a workspace target reads the mapping data in the project's own Loom cache 
   assert.deepEqual(toCompileNames.envelope.result!.items!.map((item) => item.match), yarnMatches);
 });
 
+test("workspace compile names never resolve a field borrowed from another owner", async () => {
+  const target = { kind: "workspace", projectPath: projectLoomWorkspace };
+  const symbols = ["inter.Child", "intermediary.pkg.InterClass"].map(className => ({
+    kind: "field", className, memberName: "interField"
+  }));
+  for (const toMapping of ["yarn", undefined]) {
+    const reply = await catalog("symbol-map", { target, mapping: "intermediary", toMapping, symbols });
+    assert.deepEqual(statusesOf(reply), ["not_found", "ok"]);
+  }
+});
+
 const SAME_NAMES_EXISTING = [
   { kind: "class", className: "com.mojang.NamedClass" },
   { kind: "field", className: "com.mojang.NamedClass", memberName: "namedField" },
@@ -1248,6 +1269,22 @@ test("symbol-check reports a mapped inherited field without changing identity sy
   assert.equal(overloads!.status, "ambiguous");
   assert.equal(overloads!.declaredBy, "com.mojang.Parent");
   assert.deepEqual(overloads!.candidates.map((entry: Item) => entry.descriptor).sort(), ["(I)V", "(J)V"]);
+});
+
+test("symbol-check inherits static fields and superclass methods but no static interface methods", async () => {
+  const method = (className: string, memberName: string) => ({ kind: "method", className, memberName, descriptor: "()V" });
+  const child = "net.minecraft.Child";
+  const checked = await catalog("symbol-check", {
+    target: { kind: "version", version: UNOBFUSCATED_VERSION }, mapping: "mojang",
+    symbols: [
+      method(child, "helper"), method("net.minecraft.Face", "helper"), method(child, "make"),
+      { kind: "field", className: child, memberName: "CONST" }
+    ]
+  });
+  assert.deepEqual(statusesOf(checked), ["not_found", "ok", "ok", "ok"]);
+  const items = checked.envelope.result!.items!;
+  assert.equal(items[2]!.declaredBy, "net.minecraft.Parent");
+  assert.equal(items[3]!.declaredBy, "net.minecraft.Face");
 });
 
 test("symbol-check uses the nearest runtime declaration and rejects inherited private members and constructors", async () => {

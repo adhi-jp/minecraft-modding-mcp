@@ -283,7 +283,7 @@ export async function resolveWorkspaceSymbol(
 
   // Classes and fields. A class that the mapping data cannot reach is
   // `mapping_unavailable`, exactly as a field on the same path is.
-  const mapped = await svc.mappingService.findMapping({
+  const mapped = await svc.findMapping({
     version,
     kind,
     name: kind === "class" ? querySymbol.name : name,
@@ -296,15 +296,17 @@ export async function resolveWorkspaceSymbol(
     projectPath,
     gradleUserHome: input.gradleUserHome,
     maxCandidates: input.maxCandidates
-  });
+  }, workspace.hierarchy);
 
   if (kind === "field" && mapped.status === "ambiguous" && mapped.candidates[0]?.kind === "class") {
     return { ...mapped, workspaceDetection, warnings: [...warnings, ...mapped.warnings] };
   }
   const filtered = mapped.candidates.filter((candidate) => candidate.kind === kind);
   let status: ResolveWorkspaceSymbolOutput["status"];
-  if (mapped.status === "mapping_unavailable") {
-    status = "mapping_unavailable";
+  // A suggestion or the first page of an ambiguous result is not a unique answer.
+  if (mapped.status === "mapping_unavailable" || mapped.status === "not_found" ||
+      (mapped.status === "ambiguous" && mapped.candidatesTruncated)) {
+    status = mapped.status;
   } else if (filtered.length === 1) {
     status = "resolved";
   } else if (filtered.length > 1) {

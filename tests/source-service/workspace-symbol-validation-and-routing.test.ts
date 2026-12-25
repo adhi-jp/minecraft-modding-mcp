@@ -508,6 +508,24 @@ test("SourceService resolveWorkspaceSymbol derives field status from kind-filter
     assert.equal(result.candidates.length, 2);
   });
 
+  for (const status of ["not_found", "ambiguous"] as const) {
+    await t.test(`one visible field cannot override the ${status} verdict`, async () => {
+      const { resolveField } = await createFieldFixture({
+        prefix: "workspace-field-verdict-",
+        detectionWarnings: [],
+        findMappingResult: {
+          status, candidates: [fieldCandidate], warnings: [],
+          candidateCount: status === "ambiguous" ? 2 : 1,
+          candidatesTruncated: status === "ambiguous"
+        }
+      });
+      const result = await resolveField({ maxCandidates: 1 });
+      assert.equal(result.status, status);
+      assert.equal(result.resolvedSymbol, undefined);
+      assert.deepEqual(result.candidates, [fieldCandidate]);
+    });
+  }
+
   await t.test("reports not_found when the kind filter removes every candidate", async () => {
     const { resolveField } = await createFieldFixture({
       prefix: "workspace-symbol-field-filtered-out-",

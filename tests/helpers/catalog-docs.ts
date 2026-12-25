@@ -58,8 +58,8 @@ export const CATALOG_TOOL_PURPOSES: Readonly<Record<string, Readonly<Record<DocL
     ja: "アーティファクトのインデックス化されたソースから、名前による宣言・ファイル内のテキスト・ファイルパスをページング付きで検索する"
   },
   "symbol-check": {
-    en: "Check whether 1-50 classes, fields, or methods exist in a Minecraft version's mappings",
-    ja: "1〜50 個のクラス・フィールド・メソッドが Minecraft バージョンのマッピングに存在するか確認する"
+    en: "Check 1-50 classes, fields or methods against Minecraft mappings and bytecode, including inherited members",
+    ja: "継承したメンバーも含め、1〜50 個のクラス・フィールド・メソッドをマッピングとバイトコードで確認する"
   },
   "symbol-map": {
     en: "Map 1-50 class, field, or method names between namespaces, strictly by descriptor, or to a workspace's compile names",

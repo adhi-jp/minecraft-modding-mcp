@@ -278,7 +278,7 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 | `source-export` | 1〜50 クラスのソースを出力ディレクトリ配下に `.java` ファイルとして書き出す | `batch-class-source`, `get-class-source`, `get-mod-class-source` |
 | `member-list` | 1〜50 クラスのバイトコード上のコンストラクタ・フィールド・メソッドをページング付きで一覧する | `batch-class-members`, `get-class-members`, `inspect-minecraft` (`class-members`), `analyze-mod` (`members`) |
 | `source-search` | アーティファクトのインデックス化されたソースから、名前による宣言・ファイル内のテキスト・ファイルパスをページング付きで検索する | `search-class-source`, `inspect-minecraft` (`search`) |
-| `symbol-check` | 1〜50 個のクラス・フィールド・メソッドが Minecraft バージョンのマッピングに存在するか確認する | `batch-symbol-exists`, `check-symbol-exists`, `analyze-symbol` (`exists`) |
+| `symbol-check` | 継承したメンバーも含め、1〜50 個のクラス・フィールド・メソッドをマッピングとバイトコードで確認する | `batch-symbol-exists`, `check-symbol-exists`, `analyze-symbol` (`exists`) |
 | `symbol-map` | 1〜50 個のクラス・フィールド・メソッド名を名前空間の間で変換する (ディスクリプタでの厳密一致、ワークスペースのコンパイル時の名前への変換にも対応) | `batch-mappings`, `find-mapping`, `resolve-method-mapping-exact`, `resolve-workspace-symbol`, `analyze-symbol` (`map`, `exact-map`, `workspace`) |
 | `class-mappings` | 1 クラスとそのメンバーの 4 名前空間すべての名前をページング付きで一覧する | `get-class-api-matrix`, `analyze-symbol` (`api-overview`) |
 | `symbol-trace` | メソッドが存在する Minecraft バージョンを調べる | `trace-symbol-lifecycle`, `analyze-symbol` (`lifecycle`) |

@@ -276,7 +276,7 @@ test("symbol mapping uses the nearest inherited field, static members and matchi
   assert.equal(jar.mock.callCount(), 1);
 });
 
-test("symbol mapping keeps loose results on jar failure or a hierarchy miss and retries on later calls", async t => {
+test("symbol mapping keeps loose suggestions on jar failure and rejects unrelated results after a successful retry", async t => {
   const { service, query, signature } = await fixture(t);
   const input = { ...query, targetMapping: "obfuscated" } as const;
   const loose = await service.findMapping(input);
@@ -284,6 +284,8 @@ test("symbol mapping keeps loose results on jar failure or a hierarchy miss and 
   const failed = await service.findMapping(input, new Map());
   assert.ok(failed.warnings.includes('Inherited members of "example.Child" could not be checked: broken zip'));
   assert.deepEqual(failed.candidates, loose.candidates);
+  assert.equal(failed.status, "not_found");
+  assert.equal(failed.resolvedSymbol, undefined);
   const cache = new Map();
   assert.equal((await service.findMapping(input, cache)).resolvedSymbol?.symbol, "b.x()D");
   const incomplete = await service.mappingService.findMapping(input, async owner => ({
@@ -292,7 +294,10 @@ test("symbol mapping keeps loose results on jar failure or a hierarchy miss and 
   assert.ok(incomplete.warnings.includes("missing interface"));
   for (const name of ["unrelated", "missing"]) {
     const miss = { ...input, name };
-    assert.deepEqual(await service.findMapping(miss, cache), await service.findMapping(miss));
+    const checked = await service.findMapping(miss, cache);
+    assert.equal(checked.status, "not_found");
+    assert.deepEqual(checked.candidates, []);
+    if (name === "unrelated") assert.equal((await service.findMapping(miss)).resolvedSymbol?.symbol, "e.j()V");
   }
 });
 

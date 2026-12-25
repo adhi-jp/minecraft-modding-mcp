@@ -290,7 +290,7 @@ A `dependency` target without an explicit version rechecks the files used to inf
 | `source-export` | Write the source of 1-50 classes as `.java` files under an output directory | `batch-class-source`, `get-class-source`, `get-mod-class-source` |
 | `member-list` | List the bytecode constructors, fields, and methods of 1-50 classes with paging | `batch-class-members`, `get-class-members`, `inspect-minecraft` (`class-members`), `analyze-mod` (`members`) |
 | `source-search` | Search an artifact's indexed source for declarations by name, text inside files, or file paths, with paging | `search-class-source`, `inspect-minecraft` (`search`) |
-| `symbol-check` | Check whether 1-50 classes, fields, or methods exist in a Minecraft version's mappings | `batch-symbol-exists`, `check-symbol-exists`, `analyze-symbol` (`exists`) |
+| `symbol-check` | Check 1-50 classes, fields or methods against Minecraft mappings and bytecode, including inherited members | `batch-symbol-exists`, `check-symbol-exists`, `analyze-symbol` (`exists`) |
 | `symbol-map` | Map 1-50 class, field, or method names between namespaces, strictly by descriptor, or to a workspace's compile names | `batch-mappings`, `find-mapping`, `resolve-method-mapping-exact`, `resolve-workspace-symbol`, `analyze-symbol` (`map`, `exact-map`, `workspace`) |
 | `class-mappings` | List one class and its members with their names in all four namespaces, with paging | `get-class-api-matrix`, `analyze-symbol` (`api-overview`) |
 | `symbol-trace` | Find the Minecraft versions in which a method exists | `trace-symbol-lifecycle`, `analyze-symbol` (`lifecycle`) |

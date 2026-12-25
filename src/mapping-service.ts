@@ -165,6 +165,7 @@ type MemberHierarchy = {
   toRuntime: SourceMapping[];
   fromRuntime: SourceMapping[];
   members: SignatureMember[];
+  incompleteAncestry: boolean;
   warnings: string[];
 };
 
@@ -196,6 +197,10 @@ function completeTinyPairs(graph: LoadedGraph): void {
   const obfuscated = graph.pairs.get("mojang->obfuscated")?.index;
   const client = graph.pairs.get("obfuscated->mojang");
   if (!obfuscated || client?.source !== "mojang-client-mappings") return;
+  // Name completion treats a missing Tiny row as evidence that a name stays unchanged.
+  for (const pair of graph.pairs.values()) {
+    if (pair.index.incomplete) return;
+  }
   const mojang = client.index;
 
   const sameName = (left: MappingSymbolRecord, right: MappingSymbolRecord) =>
@@ -238,6 +243,13 @@ function completeTinyPairs(graph: LoadedGraph): void {
       for (const record of records) addLookupEntries(pair.index, record, record);
     }
   }
+}
+
+function hasIncompleteMappingPath(graph: LoadedGraph, path: SourceMapping[]): boolean {
+  for (let i = 1; i < path.length; i++) {
+    if (graph.pairs.get(pairKey(path[i - 1]!, path[i]!))?.index.incomplete) return true;
+  }
+  return false;
 }
 
 function refreshGraph(graph: LoadedGraph): void {
@@ -298,10 +310,14 @@ function distinctTargetCandidates(candidates: MappingLookupCandidate[]): Mapping
   });
 }
 
+function isVirtualMethod(member: SignatureMember): boolean {
+  return (member.accessFlags & (0x0002 | 0x0008)) === 0;
+}
+
 function sharesMethodMapping(member: SignatureMember, other: SignatureMember): boolean {
   // A private or static method has its own mapping even if an ancestor has the same signature.
   return member === other || (member.name === other.name && member.jvmDescriptor === other.jvmDescriptor &&
-    ((member.accessFlags | other.accessFlags) & (0x0002 | 0x0008)) === 0);
+    isVirtualMethod(member) && isVirtualMethod(other));
 }
 
 export class MappingService {
@@ -482,8 +498,19 @@ export class MappingService {
       : undefined;
     if (inherited) rawCandidates = distinctTargetCandidates([...matches, ...inherited]);
     // One mapped overload is no unique answer while others are open and no jar was read.
-    if (classes?.length !== 0 && (!rawCandidates.length || (open && !inherited))) {
-      rawCandidates = this.looseCandidates(graph, path, queryRecord, inherited !== undefined);
+    // A completed hierarchy lookup rules out unrelated owners. If the jar was
+    // unavailable, keep loose suggestions without claiming verified inheritance.
+    let suggestionsOnly = false;
+    if (classes?.length !== 0 && inherited === undefined && (!rawCandidates.length || open)) {
+      rawCandidates = this.looseCandidates(graph, path, queryRecord);
+      if (readHierarchy && queryRecord.owner && !matches.length && rawCandidates.length &&
+          lookupExactClassBySymbol(collectExactRecordIndex(graph, sourceMapping), queryRecord.owner).length) {
+        // A split mapping can still supply an override on the requested class.
+        const owners = this.acceptedOwnersAlongPath(graph, path, queryRecord.owner);
+        const direct = rawCandidates.filter(candidate => candidate.owner && owners.has(candidate.owner));
+        if (direct.length) rawCandidates = direct;
+        else suggestionsOnly = true;
+      }
     }
     const disambiguatedCandidates = applyDisambiguationHints(rawCandidates, input.disambiguation, warnings);
     if (rawCandidates.length > disambiguatedCandidates.length) {
@@ -506,6 +533,8 @@ export class MappingService {
     if (candidates.length === 0) {
       const shortMiss = classes?.length === 0 || (queryRecord.kind === "class" && !queryRecord.name.includes("."));
       warnings.push("No mapping candidate matched the input symbol." + (shortMiss ? ` ${NESTED_CLASS_HINT}` : ""));
+    } else if (suggestionsOnly) {
+      warnings.push(`Could not verify that "${queryRecord.owner}" inherits any of these candidates.`);
     } else if (candidates.length > 1) {
       warnings.push(
         `Ambiguous mapping: ${candidates.length} candidates matched. Provide a stricter symbol input or disambiguation hints.`
@@ -525,10 +554,10 @@ export class MappingService {
     }
 
     const status: SymbolResolutionStatus =
-      candidates.length === 0 ? "not_found" : candidates.length === 1 ? "resolved" : "ambiguous";
+      suggestionsOnly || candidates.length === 0 ? "not_found" : candidates.length === 1 ? "resolved" : "ambiguous";
 
     const ambiguityReasons =
-      candidates.length > 1
+      status === "ambiguous"
         ? inferAmbiguityReasons(candidates, pathUsesSource(graph.pairs, path, "mojang-client-mappings"))
         : undefined;
 
@@ -578,7 +607,7 @@ export class MappingService {
       this.qualifiedCandidates(graph, path, record, true).matches.some((match) => match.name !== record.name);
   }
 
-  private looseCandidates(graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord, hasHierarchy: boolean) {
+  private looseCandidates(graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord) {
     // Name-only queries have already discarded the descriptor. For an exact
     // signature the owner may be loose, but the overload must still match.
     if (!query.descriptor) return this.mapCandidatesAlongPath(graph, path, query);
@@ -586,7 +615,7 @@ export class MappingService {
     const projection = this.projectMethodDescriptorToTarget(graph, path, source);
     const target = projection.descriptor;
     const sourceForms = this.acceptedDescriptorForms(graph, path[0]!, source, target);
-    const candidates = this.mapCandidatesAlongPath(graph, path, query, "all", sourceForms, hasHierarchy);
+    const candidates = this.mapCandidatesAlongPath(graph, path, query, "all", sourceForms);
     const matches = candidates.filter(c => c.descriptor !== undefined && sourceForms.has(c.descriptor));
     if (!projection.hadClassReferences) return matches;
     return distinctTargetCandidates(matches.map(candidate => projectLookupCandidateDescriptor(candidate, {
@@ -1432,7 +1461,12 @@ export class MappingService {
       : query.name === "<init>" || query.name === "<clinit>"
         ? [...signature.constructors, ...signature.methods].filter(m => m.ownerFqn === runtimeOwner && m.name === query.name)
         : signature.methods;
-    return { runtimeOwner, toRuntime, fromRuntime, members, warnings: signature.warnings };
+    // An unread Minecraft ancestor can supply a rename for an override.
+    // Libraries outside the mapping graph cannot supply such a row.
+    const missing = signature.missingSupertypes ?? [];
+    const incompleteAncestry = signature.warnings.length > missing.length || missing.some(owner =>
+      graph.adjacency.get(runtime)?.some(target => graph.pairs.get(pairKey(runtime, target))?.index.exact.has(owner)));
+    return { runtimeOwner, toRuntime, fromRuntime, members, incompleteAncestry, warnings: signature.warnings };
   }
 
   private *hierarchyDeclarations(
@@ -1443,6 +1477,7 @@ export class MappingService {
     const { runtimeOwner, toRuntime, fromRuntime, members } = hierarchy;
     const sourceMapping = toRuntime[0]!;
     const initializer = name === "<init>" || name === "<clinit>";
+    const incomplete = hasIncompleteMappingPath(graph, fromRuntime);
     const byOwner = new Map<string, SignatureMember[]>();
     for (const member of members) {
       const group = byOwner.get(member.ownerFqn);
@@ -1455,7 +1490,8 @@ export class MappingService {
     const keepsName = (member: SignatureMember) => {
       if (member.name !== name) return false;
       if (initializer || !index) return true;
-      if (kind !== "method" || sourceMapping === "mojang") return false;
+      if (kind !== "method" || sourceMapping === "mojang" || incomplete) return false;
+      if (hierarchy.incompleteAncestry && isVirtualMethod(member)) return false;
       return !members.some(other => {
         if (!sharesMethodMapping(member, other)) return false;
         const record = createMethodSymbolRecord(other.ownerFqn, name, other.jvmDescriptor);
@@ -1499,6 +1535,7 @@ export class MappingService {
     if (!targetPath) return undefined;
     const hierarchy = await this.memberHierarchy(graph, source, "obfuscated", query, readHierarchy, warnings);
     if (!hierarchy) return undefined;
+    warnings.push(...hierarchy.warnings);
     // A bridge is a distinct JVM signature, but not another overload for a name-only lookup.
     if (!query.descriptor || query.name === "<init>" || query.name === "<clinit>") {
       hierarchy.members = hierarchy.members.filter(member => !member.isSynthetic);
@@ -1530,23 +1567,22 @@ export class MappingService {
           }
         }
         hasDeclaration = true;
-        found.push(...this.mapRuntimeMember(graph, targetPath, query, hierarchy.members, declaration));
+        found.push(...this.mapRuntimeMember(graph, targetPath, query, hierarchy, declaration));
       }
       if (declaredOnly && hasDeclaration && !found.length) {
         warnings.push(
           `"${query.owner}" declares ${query.name}${query.descriptor}, but the ${target} mappings give no name for it.`
         );
       }
-      if (found.length || declaredOnly) warnings.push(...hierarchy.warnings);
       return declaredOnly ? distinctTargetCandidates(found) : found;
     }
     return [];
   }
 
   private mapRuntimeMember(
-    graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord, members: SignatureMember[], member: SignatureMember
+    graph: LoadedGraph, path: SourceMapping[], query: MappingSymbolRecord, hierarchy: MemberHierarchy, member: SignatureMember
   ): MappingLookupCandidate[] {
-    const declarations = query.kind === "field" ? [member] : members.filter(other => sharesMethodMapping(member, other));
+    const declarations = query.kind === "field" ? [member] : hierarchy.members.filter(other => sharesMethodMapping(member, other));
     // The nearest row wins for each name. Interfaces can disagree on that name.
     const names = new Map<string, MappingLookupCandidate>();
     const collect = (route: SourceMapping[], record: MappingSymbolRecord) => {
@@ -1579,6 +1615,10 @@ export class MappingService {
       if (names.size) return [...names.values()];
     }
 
+    if (query.name !== "<init>" && query.name !== "<clinit>") {
+      if (hasIncompleteMappingPath(graph, path)) return [];
+      if (query.kind === "method" && hierarchy.incompleteAncestry && isVirtualMethod(member)) return [];
+    }
     const owner = this.hierarchyClassName(graph, path, member.ownerFqn);
     if (!owner) return [];
     const kept = query.kind === "field" ? createFieldSymbolRecord(owner, member.name) :

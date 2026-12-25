@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { MappingService } from "../../src/mapping-service.ts";
+import { withEnv } from "../helpers/env.ts";
 import { buildTestConfig, createVersionServiceStub, writeFabricLoomTinyCache } from "../helpers/mapping-service-fixtures.ts";
 
 const version = "1.21.10";
@@ -228,5 +229,41 @@ test("only a successful Mojang download supplies omitted names alongside Tiny ro
     const input = { ...query, sourceMapping: "intermediary", targetMapping: "yarn", kind: "class" } as const;
     assert.equal((await service.findMapping({ ...input, name: owner })).status, failed ? "not_found" : "resolved");
     assert.equal((await service.findMapping({ ...input, name: child.intermediary })).resolvedSymbol?.symbol, child.yarn);
+  }
+});
+
+test("a truncated Tiny file supplies explicit names but cannot establish unchanged names", async t => {
+  const tiny = [
+    "tiny\t2\t0\tofficial\tintermediary\tyarn",
+    "c\ta\tinter/A\tyarn/Kid",
+    "c\texample/Gl\texample/Gl\texample/Gl",
+    ...Array.from({ length: 512 }, (_, i) => `\tm\t()V\tfiller${i}\tfiller${i}\tfiller${i}`),
+    "\tm\t()V\t_map\t_map\tmap"
+  ].join("\n");
+  const gl = "example.Gl";
+  const hierarchy = async () => ({
+    fields: [], constructors: [], warnings: [],
+    methods: [{ ownerFqn: gl, name: "_map", jvmDescriptor: "()V", javaSignature: "void _map()", accessFlags: 1, isSynthetic: false }],
+    context: { minecraftVersion: version, mappingNamespace: "obfuscated" as const, mappingType: "obfuscated", jarSignature: "", generatedAt: "" }
+  });
+
+  for (const budget of ["1000000", "1"]) {
+    await withEnv({ MCP_LOOM_TINY_MAX_INDEX_ENTRIES: budget }, async () => {
+      const { service, query } = await fixture(t, "merged");
+      await writeFabricLoomTinyCache(query.gradleUserHome, tiny, version);
+      const names = { ...query, sourceMapping: "mojang", targetMapping: "yarn" } as const;
+      const explicit = await service.findMapping({ ...names, kind: "class", name: child.mojang });
+      assert.equal(explicit.resolvedSymbol?.symbol, child.yarn);
+      assert.equal(explicit.warnings.some(warning => warning.includes("index budget")), budget === "1");
+
+      const method = { kind: "method", name: "_map", owner: gl, signatureMode: "exact", descriptor: "()V" } as const;
+      for (const readHierarchy of [undefined, hierarchy]) {
+        const result = await service.findMapping({ ...names, ...method }, readHierarchy);
+        assert.equal(result.status, budget === "1" ? "not_found" : "resolved");
+        assert.equal(result.resolvedSymbol?.symbol, budget === "1" ? undefined : `${gl}.map()V`);
+      }
+      const exists = await service.checkSymbolExists({ ...query, ...method, sourceMapping: "yarn" }, hierarchy);
+      assert.equal(exists.status, "not_found");
+    });
   }
 });

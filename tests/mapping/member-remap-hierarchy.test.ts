@@ -267,6 +267,69 @@ test("mixin validation finds the override, explains inheritance and shares one r
   assert.match(intermediate.issues[0].message, /must target "net.minecraft.Parent"/);
 });
 
+test("a unique method on an unrelated class cannot override a checked hierarchy miss", async t => {
+  const { service, root } = await fixture(t);
+  const map = (owner: string) => service.findMapping({
+    version, owner, name: "z", kind: "method", descriptor: "()V", signatureMode: "exact",
+    sourceMapping: "obfuscated", targetMapping: "intermediary", projectPath: root, gradleUserHome: root
+  }, new Map());
+  assert.equal((await map("a")).resolvedSymbol?.symbol, "net.minecraft.Child.own()V");
+  assert.equal((await map("e")).status, "not_found");
+
+  t.mock.method(service.versionService, "resolveVersionJar", async () => { throw new Error("offline"); });
+  const offline = await map("e");
+  assert.equal(offline.status, "not_found");
+  assert.ok(offline.warnings.some(w => w.includes("offline")));
+  assert.equal((await map("a")).resolvedSymbol?.symbol, "net.minecraft.Child.own()V");
+});
+
+test("a missing mapped superclass cannot prove an override keeps its runtime name", async t => {
+  const { service, root } = await fixture(t);
+  const input = {
+    version, kind: "method" as const, descriptor: "()V", signatureMode: "exact" as const,
+    sourceMapping: "obfuscated" as const, targetMapping: "intermediary" as const,
+    owner: "e", name: "g", projectPath: root, gradleUserHome: root
+  };
+  assert.equal((await service.findMapping(input, new Map())).resolvedSymbol?.symbol, "net.minecraft.Base.tick()V");
+  const jarPath = join(root, "partial.jar");
+  await createJar(jarPath, {
+    "e.class": buildClassFile({
+      internalName: "e", superInternalName: "b", methods: [method("g"), method("local", "()V", 9)]
+    })
+  });
+  t.mock.method(service.versionService, "resolveVersionJar", async () => ({ version, jarPath }));
+  const cache = new Map();
+  assert.equal((await service.findMapping(input, cache)).status, "not_found");
+  assert.equal((await service.findMapping({ ...input, name: "local" }, cache)).resolvedSymbol?.name, "local");
+  const checked = await service.checkSymbolExists({
+    ...input, sourceMapping: "intermediary", owner: "net.minecraft.Player"
+  }, cache);
+  assert.equal(checked.status, "not_found");
+
+  // A library outside all mapping files cannot have supplied a rename.
+  const external = join(root, "external.jar");
+  await createJar(external, {
+    "e.class": buildClassFile({ internalName: "e", superInternalName: "external/Library", methods: [method("close")] })
+  });
+  t.mock.method(service.versionService, "resolveVersionJar", async () => ({ version, jarPath: external }));
+  const library = await service.findMapping({ ...input, name: "close" }, new Map());
+  assert.equal(library.resolvedSymbol?.symbol, "net.minecraft.Player.close()V");
+  assert.ok(library.warnings.some(w => w.includes("external.Library")));
+});
+
+test("a miss on a partial hierarchy preserves the unreadable parent warning", async t => {
+  const { service, root } = await fixture(t);
+  const jarPath = join(root, "partial.jar");
+  await createJar(jarPath, { "e.class": buildClassFile({ internalName: "e", superInternalName: "b" }) });
+  t.mock.method(service.versionService, "resolveVersionJar", async () => ({ version, jarPath }));
+  const result = await service.findMapping({
+    version, owner: "e", name: "z", kind: "method", descriptor: "()V", signatureMode: "exact",
+    sourceMapping: "obfuscated", targetMapping: "intermediary", projectPath: root, gradleUserHome: root
+  }, new Map());
+  assert.equal(result.status, "not_found");
+  assert.ok(result.warnings.some(w => w.includes('super class "b"')), result.warnings.join("\n"));
+});
+
 test("symbol mapping distinguishes conflicting parents and skips static and private ancestors", async t => {
   const { service, root } = await fixture(t);
   const cache = new Map();

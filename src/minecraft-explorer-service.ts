@@ -69,6 +69,8 @@ export interface GetSignatureInput {
   access?: SignatureAccess;
   includeSynthetic?: boolean;
   includeInherited?: boolean;
+  /** Exclude non-inherited interface statics and report unresolved supertypes to symbol lookup. */
+  forSymbolLookup?: boolean;
   /**
    * True when the jar being read is a resolved dependency (Maven/Gradle)
    * artifact rather than a vanilla Minecraft version jar. Dependency jars live
@@ -80,6 +82,8 @@ export interface GetSignatureInput {
 
 export interface GetSignatureOutput {
   classAccessFlags?: number;
+  /** Used by symbol lookup to distinguish missing Minecraft ancestors from external libraries. */
+  missingSupertypes?: string[];
   constructors: SignatureMember[];
   methods: SignatureMember[];
   fields: SignatureMember[];
@@ -96,6 +100,7 @@ const ACC_PUBLIC = 0x0001;
 const ACC_PRIVATE = 0x0002;
 const ACC_PROTECTED = 0x0004;
 const ACC_STATIC = 0x0008;
+const ACC_INTERFACE = 0x0200;
 const ACC_FINAL = 0x0010;
 const ACC_SYNCHRONIZED = 0x0020;
 const ACC_VOLATILE = 0x0040;
@@ -901,16 +906,13 @@ export class MinecraftExplorerService {
       access,
       includeSynthetic ? "1" : "0",
       includeInherited ? "1" : "0",
+      input.forSymbolLookup ? "1" : "0",
       memberPattern ?? ""
     ].join("|");
     const cached = this.signatureCache.touch(cacheKey);
     if (cached) {
       return {
-        classAccessFlags: cached.classAccessFlags,
-        constructors: cached.constructors,
-        methods: cached.methods,
-        fields: cached.fields,
-        warnings: cached.warnings,
+        ...cached,
         context: this.contextForJar(input.originalJarPath ?? jarPath, jarStat, input.dependencyOrigin)
       };
     }
@@ -919,7 +921,7 @@ export class MinecraftExplorerService {
     // Every hierarchy class is read through one reader. Inside a catalog call
     // the reader is shared with the call's other reads of this jar and the
     // call closes it; otherwise it is opened for this read and closed after.
-    const { parsed, hierarchyClasses, warnings } = await withJarEntryReader(
+    const { parsed, hierarchyClasses, warnings, missingSupertypes } = await withJarEntryReader(
       jarPath,
       jarStat.cacheIdentity,
       async (reader) => {
@@ -962,12 +964,15 @@ export class MinecraftExplorerService {
         }
         const parsedClassCache = new Map<string, ParsedClassFile>([[parsed.internalName, parsed]]);
         const warnings: string[] = [];
+        const missingSupertypes: string[] = [];
         const warnMissingInheritedClass = (internalName: string, relation: "super" | "interface"): void => {
           if (KNOWN_ABSENT_PLATFORM_PREFIXES.some((prefix) => internalName.startsWith(prefix))) {
             return;
           }
+          const name = internalName.replaceAll("/", ".");
+          missingSupertypes.push(name);
           warnings.push(
-            `Could not resolve ${relation} class "${internalName.replace(/\//g, ".")}" while expanding inherited members.`
+            `Could not resolve ${relation} class "${name}" while expanding inherited members.`
           );
         };
         const readParsedClassByInternalName = async (
@@ -1052,7 +1057,7 @@ export class MinecraftExplorerService {
 
           hierarchyClasses.push(...interfaceClasses);
         }
-        return { parsed, hierarchyClasses, warnings };
+        return { parsed, hierarchyClasses, warnings, missingSupertypes };
       }
     );
 
@@ -1188,13 +1193,16 @@ export class MinecraftExplorerService {
         toMembers(
           classFile,
           "method",
-          (member) => member.name !== "<init>" && shouldIncludeMember(member)
+          (member) => member.name !== "<init>" && shouldIncludeMember(member) &&
+            !(input.forSymbolLookup && classFile !== targetClass &&
+              (classFile.accessFlags & ACC_INTERFACE) && (member.accessFlags & ACC_STATIC))
         )
       )
     );
 
     const output: CachedSignatureOutput = {
       classAccessFlags: parsed.accessFlags,
+      ...(input.forSymbolLookup && missingSupertypes.length > 0 && { missingSupertypes }),
       constructors,
       methods,
       fields,
@@ -1209,11 +1217,7 @@ export class MinecraftExplorerService {
       this.signatureCache.remove(oldest.key);
     }
     return {
-      classAccessFlags: output.classAccessFlags,
-      constructors: output.constructors,
-      methods: output.methods,
-      fields: output.fields,
-      warnings: output.warnings,
+      ...output,
       context: this.contextForJar(input.originalJarPath ?? jarPath, jarStat, input.dependencyOrigin)
     };
   }

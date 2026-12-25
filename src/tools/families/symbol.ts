@@ -783,6 +783,11 @@ export const classMappingsSpec: CatalogToolSpec<ClassMappingsInput> = {
           classIdentity = { ...classIdentity, [input.mapping]: className };
         } else {
           canList = false;
+          if (existence?.status === "ambiguous") {
+            warnings.push(...catalogServiceWarnings(
+              existence.warnings.filter(warning => warning !== RAISE_MAX_CANDIDATES), "class-mappings"
+            ));
+          }
         }
       }
       warnings.push({
