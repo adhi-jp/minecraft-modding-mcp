@@ -197,21 +197,23 @@ type VersionSourceDiscovery = {
   companionSourceJarPaths?: string[];
 };
 
-type WidenerRuntimeCandidate = {
-  jarPath: string;
-  insideProject: boolean;
-  namespace?: "intermediary" | "mojang";
-  loader: RuntimeLoader;
-};
-
-type TransformerRuntimeCandidate = {
+type RuntimeJarCandidate = {
   jarPath: string;
   score: number;
   appliedScope: ArtifactScope;
   origin: RuntimeValidationProvenance["origin"];
-  mapping: AccessTransformerNamespace;
+  namespaceHint?: "intermediary" | "mojang" | "named";
   /** How the candidate was tied to the requested Minecraft version. */
   versionEvidence: RuntimeVersionEvidence;
+};
+
+type WidenerRuntimeCandidate = RuntimeJarCandidate & {
+  namespaceHint?: "intermediary" | "mojang";
+  loader: RuntimeLoader;
+};
+
+type TransformerRuntimeCandidate = RuntimeJarCandidate & {
+  mapping: AccessTransformerNamespace;
 };
 
 /**
@@ -937,9 +939,10 @@ export async function discoverAccessWidenerRuntimeCandidates(svc: SourceService,
       const detected = loaderFromLayout(layout);
       const loader = detected === "unknown" ? "fabric" : detected;
       if (loader !== requiredLoader || (loader === "fabric" && file.includes("patched"))) continue;
-      const exact = hasExactVersionToken(layout, input.version) ||
-        (loader === "neoforge" && hasLoaderRuntimeVersionToken(layout, input.version));
-      if (!exact || conflictingRuntimeVersion(`${basename(root)}/${layout}`, input.version)) continue;
+      const versionEvidence = hasExactVersionToken(layout, input.version)
+        ? "exact-token"
+        : loader === "neoforge" && hasLoaderRuntimeVersionToken(layout, input.version) ? "loader-token" : undefined;
+      if (!versionEvidence || conflictingRuntimeVersion(`${basename(root)}/${layout}`, input.version)) continue;
 
       const hint = loader === "fabric"
         ? /^minecraft-(?:[0-9][^-]*-)?merged-(intermediary|mojang)[.-]/.exec(file)?.[1]
@@ -947,8 +950,11 @@ export async function discoverAccessWidenerRuntimeCandidates(svc: SourceService,
       if (loader === "fabric" && !hint) continue;
       candidates.push({
         jarPath: normalizePathStyle(resolve(root, path)),
-        insideProject,
-        namespace: hint === "intermediary" || hint === "mojang" ? hint : undefined,
+        score: insideProject ? 1 : 0,
+        appliedScope: "merged",
+        origin: "loom-cache",
+        namespaceHint: hint === "intermediary" || hint === "mojang" ? hint : undefined,
+        versionEvidence,
         loader
       });
     }
@@ -957,7 +963,7 @@ export async function discoverAccessWidenerRuntimeCandidates(svc: SourceService,
   // Every surviving jar is exact. Prefer the workspace's own output, then path
   // order so filesystem enumeration never decides between equivalent jars.
   candidates.sort((left, right) =>
-    Number(right.insideProject) - Number(left.insideProject) || left.jarPath.localeCompare(right.jarPath)
+    right.score - left.score || left.jarPath.localeCompare(right.jarPath)
   );
   return {
     searchedPaths,
@@ -1197,10 +1203,10 @@ export async function resolveAccessWidenerRuntimeArtifact(svc: SourceService, in
     : undefined;
   const resolutionNotes = scopeFallback ? [scopeFallback.reason] : [];
   let mappingApplied: SourceMapping;
-  if (isUnobfuscatedVersion(version) && selected.namespace !== "intermediary") {
+  if (isUnobfuscatedVersion(version) && selected.namespaceHint !== "intermediary") {
     mappingApplied = "obfuscated";
-  } else if (selected.namespace) {
-    mappingApplied = selected.namespace;
+  } else if (selected.namespaceHint) {
+    mappingApplied = selected.namespaceHint;
   } else {
     const detection = await detectFabricLikeInputNamespace(selected.jarPath);
     mappingApplied = detection.fromNamespace;
@@ -1212,10 +1218,10 @@ export async function resolveAccessWidenerRuntimeArtifact(svc: SourceService, in
     servedLoader: selected.loader,
     ...(expectedLoader ? { expectedLoader } : {}),
     requestedScope,
-    appliedScope: "merged",
+    appliedScope: selected.appliedScope,
     requestedMapping: input.awNamespace,
     mappingApplied,
-    origin: "loom-cache",
+    origin: selected.origin,
     resolutionNotes: resolutionNotes.length ? resolutionNotes : undefined,
     scopeFallback
   };

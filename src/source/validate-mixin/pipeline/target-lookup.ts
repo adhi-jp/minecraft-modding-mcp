@@ -12,7 +12,7 @@ import type { MappingSourcePriority, SourceMapping } from "../../../types.js";
 import { readSymbolHierarchy } from "../../lifecycle/inherited-symbol.js";
 import { isUnobfuscatedIdentityPair } from "../../lifecycle/mapping-helpers.js";
 import { binaryClassEntries } from "../../nested-jars.js";
-import type { ValidateMixinSingleInput } from "../../validate-mixin.js";
+import type { MixinCaches } from "../../validate-mixin.js";
 import type { MutableMixinPipelineContext } from "../pipeline-context.js";
 
 export function findValidateMixinClassMapping(svc: SourceService, input: {
@@ -23,7 +23,7 @@ export function findValidateMixinClassMapping(svc: SourceService, input: {
   sourcePriority: MappingSourcePriority;
   projectPath?: string;
   gradleUserHome?: string;
-  batchCaches: NonNullable<ValidateMixinSingleInput["batchCaches"]>;
+  batchCaches: Pick<MixinCaches, "classMappings">;
 }): Promise<MappingFindMappingOutput> {
   const cache = input.batchCaches.classMappings;
   const cacheKey = [
@@ -60,7 +60,7 @@ export function findValidateMixinClassMapping(svc: SourceService, input: {
 export async function projectPatchSource(svc: SourceService, ctx: MutableMixinPipelineContext): Promise<string | undefined> {
   const { projectPath, batchCaches } = ctx.input;
   if (!projectPath) return;
-  const loaders = batchCaches!.injections.loaders;
+  const loaders = batchCaches.injections.loaders;
   let pending = loaders.get(projectPath);
   if (!pending) {
     pending = svc.workspaceMappingService.detectProjectLoader(projectPath).then(({ loader, evidence }) =>
@@ -78,7 +78,7 @@ export async function explainInheritedMembers(
   missing: MissingMixinMember[]
 ): Promise<void> {
   const { version, requestedMapping, signatureLookupMapping, input } = ctx;
-  const read = (fqn: string) => readSymbolHierarchy(svc, input.batchCaches!.hierarchy, version, fqn, ctx.jarPath);
+  const read = (fqn: string) => readSymbolHierarchy(svc, input.batchCaches.hierarchy, version, fqn, ctx.jarPath);
   const runtimeNames = requestedMapping === signatureLookupMapping ||
     isUnobfuscatedIdentityPair(version, requestedMapping, signatureLookupMapping);
   for (const miss of missing) {
@@ -129,7 +129,7 @@ function importLookup(svc: SourceService, ctx: MutableMixinPipelineContext) {
   const { version, requestedMapping, signatureLookupMapping, input, jarPath } = ctx;
   const runtimeNames = requestedMapping === signatureLookupMapping ||
     isUnobfuscatedIdentityPair(version, requestedMapping, signatureLookupMapping);
-  const entries = input.batchCaches!.injections.classes;
+  const entries = input.batchCaches.injections.classes;
   return async (name: string): Promise<boolean> => {
     if (!runtimeNames) {
       try {
@@ -201,7 +201,7 @@ async function processSingleMixinTarget(
         sourcePriority: ctx.currentSourcePriority,
         projectPath: ctx.input.projectPath,
         gradleUserHome: ctx.input.gradleUserHome,
-        batchCaches: ctx.input.batchCaches!
+        batchCaches: ctx.input.batchCaches
       });
       if (mapped.resolved && mapped.resolvedSymbol) {
         obfuscatedName = mapped.resolvedSymbol.name;
@@ -260,7 +260,7 @@ async function processSingleMixinTarget(
           ctx.input.projectPath,
           ctx.input.gradleUserHome,
           ctx.jarPath,
-          ctx.input.batchCaches!.hierarchy
+          ctx.input.batchCaches.hierarchy
         ).then(result => {
           if (kind === "method") {
             result.members.forEach((method, i) => {

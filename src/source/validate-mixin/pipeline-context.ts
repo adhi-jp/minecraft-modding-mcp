@@ -20,7 +20,7 @@ import type {
   MappingSourcePriority,
   SourceMapping
 } from "../../types.js";
-import type { ValidateMixinSingleInput } from "../validate-mixin.js";
+import type { MixinCaches, ValidateMixinSingleInput } from "../validate-mixin.js";
 
 /**
  * Diagnostic tag attached to every AppError thrown out of validate-mixin.
@@ -44,7 +44,7 @@ type MixinPipelineScopeFallback = {
 };
 
 export interface MutableMixinPipelineContext {
-  readonly input: ValidateMixinSingleInput;
+  readonly input: ValidateMixinSingleInput & { batchCaches: MixinCaches };
   readonly validationStartedAt: number;
   readonly validationDeadline: number;
   readonly source: string;
@@ -97,7 +97,7 @@ export interface MutableMixinPipelineContext {
 }
 
 export type MixinPipelineSeed = {
-  input: ValidateMixinSingleInput;
+  input: ValidateMixinSingleInput & { batchCaches: MixinCaches };
   validationStartedAt: number;
   version: string;
   source: string;

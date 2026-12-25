@@ -116,6 +116,10 @@ test("widener chooses exact merged jars by project then path without resolving t
     const input = { projectPath, gradleUserHome, version: "1.21.1" };
     const discovery = await service.discoverAccessWidenerRuntimeCandidates({ ...input, requestedScope: "loader" });
     assert.deepEqual(discovery.candidateArtifacts, [selected, other, shared]);
+    assert.deepEqual(discovery.selected, {
+      jarPath: selected, score: 1, appliedScope: "merged", origin: "loom-cache",
+      namespaceHint: "intermediary", versionEvidence: "exact-token", loader: "fabric"
+    });
     const result = await service.validateAccessWidener({ ...input, content: widener.replace("official", "intermediary") });
     assertEntries(result);
     assert.equal(result.provenance?.jarPath, selected);

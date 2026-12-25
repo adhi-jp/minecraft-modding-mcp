@@ -23,7 +23,7 @@ export function createInjectionCaches() {
 
 function instructionLookup(svc: SourceService, ctx: MutableMixinPipelineContext): InstructionLookup {
   const { input, version, jarPath, signatureLookupMapping: sourceMapping, requestedMapping: targetMapping } = ctx;
-  const batchCaches = input.batchCaches!;
+  const batchCaches = input.batchCaches;
   const { readers, names } = batchCaches.injections;
   const mapping = {
     version, sourceMapping, targetMapping, sourcePriority: ctx.currentSourcePriority,

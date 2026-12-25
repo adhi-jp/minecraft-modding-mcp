@@ -60,6 +60,8 @@ function createMixinCaches() {
   return { classMappings: new Map<string, Promise<MappingFindMappingOutput>>(), hierarchy, injections: createInjectionCaches() };
 }
 
+export type MixinCaches = ReturnType<typeof createMixinCaches>;
+
 export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "version"> & {
   version: string;
   source?: string;
@@ -73,11 +75,12 @@ export type ValidateMixinSingleInput = Omit<ValidateMixinInput, "input" | "versi
    * down (`["Outer"]` for a config entry `Outer`, `["Outer", "Inner"]` for `Outer$Inner`).
    */
   nestedClassPath?: string[];
-  batchCaches?: ReturnType<typeof createMixinCaches>;
+  /** Shared between the sources of one call. Caches left out are created. */
+  batchCaches?: Pick<MixinCaches, "classMappings"> & Partial<MixinCaches>;
   retryState?: {
     attempted: boolean;
     initialSourcePriority: MappingSourcePriority;
-    validationStartedAt: number;
+    validationStartedAt?: number;
   };
   stageEmitter?: StageEmitter;
   __stageBudgets?: Partial<MixinStageBudgets>;
@@ -527,7 +530,7 @@ export async function validateMixinSingle(svc: SourceService, input: ValidateMix
     }
 
     return await runValidateMixinPipeline(svc, {
-      input: input.batchCaches ? input : { ...input, batchCaches: createMixinCaches() },
+      input: { ...input, batchCaches: { ...createMixinCaches(), ...input.batchCaches } },
       validationStartedAt: input.retryState?.validationStartedAt ?? inputValidationStartedAt,
       version,
       source,

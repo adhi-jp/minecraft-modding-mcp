@@ -157,3 +157,14 @@ test("a call builds each graph once across Yarn retries, even when only one grap
   await validate(["Remote", "Remote", "Remote"]);
   assert.equal(builds.mock.callCount(), 4, "a direct service batch gets its own call lifetime");
 });
+
+test("validateMixinSingle fills in the caches that a direct caller leaves out", async t => {
+  const { service, root } = await fixture(t, true);
+  const classMappings = new Map();
+  const result = await service.validateMixinSingle({
+    version, mapping: "yarn", projectPath: root, gradleUserHome: root, batchCaches: { classMappings },
+    source: '@Mixin(targets = "net.minecraft.Local")\nclass LocalMixin {}'
+  });
+  assert.equal(result.validationStatus, "full");
+  assert.equal(classMappings.size, 1);
+});

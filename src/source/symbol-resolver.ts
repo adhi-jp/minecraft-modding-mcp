@@ -22,7 +22,8 @@ export function createWorkspaceSymbolContext(projectPath: string, service: Works
   };
 }
 
-export type WorkspaceSymbolContext = ReturnType<typeof createWorkspaceSymbolContext>;
+type SharedWorkspaceSymbolContext = ReturnType<typeof createWorkspaceSymbolContext>;
+export type WorkspaceSymbolContext = Omit<SharedWorkspaceSymbolContext, "hierarchy"> & Partial<SharedWorkspaceSymbolContext>;
 
 /**
  * Minecraft 26.1+ ships its runtime in Mojang names, so a Loom project for it has no
