@@ -126,10 +126,11 @@ NeoForge, or another mod or library dependency.
 
 ## Resource Files in Dependency or Mod Jars
 
-`file-read` reads exact entries directly from a backing jar even though
-`file-list` shows only Java source paths: `assets/**`, `data/**`, root-level
-files, and `META-INF/**` entries such as `fabric.mod.json`,
-`META-INF/MANIFEST.MF`, `<mod>.mixins.json`, and license files. Treat
+`file-read` reads exact entries directly from a backing jar: `assets/**`,
+`data/**`, root-level files, and `META-INF/**` entries such as
+`fabric.mod.json`, `META-INF/MANIFEST.MF`, `<mod>.mixins.json`, and license
+files. To find a path, call `file-list` with `entries: "jar"` and a `prefix`;
+by default it lists only Java source paths. Treat
 `deliveryMode: "jar-read-through"` as jar-backed evidence. Read-through text is
 capped at 512 KiB and reported in `meta.truncation` (`field: "content"`) when
 cut; binary entries return metadata with `contentOmittedReason`, not content;

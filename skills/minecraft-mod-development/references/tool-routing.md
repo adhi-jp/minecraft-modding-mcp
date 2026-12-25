@@ -200,8 +200,9 @@ are in `references/failure-handling.md`.
   Pass the fully qualified `className`, `memberName` and full JVM
   `descriptor`. You can include classes and fields in the same call.
   Between namespaces, the server checks the client JAR only for classes
-  listed in the mappings. An inherited method gives `not_found`. A warning
-  names the declaring class only if it is another Minecraft class.
+  listed in the mappings. An inherited method gives `not_found`, except on
+  26.1 and later when both sides use the same names. A warning names the
+  declaring class only if it is another Minecraft class.
   To include inherited methods, supply `toMapping` and omit `exact`.
 - `symbol-trace` scans up to `maxVersions` (default 120, newest kept) from
   `fromVersion`, or from the oldest listed version without it. Bound the range
@@ -223,11 +224,14 @@ are in `references/failure-handling.md`.
   that. Without `withData` it reports names and `entryCount` only; a `limit`
   cut is reported in `meta.truncation`. A tag is a data file: read
   `data/<namespace>/tags/<registry>/<name>.json` with `file-read`.
-- `file-list` lists indexed Java source paths only. `file-read` also reads
-  exact `assets/**`, `data/**`, root, and `META-INF/**` entries from the
-  backing jar (`deliveryMode: "jar-read-through"`), text capped at 512 KiB;
-  a binary entry returns `contentOmittedReason` instead of content, and a miss
-  names same-named entries elsewhere in the jar only in its hints.
+- `file-list` lists indexed Java source paths by default. With
+  `entries: "jar"` it lists the files in the backing jar, without Java or
+  decompilation; an artifact without a backing jar gives an empty list and a
+  warning. `file-read` reads Java sources and exact `assets/**`, `data/**`,
+  root, and `META-INF/**` entries from the backing jar
+  (`deliveryMode: "jar-read-through"`), text capped at 512 KiB; a binary entry
+  returns `contentOmittedReason` instead of content, and a miss names
+  same-named entries elsewhere in the jar only in its hints.
 - `mod-inspect` reads metadata without decompiling: loader, `modId`,
   entrypoints, `mixinConfigs`, `accessWidener`, `dependencies`, `nestedJars`.
   Start every mod-jar task there.
@@ -254,7 +258,8 @@ are in `references/failure-handling.md`.
   waits for the first.
 - `project-validate`, and `mixin-validate` with `discover: true`, run alone
   under a 120-second deadline that includes queue time. Up to 32 more wait,
-  and a further one fails with `ERR_LIMIT_EXCEEDED` (`meta.queue`).
+  with a combined size of at most twice `MCP_MAX_FRAME_BYTES`. A call beyond
+  either limit fails with `ERR_LIMIT_EXCEEDED` (`meta.queue`).
   `mixin-validate` with `source`, `paths`, or `configPaths` and
   `access-validate` have no deadline.
 - Parallelize only independent read-only calls, after the profile's loader,

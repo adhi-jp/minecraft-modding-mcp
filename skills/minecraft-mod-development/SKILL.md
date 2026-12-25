@@ -135,7 +135,7 @@ with verified names, or report which classes remain missing in the artifact.
 | When a method appeared or vanished | `symbol-trace` (bounded range) | `class-diff` |
 | Porting between versions | `version-compare` | `class-diff` for the class that broke |
 | Vanilla registry IDs | `registry-read` with `registry` and `withData: true` (without it, names and counts only) | a tag: `file-read` of `data/<namespace>/tags/<registry>/<name>.json` |
-| Vanilla resource or data JSON | `file-read` by exact path (`file-list` and `source-search` index Java source only) | on a miss, the hints name same-named entries elsewhere in the jar |
+| Vanilla resource or data JSON | `file-read` by exact path; find it with `file-list` and `entries: "jar"` (`source-search` indexes Java source only) | on a miss, the hints name same-named entries elsewhere in the jar |
 | Loader or library API | `class-find`, `source-read`, `member-list` with a `dependency` target | [dependency jars](references/dependency-jars.md) |
 | A mod jar | `mod-inspect` | `mod-search`; `source-read` or `member-list` with a `jar` target; `mod-remap` preview |
 | One Mixin target member | `mixin-verify-target` | `mixin-validate` |
@@ -317,7 +317,7 @@ Open a reference only when its condition matches; do not load the bundle.
 | [verification-and-debugging](references/verification-and-debugging.md) | Closing a slice, or diagnosing a Mixin, access, registry, codec, dependency, rendering, cache, model, side-only, or porting failure. |
 | [tool-routing](references/tool-routing.md) | Shaping a non-trivial call, reading `status`, paging, truncation, owner-strict mappings, search misses, or heavy-call limits. |
 | [failure-handling](references/failure-handling.md) | A tool failed, timed out, refused, or returned stale-looking data, or a fact needs a local fallback. |
-| [validator-fallbacks](references/validator-fallbacks.md) | A validator restarted, timed out, refused for runtime-jar context, or returned an approximate verdict. |
+| [validator-fallbacks](references/validator-fallbacks.md) | A validator restarted, timed out, or refused for runtime-jar context. |
 | [dependency-jars](references/dependency-jars.md) | Checking an Architectury API, Fabric API, NeoForge, or library API surface. |
 | [gametest](references/gametest.md) | Adding, debugging, or reviewing GameTests or a runtime test harness. |
 | [rendering-hud](references/rendering-hud.md) | HUD overlays, screens, world-to-screen projection, GUI scale, FOV, client rendering. |

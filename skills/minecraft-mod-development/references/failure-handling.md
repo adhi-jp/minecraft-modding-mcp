@@ -62,8 +62,12 @@ Read both on every failure, failed items included. They are independent:
   If they specify only the Fabric API version, follow the `artifact-resolve`
   call in `meta.nextActions` that opens Fabric API instead.
 - `ERR_MAPPING_NOT_APPLIED`: the server cannot serve that namespace for that
-  target. `meta.nextActions` offers `mapping: "obfuscated"`, or
-  `target.scope: "merged"` when the request gave `mapping: "mojang"`.
+  target. For Yarn or intermediary names of a Minecraft version, follow the
+  `artifact-resolve` call in `meta.nextActions`. If it resolves the version in
+  Mojang names, pass the returned `artifactId` as the target and keep your
+  `mapping` on tools that accept it; source text stays in Mojang names.
+  Otherwise follow the call in `meta.nextActions`, or the error hints when it
+  offers none.
 - `ERR_VERSION_NOT_FOUND`: the manifest does not list that version;
   `meta.nextActions` offers `version-list`.
 - `ERR_NESTED_JAR_AMBIGUOUS` (an `ambiguous` item): several nested jars hold

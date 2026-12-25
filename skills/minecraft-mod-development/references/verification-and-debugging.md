@@ -79,7 +79,7 @@ localized reason why it cannot.
   so check workspace registration code, dependency metadata, and datagen
   output for those. For exact `assets/**`, `data/**`, root-level, or
   `META-INF/**` files inside vanilla or mod artifacts, use `file-read`;
-  `file-list` lists Java source paths only.
+  `file-list` with `entries: "jar"` finds their paths.
 - Registry loading error: treat `Failed to parse either`, `No key ...`, and
   `Unknown registry key ...` as resource codec or schema mismatches until
   proven otherwise. For worldgen JSON, compare against one same-version vanilla

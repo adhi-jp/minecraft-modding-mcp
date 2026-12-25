@@ -1,8 +1,7 @@
 # Validator Fallbacks
 
 Use this file when `project-validate`, `mixin-validate`, or `access-validate`
-restarts, times out, cannot answer, refuses for runtime-jar context, or
-returns an approximate verdict.
+restarts, times out, cannot answer, or refuses for runtime-jar context.
 
 ## General Rule
 
@@ -28,7 +27,7 @@ An item is `partial` when its only failures are uncertain
 (`confidence: "uncertain"`: a class name could not be mapped, so the target may
 still exist). Check the class name before editing the entry.
 
-## Runtime-Jar Refusals and Approximate Verdicts
+## Runtime-Jar Refusals
 
 - `access-validate` refuses to judge entries against another loader's runtime
   jar: `ERR_CONTEXT_UNRESOLVED` whose hints say to point the server's
@@ -42,16 +41,14 @@ still exist). Check the class name before editing the entry.
 - `project-validate` reports such a refusal as an `error` item, not an
   `invalid` one, with the reason in `errors`. Read the item before blaming the
   entries.
-- A verdict checked against another Minecraft version of the same loader is at
-  best `partial`, with `approximate: true`, `approximationReasons`, and a
-  `version-mismatch` warning. Report it as approximate, not as validation of
-  the requested version. On `access-validate` these fields sit on
-  `result.validation`; on `project-validate` items they appear only at
-  `detail: "full"`.
+- A jar known to be for another Minecraft version is never used. If the
+  project has no Forge or NeoForge jar for the requested version, the same
+  error results; run the project's Gradle build for that version. A Fabric or
+  Quilt widener without a suitable jar is checked against the official client
+  instead, and `provenance.appliedScope` is `vanilla`.
 - Checked against a runtime jar, `access-validate`'s
   `result.validation.provenance` names the jar actually served: its `version`,
-  `jarPath`, `requestedVersion` and `versionApproximated` when another version
-  was served, `servedLoader`, `expectedLoader` when the workspace implies one,
+  `jarPath`, `servedLoader`, `expectedLoader` when the workspace implies one,
   and the requested and applied scope and namespace.
 
 ## Mixin Fallback
