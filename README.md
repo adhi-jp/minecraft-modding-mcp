@@ -270,6 +270,8 @@ Check each `source-read` item before using it. Only items with `status: "ok"` ha
 
 When a fully qualified class name matches an indexed file path, `source-read` and `source-export` read that file without searching for alternatives. On a miss, both tools narrow the search for alternatives and can skip scanning an unchanged, previously decompiled JAR for Java sources. With partial sources, both tools can use a cached decompilation even with `allowDecompile: false`.
 
+For a library's sources JAR, `source-read` and `source-export` on a `dependency` or `coordinate` target use the class names as written in that JAR, even if an earlier call indexed it with a different `mapping`.
+
 To read a resource such as `fabric.mod.json` directly from a binary JAR, use `file-read` with a `jar` target. You can reuse the artifact ID for Java source later.
 
 `source-search` checks all indexed candidates in scope before choosing a page. For a common word, narrow the files with `packagePrefix` or `fileGlob` to reduce the work on each page. A scan that reaches its byte budget returns `status: "partial"`. When reading a hit, `file-read` cuts UTF-8 text at a character boundary and `source-read` skips completed lines in its continuation.

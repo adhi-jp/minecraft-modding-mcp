@@ -341,9 +341,10 @@ export type GetClassSourceInput = {
   outputFile?: string;
 };
 
-/** Internal read metadata requested by source exporters; never a public MCP input. */
+/** Internal context for source reads and exports; never a public MCP input. */
 export type GetClassSourceOptions = {
   includeSourceFilePath?: boolean;
+  resolvedDependencySource?: Pick<ResolveArtifactOutput, "artifactId" | "mappingApplied" | "provenance">;
 };
 
 export type GetClassSourceOutput = {
@@ -352,6 +353,8 @@ export type GetClassSourceOutput = {
   sourceText: string;
   /** Final indexed source path, present only when includeSourceFilePath was requested internally. */
   sourceFilePath?: string;
+  /** The source lookup used the freshly resolved namespace instead of the stored one. */
+  usedResolvedDependencySource?: true;
   totalLines: number;
   /** Source lines returned for snippet/full; absent in metadata mode, whose outline is not a line slice. */
   returnedRange?: {

@@ -382,6 +382,98 @@ test("source tools default to the served artifact namespace, with explicit mappi
   }
 });
 
+test("source reads and exports use the current source-backed dependency namespace on a warm index", async (t) => {
+  for (const [kind, storedMapping, mapping] of [
+    ["dependency", "mojang", undefined],
+    ["coordinate", "obfuscated", "mojang"]
+  ] as const) {
+    await t.test(kind, async () => {
+      const fixtureRoot = mkdtempSync(join(root, "dependency-source-namespace-"));
+      const config = buildTestConfig(fixtureRoot);
+      const group = "com.example";
+      const name = "source-library";
+      const version = "2.0.0";
+      const coordinate = `${group}:${name}:${version}`;
+      const className = "com.example.Widget";
+      const filePath = "com/example/Widget.java";
+      const lines = ["package com.example;", "public class Widget {", "  int value;", "}"];
+      await createJar(join(config.localM2Path, "com", "example", name, version, `${name}-${version}-sources.jar`), {
+        [filePath]: lines.join("\n")
+      });
+      writeFileSync(join(fixtureRoot, "build.gradle"), `dependencies {\n    implementation "${coordinate}"\n}\n`);
+
+      const service = new SourceService(config);
+      const seeded = await service.resolveArtifact({ target: { kind: "coordinate", value: coordinate }, mapping: storedMapping });
+      const { artifactId } = seeded;
+      assert.equal(seeded.mappingApplied, storedMapping);
+      const storedProvenance = service.getArtifact(artifactId).provenance;
+      const lookups: string[][] = [];
+      (service as unknown as { mappingService: unknown }).mappingService = {
+        async findMapping(input: { name: string; sourceMapping: string; targetMapping: string }) {
+          lookups.push([input.name, input.sourceMapping, input.targetMapping]);
+          return input.name === "com.example.Query" ? exactClassMapping(className) : { resolved: false };
+        }
+      };
+
+      const target = kind === "dependency"
+        ? { kind, group, name, projectPath: fixtureRoot }
+        : { kind, coordinate };
+      const input = { target, classes: [className], ...defined({ mapping }) };
+      const currentMapping = mapping ?? "obfuscated";
+      const read = await injected("source-read", { ...input, mode: "snippet", maxLines: 2, withProvenance: true }, service);
+      const [item] = read.result!.items!;
+      assert.equal(item!.status, "ok");
+      assert.equal(read.meta.warnings?.some((warning) => warning.code === "namespace_fallback") ?? false, false);
+      assert.deepEqual(read.result!.artifact, { artifactId, version, mappingApplied: currentMapping });
+      assert.equal(item!.artifactId, undefined);
+      assert.equal(item!.mappingApplied, undefined);
+      assert.equal(item!.sourceText, lines.slice(0, 2).join("\n"));
+      assert.ok(item!.provenance.transformChain.includes(
+        currentMapping === "mojang" ? "mapping:mojang-source-backed" : "mapping:obfuscated-pass-through"
+      ));
+
+      const byId = { kind: "artifact", artifactId };
+      const next = read.meta.nextActions!.find((action) => action.tool === "source-read")!;
+      assert.deepEqual(next.params.target, byId);
+      assert.equal(next.params.mapping, undefined);
+      const continued = await injected("source-read", next.params, service);
+      assert.equal(continued.result!.artifact.artifactId, artifactId);
+      assert.equal(continued.meta.warnings?.some((warning) => warning.code === "namespace_fallback") ?? false, false);
+      assert.equal(continued.result!.items![0]!.sourceText, lines.slice(2).join("\n"));
+
+      const outputDir = join(fixtureRoot, "export");
+      const exported = await injected("source-export", { ...input, outputDir }, service);
+      assert.deepEqual(exported.result!.artifact, read.result!.artifact);
+      assert.equal(exported.meta.warnings?.some((warning) => warning.code === "namespace_fallback") ?? false, false);
+      assert.equal(exported.result!.items![0]!.mappingApplied, undefined);
+      const outputPath = join(outputDir, filePath);
+      assert.equal(exported.result!.items![0]!.path, outputPath);
+      assert.equal(readFileSync(outputPath, "utf8"), lines.join("\n"));
+      assert.deepEqual(lookups, []);
+
+      const translated = await injected("source-read", {
+        ...input, classes: ["com.example.Query"], mode: "full"
+      }, service);
+      assert.equal(translated.result!.artifact.artifactId, artifactId);
+      assert.equal(translated.result!.items![0]!.status, "ok");
+      assert.equal(translated.result!.items![0]!.mappingApplied, storedMapping);
+      assert.equal(translated.result!.items![0]!.sourceText, lines.join("\n"));
+
+      const explicit = await injected("source-read", {
+        target: byId, classes: ["com.example.Query"], mapping: currentMapping, mode: "full"
+      }, service);
+      assert.equal(explicit.result!.artifact.mappingApplied, storedMapping);
+      assert.equal(explicit.result!.items![0]!.sourceText, lines.join("\n"));
+      assert.deepEqual(lookups, [
+        ["com.example.Query", currentMapping, storedMapping],
+        ["com.example.Query", currentMapping, storedMapping]
+      ]);
+      assert.equal(service.getArtifact(artifactId).mappingApplied, storedMapping);
+      assert.deepEqual(service.getArtifact(artifactId).provenance, storedProvenance);
+    });
+  }
+});
+
 test("source-export follows the translated class's source filename while default reads keep their output shape", async () => {
   const fixtureRoot = mkdtempSync(join(root, "export-mapped-name-"));
   const service = new SourceService(buildTestConfig(fixtureRoot));

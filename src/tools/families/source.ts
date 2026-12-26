@@ -9,10 +9,10 @@ import { dependencyTargetsDisabled } from "../../config.js";
 import { problemClassification } from "../../error-mapping.js";
 import { createError, ERROR_CODES, isAppError } from "../../errors.js";
 import { normalizePathForHost } from "../../path-converter.js";
-import { inferVersionFromContext, isDependencyLikeArtifact } from "../../source/artifact-resolver.js";
+import { coordinateNamesMinecraftRuntime, inferVersionFromContext, isDependencyLikeArtifact } from "../../source/artifact-resolver.js";
 import { isQualifiedNonVanillaClassName, type FindClassRequest } from "../../source/class-source.js";
 import { regexLikeMemberAlternatives } from "../../source/member-pattern.js";
-import type { FindClassOutput, GetClassMembersOutput, GetClassSourceOutput, SourceMode } from "../../source-service.js";
+import type { FindClassOutput, GetClassMembersOutput, GetClassSourceOptions, GetClassSourceOutput, SourceMode } from "../../source-service.js";
 import type { SourceMapping } from "../../types.js";
 import { resolveCatalogTarget, withMappingApplied, type CatalogTarget, type ResolvedCatalogTarget } from "../artifact-target.js";
 import { defined, failedItem as failedWorkItem, FollowUps, itemCounts, type FailedItem as FailedWorkItem } from "../items.js";
@@ -189,6 +189,18 @@ function itemContext(
 /** The request options the class services take from the target beside the artifact. */
 function targetContext(target: CatalogTarget) {
   return defined({ projectPath: target.projectPath, scope: target.scope });
+}
+
+/** A newly resolved library's sources JAR can use the current call's label on the same index. */
+function dependencySourceOptions({ target, resolved }: ResolvedCatalogTarget): GetClassSourceOptions {
+  if (
+    (target.kind === "dependency" || target.kind === "coordinate") &&
+    resolved?.coordinate && !coordinateNamesMinecraftRuntime(resolved.coordinate) &&
+    resolved.artifactContents.sourceKind === "source-jar"
+  ) {
+    return { resolvedDependencySource: resolved };
+  }
+  return {};
 }
 
 /** Recovery must not turn a source call that declined decompilation into one that permits it. */
@@ -501,6 +513,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
     const shared = await resolveSourceTarget(call, target, input);
     const resolvedTarget = shared.target;
     const mapping = input.mapping ?? shared.artifact.mappingApplied;
+    const sourceOptions = dependencySourceOptions(shared);
     const warnings: Array<string | CatalogWarning> = [...shared.warnings];
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
@@ -525,7 +538,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
                 maxChars
               }),
               ...targetContext(resolvedTarget)
-            })
+            }, sourceOptions)
           };
         } catch (caught) {
           const retry = {
@@ -586,7 +599,7 @@ export const sourceReadSpec: CatalogToolSpec<SourceReadInput> = {
             mode: output.mode,
             startLine: output.nextStartLine,
             ...defined({
-              mapping,
+              mapping: output.usedResolvedDependencySource ? undefined : mapping,
               allowDecompile: input.allowDecompile,
               endLine: input.endLine,
               maxLines: appliedMaxLines(input, mode),
@@ -714,6 +727,7 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
     const outputDir = resolvePath(normalizePathForHost(input.outputDir, undefined, "outputDir"));
     const shared = await resolveSourceTarget(call, target, input);
     const mapping = input.mapping ?? shared.artifact.mappingApplied;
+    const sourceOptions = dependencySourceOptions(shared);
     const warnings: Array<string | CatalogWarning> = [...shared.warnings];
     const followUps = new FollowUps(call.tool);
     const truncation: CatalogTruncation[] = [];
@@ -738,7 +752,7 @@ export const sourceExportSpec: CatalogToolSpec<SourceExportInput> = {
               ...defined({ mapping, allowDecompile: input.allowDecompile }),
               ...targetContext(shared.target)
             },
-            { includeSourceFilePath: true }
+            { ...sourceOptions, includeSourceFilePath: true }
           );
           path = exportPathFor(outputDir, className, output.sourceFilePath);
         } catch (caught) {

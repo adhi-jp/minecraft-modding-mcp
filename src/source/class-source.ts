@@ -1454,6 +1454,23 @@ export async function getClassSource(
     minecraftVersion
   } = await resolveClassArtifactContext(svc, input, warnings, "source");
 
+  const currentSource = options.resolvedDependencySource;
+  // Library sources are indexed as written. A cache hit can keep an earlier label for the same bytes.
+  const resolvedSource = currentSource?.artifactId === artifactId &&
+    currentSource.mappingApplied === requestedMapping && currentSource.mappingApplied !== mappingApplied &&
+    sourceJarPath && !isDecompiled && artifactResolver.isDependencyLikeArtifact({ provenance, coordinate })
+    ? currentSource : undefined;
+  const lookupClassName = (targetMapping: SourceMapping) => resolveArtifactClassNameForLookup(svc, {
+    className,
+    version,
+    minecraftVersion,
+    sourceMapping: requestedMapping,
+    targetMapping,
+    sourcePriority: input.sourcePriority,
+    gradleUserHome: input.gradleUserHome,
+    warnings,
+    context: "source lookup"
+  });
   let activeArtifactId = artifactId;
   let activeOrigin = origin;
   let activeIsDecompiled = isDecompiled;
@@ -1601,30 +1618,18 @@ export async function getClassSource(
     return true;
   };
 
-  let activeLookupClassName = await resolveArtifactClassNameForLookup(svc, {
-    className,
-    version,
-    minecraftVersion,
-    sourceMapping: requestedMapping,
-    targetMapping: activeMappingApplied,
-    sourcePriority: input.sourcePriority,
-    gradleUserHome: input.gradleUserHome,
-    warnings,
-    context: "source lookup"
-  });
-  let { filePath: matchedPath, row } = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
+  const directSource = resolvedSource && resolveReadableClassFile(svc, artifactId, className);
+  const usedResolvedDependencySource = resolvedSource !== undefined && directSource?.row !== undefined;
+  let activeLookupClassName = usedResolvedDependencySource ? className : await lookupClassName(activeMappingApplied);
+  let { filePath: matchedPath, row } = directSource && activeLookupClassName === className
+    ? directSource
+    : resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
+  if (usedResolvedDependencySource) {
+    activeMappingApplied = resolvedSource.mappingApplied;
+    activeProvenance = resolvedSource.provenance;
+  }
   if (!row && !activeQualityFlags.includes("shell-jar") && await tryBinaryFallback()) {
-    activeLookupClassName = await resolveArtifactClassNameForLookup(svc, {
-      className,
-      version,
-      minecraftVersion,
-      sourceMapping: requestedMapping,
-      targetMapping: activeMappingApplied,
-      sourcePriority: input.sourcePriority,
-      gradleUserHome: input.gradleUserHome,
-      warnings,
-      context: "source lookup"
-    });
+    activeLookupClassName = await lookupClassName(activeMappingApplied);
     const fallback = resolveReadableClassFile(svc, activeArtifactId, activeLookupClassName);
     row = fallback.filePath === undefined && matchedPath !== undefined
       ? svc.filesRepo.getFileContent(activeArtifactId, matchedPath)
@@ -1783,6 +1788,7 @@ export async function getClassSource(
     mode,
     sourceText,
     ...(options.includeSourceFilePath ? { sourceFilePath: filePath } : {}),
+    ...(usedResolvedDependencySource ? { usedResolvedDependencySource: true } : {}),
     totalLines,
     ...(mode !== "metadata" ? { returnedRange: { start: returnedStart, end: returnedEnd } } : {}),
     truncated,
