@@ -206,3 +206,43 @@ test("a class lookup that misses a deobfuscated name in obfuscated names advises
   );
   assert.match(warning.message, /with symbol-map\.$/);
 });
+
+test("a resource search suggests listing jar paths only when the artifact has a backing jar", async () => {
+  const artifactId = "art-with-resource-jar";
+  const binaryJarPath = join(root, "resource-search.jar");
+  await createJar(binaryJarPath, { "data/minecraft/recipe/probe.json": "{}" });
+  const { sourceService } = await import("../../src/index.ts");
+  seedIndexedArtifact(sourceService, {
+    artifactId,
+    origin: "local-jar",
+    requestedMapping: "obfuscated",
+    mappingApplied: "obfuscated",
+    qualityFlags: [],
+    binaryJarPath,
+    files: [{ filePath: "com/example/Probe.java", content: "package com.example;\npublic class Probe {}\n" }],
+    symbols: []
+  });
+
+  const scope = { intent: "path", query: "brewing", fileGlob: "data/minecraft/recipe/**" };
+  const request = (id: string) => ({ target: { kind: "artifact", artifactId: id }, ...scope });
+  const warningOf = (envelope: Envelope) => {
+    assert.equal(envelope.result?.status, "not_found");
+    const warning = envelope.meta.warnings?.find((entry: { code: string }) => entry.code === "resource_not_indexed");
+    assert.ok(warning);
+    return warning.message;
+  };
+
+  const legacy = await eightXText("search-class-source", { artifactId, ...scope });
+  assert.match(legacy, /served by exact path with get-artifact-file \(read-through delivery\)/);
+  assert.doesNotMatch(legacy, /file-list/);
+
+  const withJar = await catalogReply("source-search", request(artifactId), 'entries: "jar"');
+  const warning = warningOf(withJar);
+  assert.match(warning, /file-list with entries: "jar" and an optional prefix/);
+  assert.match(warning, /file-read/);
+
+  const withoutJar = await catalogReply(
+    "source-search", request("art-without-binary"), "non-Java resources are not indexed."
+  );
+  assert.doesNotMatch(warningOf(withoutJar), /file-list|file-read|entries:|prefix/);
+});

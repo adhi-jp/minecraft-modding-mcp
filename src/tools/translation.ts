@@ -481,6 +481,15 @@ export const SERVICE_SENTENCE_REWRITES: ReadonlyArray<ServiceSentenceRewrite> = 
     service: "using name and an explicit version from one of these name:version pairs:",
     catalog: "using name and an explicit dependencyVersion from one of these name:version pairs:"
   },
+  {
+    // A resource glob miss in src/source/search.ts adds this note only when the artifact has a backing jar.
+    id: "search-resource-jar-path",
+    service:
+      "Text entries of the backing jar, such as files under assets/ or data/, are served by exact path with get-artifact-file (read-through delivery).",
+    catalog:
+      'On the returned artifact, call file-list with entries: "jar" and an optional prefix to find the exact path. ' +
+      "Read the text file at that path with file-read."
+  },
   // Source search with a query namespace other than the artifact's
   // (src/source/search.ts). The service names its `queryNamespace` input,
   // which is `mapping` in the catalog.

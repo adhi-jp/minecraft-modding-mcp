@@ -260,7 +260,7 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 
 `dependency` または `coordinate` ターゲットでライブラリのソース JAR を読むとき、`source-read` と `source-export` は JAR に記載されたクラス名を使います。以前の呼び出しで異なる `mapping` を指定して索引を作成した場合も同じです。
 
-バイナリ JAR 内の `fabric.mod.json` などを直接読むには、`file-read` に `jar` ターゲットを指定します。後で Java ソースを読むときも同じアーティファクト ID を使えます。
+バイナリ JAR 内の `fabric.mod.json` などを直接読むには、`file-read` に `jar` ターゲットを指定します。後で Java ソースを読むときも同じアーティファクト ID を使えます。アーティファクトに対応する JAR がある場合、`source-search` の `resource_not_indexed` 警告は、`file-list` の `entries: "jar"` と任意の `prefix` で `file-read` に渡す正確なパスを探すよう案内します。
 
 `source-search` は指定範囲内の索引候補をすべて調べてから、各ページに載せる結果を選びます。よく出る語を検索するときは、`packagePrefix` や `fileGlob` で対象ファイルを絞ると、ページごとの処理を減らせます。走査がバイト数の上限に達すると `status: "partial"` を返します。該当箇所を読むとき、`file-read` は UTF-8 の文字の境界で本文を区切り、`source-read` は最後まで読めた行の次から続きを返します。
 

@@ -11,6 +11,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 - Reads of bundled `skill://` files now keep serving the contents loaded at startup. Previously, replacing or removing a skill file while the server was running could make `resources/read` fail with `-32603`. Restart the server to pick up updated skill files.
 - `source-read` and `source-export` use the current call's namespace when reading a library's sources JAR through a `dependency` or `coordinate` target. Previously an earlier read with a different `mapping` could cause a spurious `namespace_fallback` warning and make the class and artifact report different namespaces. Use the class names as they appear in the sources JAR.
+- The `source-search` warning for an unindexed resource now points to `file-list` to find the exact path in the backing JAR and `file-read` to open it.
 
 ## [9.1.0] - 2026-12-26
 
