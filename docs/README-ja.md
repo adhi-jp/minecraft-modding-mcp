@@ -26,7 +26,7 @@ stdio で動作し、Claude Desktop、Claude Code、VS Code、Codex CLI、Gemini
 - **プロジェクト検証**: Mixin ソース、`.accesswidener` ファイル、Forge / NeoForge の Access Transformer ファイルを対象バージョンに対して検証
 - **NBT、レジストリ、キャッシュ、診断**: NBT ペイロードのパッチ適用、生成済みレジストリデータの確認、キャッシュや実行時状態の管理
 - **MCP リソース**: バージョン、クラスソース、アーティファクトメタデータ、マッピングを URI ベースのリソースとして公開
-- **エージェントスキル**: パッケージに同梱した 2 つのスキルを MCP Skills 拡張で提供(`minecraft-mod-development` はカタログツールを使った Fabric / NeoForge / Architectury Mod の開発・デバッグ・移植・調査、`minecraft-nbt-editing` は NBT のデコード・編集・再エンコード)。インストールしたサーバーのバージョンと常に一致します
+- **エージェントスキル** — パッケージに同梱した 2 つのスキルを MCP Skills 拡張で提供します。`minecraft-mod-development` はカタログツールを使った Fabric / NeoForge / Architectury Mod の開発・デバッグ・移植・調査、`minecraft-nbt-editing` は NBT のデコード・編集・再エンコードに使えます。同梱スキルのファイルを更新した場合は、サーバーの再起動時に反映されます。
 
 ## クイックスタート
 

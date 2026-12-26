@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 
-import type { SkillCatalog, SkillWarning } from "@modelcontextprotocol/server/ext/skills";
-import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
+import { SkillsExtension, type SkillCatalog, type SkillWarning } from "@modelcontextprotocol/server/ext/skills";
+import { nodeSkillFiles } from "@modelcontextprotocol/server/ext/skills/node";
 
 import { SKILLS_CACHE_HINT } from "./cache-policy.js";
 import { log } from "./logger.js";
@@ -42,7 +42,24 @@ export async function loadBundledSkills(root: string = BUNDLED_SKILLS_DIR): Prom
     log("warn", "skills.warning", warningDetails(warning));
   };
   try {
-    const catalog = await loadSkills(root, { strict: false, cacheHint: SKILLS_CACHE_HINT, onWarning });
+    const files = nodeSkillFiles(root);
+    const startupBytes = new Map<string, Uint8Array>();
+    // Serve the bytes the SDK used to build the manifest for this worker's lifetime.
+    // Bundled catalogs do not support reload(); a new worker loads a new catalog.
+    const catalog = await SkillsExtension.load(
+      {
+        list: files.list,
+        async read(path) {
+          const cached = startupBytes.get(path);
+          if (cached !== undefined) return cached;
+          if (!loading) throw new Error(`Skill file was not captured at startup: ${path}`);
+          const bytes = await files.read(path);
+          startupBytes.set(path, bytes);
+          return bytes;
+        }
+      },
+      { strict: false, cacheHint: SKILLS_CACHE_HINT, onWarning }
+    );
     loading = false;
     if (catalog.entries.length === 0) {
       log("warn", "skills.unavailable", {

@@ -26,7 +26,7 @@ It runs over stdio and works with Claude Desktop, Claude Code, VS Code, Codex CL
 - **Project validation**: validate Mixin source, `.accesswidener` files, and Forge/NeoForge Access Transformer files against the target version
 - **NBT, registry, cache, and diagnostics**: patch NBT payloads, inspect generated registry data, and manage cache/runtime state
 - **MCP resources**: expose versions, class source, artifact metadata, and mappings through URI-based resources
-- **Agent skills**: two skills ship inside the package and are served over the MCP Skills extension (`minecraft-mod-development` for building, debugging, porting, and inspecting Fabric, NeoForge, and Architectury mods with the catalog tools; `minecraft-nbt-editing` for decoding, editing, and re-encoding NBT), so they always match the installed server version
+- **Agent skills** — the MCP Skills extension serves two bundled skills. Use `minecraft-mod-development` to build, debug, port, and inspect Fabric, NeoForge, and Architectury mods with the catalog tools, and `minecraft-nbt-editing` to decode, edit, and re-encode NBT. Restart the server to pick up changes to the bundled skill files.
 
 ## Protocol Support
 

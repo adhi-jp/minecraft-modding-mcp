@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- Reads of bundled `skill://` files now keep serving the contents loaded at startup. Previously, replacing or removing a skill file while the server was running could make `resources/read` fail with `-32603`. Restart the server to pick up updated skill files.
+
 ## [9.1.0] - 2026-12-26
 
 ### Added

@@ -280,40 +280,51 @@ test("the bundled loader includes the rejection reason when no skill can be serv
   assert.match(rejected.message, /\brejected-skill\b/);
 });
 
-test("reading a bundled skill file changed after load warns with the file path and reload advice", async (t) => {
+test("bundled skill reads use the files from their own catalog load", async (t) => {
   const { loadBundledSkills } = await import("../../src/skills.ts");
   const file = "valid-skill/SKILL.md";
   const uri = `skill://${file}`;
+  const reference = "valid-skill/references/guide.md";
+  const referenceUri = `skill://${reference}`;
   const markdown = skillMd("valid-skill", "Original body.");
-  const dir = fixture({ [file]: markdown });
-  const catalog = await loadBundledSkills(dir);
-  assert.ok(catalog);
+  const updatedMarkdown = skillMd("valid-skill", "Modified body.");
+  assert.equal(Buffer.byteLength(markdown), Buffer.byteLength(updatedMarkdown));
+  const guide = "# Original guide\n";
+  const dir = fixture({ [file]: markdown, [reference]: guide });
 
-  const identity = { name: "bundled-skills-test", version: "0.0.0" };
-  const server = new McpServer(identity);
-  const client = new Client(identity);
-  const [clientEnd, serverEnd] = InMemoryTransport.createLinkedPair();
-  t.after(() => server.close());
-  t.after(() => client.close());
-  catalog.attach(server);
-  await server.connect(serverEnd);
-  await client.connect(clientEnd);
-  const { contents: [original] } = await client.readResource({ uri });
-  assert.ok(original && "text" in original);
-  assert.equal(original.text, markdown);
+  async function connect(catalog: SkillCatalog | undefined): Promise<Client> {
+    assert.ok(catalog);
+    const identity = { name: "bundled-skills-test", version: "0.0.0" };
+    const server = new McpServer(identity);
+    const client = new Client(identity);
+    const [clientEnd, serverEnd] = InMemoryTransport.createLinkedPair();
+    t.after(() => server.close());
+    t.after(() => client.close());
+    catalog.attach(server);
+    await server.connect(serverEnd);
+    await client.connect(clientEnd);
+    return client;
+  }
 
-  writeFileSync(join(dir, file), skillMd("valid-skill", "Modified body."));
+  const client = await connect(await loadBundledSkills(dir));
+  writeFileSync(join(dir, file), updatedMarkdown);
+  rmSync(join(dir, reference));
+  const freshClient = await connect(await loadBundledSkills(dir));
   const events = await skillLogEvents(t, async () => {
-    await assert.rejects(client.readResource({ uri }), { code: ProtocolErrorCode.InternalError });
-  });
+    const { contents: [original] } = await client.readResource({ uri });
+    assert.ok(original && "text" in original);
+    assert.equal(original.text, markdown);
 
-  assert.equal(events.length, 1);
-  const [warning] = events;
-  assert.equal(warning!.event, "skills.warning");
-  assert.equal(warning!.level, "warn");
-  assert.equal(warning!.path, file);
-  assert.match(String(warning!.message), /\bchanged\b/i);
-  assert.match(String(warning!.message), /\breload\b/i);
+    const { contents: [originalGuide] } = await client.readResource({ uri: referenceUri });
+    assert.ok(originalGuide && "text" in originalGuide);
+    assert.equal(originalGuide.text, guide);
+  });
+  assert.deepEqual(events, []);
+
+  const { contents: [updated] } = await freshClient.readResource({ uri });
+  assert.ok(updated && "text" in updated);
+  assert.equal(updated.text, updatedMarkdown);
+  await assert.rejects(freshClient.readResource({ uri: referenceUri }), { code: ProtocolErrorCode.InvalidParams });
 });
 
 type Frame = { id?: unknown; result?: Record<string, unknown>; error?: { code?: number } };
