@@ -354,6 +354,56 @@ test("resolveSourceTarget(targetKind=coordinate) reuses the cached binary jar in
   );
 });
 
+test("Mojang's repository is asked first for the libraries only it publishes, and for nothing else", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "resolver-mojang-libraries-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fixture = join(root, "fixture-sources.jar");
+  await createJar(fixture, { "com/example/Library.java": "package com.example;\npublic interface Library {}\n" });
+  const bytes = await readFile(fixture);
+  const mojang = "https://libraries.minecraft.net";
+  const other = "https://repo.example.test";
+  let holder = mojang;
+  let published = "-sources.jar";
+  let asked: string[] = [];
+  const fetchStub = (async (input: string | URL | Request) => {
+    const url = input instanceof Request ? input.url : String(input);
+    asked.push(url);
+    return url.startsWith(`${holder}/`) && url.endsWith(published)
+      ? new Response(bytes, { status: 200 })
+      : new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const hostsAskedFor = async (value: string, minecraftLibraryRepo: string | undefined) => {
+    asked = [];
+    await resolveSourceTarget(
+      { kind: "coordinate", value },
+      { allowDecompile: true },
+      buildTestConfig(root, { sourceRepos: [other], minecraftLibraryRepo })
+    ).catch((error: unknown) => assert.ok(isAppError(error) && error.code === ERROR_CODES.SOURCE_NOT_FOUND, String(error)));
+    return [...new Set(asked.map((url) => new URL(url).origin))];
+  };
+
+  await withGradleUserHome(join(root, "gradle-home"), () => withGlobalFetch(fetchStub, async () => {
+    assert.deepEqual(await hostsAskedFor("com.mojang:brigadier:1.3.10", mojang), [mojang]);
+    assert.deepEqual(await hostsAskedFor("org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0", mojang), [mojang]);
+    for (const unrelated of [
+      "com.example:private-mod:1.0-mojang",
+      "org.lwjgl:lwjgl:3.3.3:natives-mojang",
+      "com.mojang.example:mod:1.0"
+    ]) {
+      assert.deepEqual(await hostsAskedFor(unrelated, mojang), [other], unrelated);
+    }
+    assert.deepEqual(await hostsAskedFor("com.mojang:authlib:13.0.85", undefined), [other]);
+
+    published = "/patchy-2.2.10.jar";
+    await hostsAskedFor("com.mojang:patchy:2.2.10", mojang);
+    assert.equal(asked.at(-1), `${mojang}/com/mojang/patchy/2.2.10/patchy-2.2.10.jar`, "the binary is read from there too");
+
+    holder = other;
+    published = "-sources.jar";
+    assert.deepEqual(await hostsAskedFor("com.mojang:logging:1.7.12", mojang), [mojang, other]);
+  }));
+});
+
 test("resolveSourceTarget(targetKind=coordinate) reuses the cached source jar instead of downloading it again", async () => {
   const root = await mkdtemp(join(tmpdir(), "resolver-coordinate-source-cache-"));
   const sourcesFixture = join(root, "remote-sources.jar");

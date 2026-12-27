@@ -170,6 +170,8 @@ export interface Config {
   cacheDir: string;
   sqlitePath: string;
   sourceRepos: string[];
+  /** Asked first, and only for the libraries Mojang alone publishes; unset when the caller chose `sourceRepos`. */
+  minecraftLibraryRepo?: string;
   localM2Path: string;
   vineflowerJarPath: string | undefined;
   indexedSearchEnabled: boolean;

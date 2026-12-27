@@ -121,6 +121,21 @@ export function isMutableMavenCoordinate(coordinate: string): boolean {
   return /-SNAPSHOT$/i.test(parseCoordinate(coordinate).version);
 }
 
+/** Third-party groups with builds that Mojang publishes itself, marked `-mojang` in the version. */
+const GROUPS_WITH_MOJANG_BUILDS = new Set(["at.yawk.lz4", "net.java.dev.jna", "org.lwjgl"]);
+
+/**
+ * Whether the coordinate names a library that only Mojang publishes. Decided
+ * from the coordinate alone, so that no other coordinate has to be sent to
+ * Mojang to find out. The version mark is not enough by itself, because a
+ * private mod can carry it too. Some libraries used only up to Minecraft
+ * 1.16.5 are not recognized.
+ */
+export function isMojangPublishedLibrary(coordinate: string): boolean {
+  const { groupId, version } = parseCoordinate(coordinate);
+  return groupId === "com.mojang" || (GROUPS_WITH_MOJANG_BUILDS.has(groupId) && version.includes("-mojang"));
+}
+
 /**
  * The one group-to-path conversion. Exported so no caller writes its own.
  *

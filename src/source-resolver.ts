@@ -17,6 +17,7 @@ import {
   buildRemoteSourceUrls,
   groupToPath,
   hasExistingJar,
+  isMojangPublishedLibrary,
   isMutableMavenCoordinate,
   parseCoordinate,
   normalizedCoordinateValue,
@@ -797,7 +798,6 @@ export async function resolveSourceTarget(
   options: ResolveSourceTargetOptions,
   explicitConfig: Config
 ): Promise<ResolvedSourceArtifact> {
-  const repos = options.preferredRepos?.length ? options.preferredRepos : explicitConfig.sourceRepos;
   let sawRemoteRepoFailure = false;
   let keptRepoFailure: RepoAttemptFailure | undefined;
 
@@ -959,6 +959,11 @@ export async function resolveSourceTarget(
   }
 
   const coordinate = normalizedCoordinateValue(input.value);
+  const configuredRepos =
+    explicitConfig.minecraftLibraryRepo !== undefined && isMojangPublishedLibrary(coordinate)
+      ? [explicitConfig.minecraftLibraryRepo, ...explicitConfig.sourceRepos]
+      : explicitConfig.sourceRepos;
+  const repos = options.preferredRepos?.length ? options.preferredRepos : configuredRepos;
   // Maven republishes -SNAPSHOT coordinates under the same name, so their cached
   // downloads have to be confirmed with the repository; every other version is
   // immutable and is served straight from the download cache. Decided once so

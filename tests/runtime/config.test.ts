@@ -49,6 +49,7 @@ test("loadConfig applies defaults for missing environment variables", async () =
     assert.equal(config.sqlitePath, expectedSqlitePath);
     assert.equal(config.localM2Path, resolve(homedir(), ".m2/repository"));
     assert.deepEqual(config.sourceRepos, DEFAULTS.sourceRepos);
+    assert.equal(config.minecraftLibraryRepo, DEFAULTS.minecraftLibraryRepo);
     assert.equal(config.maxContentBytes, DEFAULTS.maxContentBytes);
     assert.equal(config.maxSearchHits, DEFAULTS.maxSearchHits);
     assert.equal(config.maxArtifacts, DEFAULTS.maxArtifacts);
@@ -217,6 +218,7 @@ test("loadConfig validates source repo urls", async () => {
       "https://repo1.maven.org/maven2",
       "http://repo.example.net"
     ]);
+    assert.equal(config.minecraftLibraryRepo, undefined, "only the caller's repositories are asked");
   });
 });
 
@@ -226,6 +228,7 @@ test("loadConfig falls back to default repos when none are valid", async () => {
   }, () => {
     const config = loadConfig();
     assert.deepEqual(config.sourceRepos, DEFAULTS.sourceRepos);
+    assert.equal(config.minecraftLibraryRepo, DEFAULTS.minecraftLibraryRepo);
   });
 });
 

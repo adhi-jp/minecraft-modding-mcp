@@ -17,6 +17,7 @@ const DEFAULTS = {
     "https://maven.minecraftforge.net",
     "https://maven.neoforged.net/releases"
   ],
+  minecraftLibraryRepo: "https://libraries.minecraft.net",
   localM2Path: "~/.m2/repository",
   indexedSearchEnabled: true,
   mappingSourcePriority: "loom-first",
@@ -111,6 +112,7 @@ function parseNumber(
   return parsed;
 }
 
+/** The valid entries of the caller's list; empty when there is none and the defaults apply. */
 function parseRepos(envValue: string | undefined): string[] {
   const validated: string[] = [];
   (envValue ?? "").split(",").forEach((value, index) => {
@@ -130,7 +132,7 @@ function parseRepos(envValue: string | undefined): string[] {
     });
   });
 
-  return validated.length > 0 ? validated : [...DEFAULTS.sourceRepos];
+  return validated;
 }
 
 function parseBoolean(envValue: string | undefined, fallback: boolean): boolean {
@@ -218,7 +220,7 @@ export function loadConfig(): ServerConfig {
   const cacheDir = parseRequiredPath(process.env.MCP_CACHE_DIR, DEFAULTS.cacheDir, "MCP_CACHE_DIR");
   const localM2Path = parseRequiredPath(process.env.MCP_LOCAL_M2, DEFAULTS.localM2Path, "MCP_LOCAL_M2");
 
-  const sourceRepos = parseRepos(process.env.MCP_SOURCE_REPOS);
+  const customRepos = parseRepos(process.env.MCP_SOURCE_REPOS);
 
   return {
     cacheDir,
@@ -227,7 +229,9 @@ export function loadConfig(): ServerConfig {
       buildArtifactsDirectory(cacheDir),
       "MCP_SQLITE_PATH"
     ),
-    sourceRepos,
+    ...(customRepos.length > 0
+      ? { sourceRepos: customRepos }
+      : { sourceRepos: [...DEFAULTS.sourceRepos], minecraftLibraryRepo: DEFAULTS.minecraftLibraryRepo }),
     localM2Path,
     vineflowerJarPath: parseVineflowerPath(process.env.MCP_VINEFLOWER_JAR_PATH),
     indexedSearchEnabled: parseBoolean(
