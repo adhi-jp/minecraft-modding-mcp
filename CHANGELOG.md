@@ -13,6 +13,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - `source-read` and `source-export` use the current call's namespace when reading a library's sources JAR through a `dependency` or `coordinate` target. Previously an earlier read with a different `mapping` could cause a spurious `namespace_fallback` warning and make the class and artifact report different namespaces. Use the class names as they appear in the sources JAR.
 - The `source-search` warning for an unindexed resource now points to `file-list` to find the exact path in the backing JAR and `file-read` to open it.
 - `class-find`, `source-read` and `source-export` now resolve qualified names of nested types when a list of type parameters or implemented interfaces wraps onto another line in the same file. Previously, the index could mistake names on that line for fields and hide nested types from lookups. Cached artifacts are re-indexed once on the next call that resolves them from their original target or when you run `artifact-index` or its deprecated alias `index-artifact`. Symbol searches by `artifactId` can return stale rows until then.
+- Nested classes in a file that declares a record with a component of the same name, such as `record a(String a)`, can be found and read. Previously `source-read` and `class-find` returned `not_found` for every nested class of such a file, and `source-search` left out their qualified names. This mainly affected artifacts before 26.1 in obfuscated names.
 
 ## [9.1.0] - 2026-12-26
 

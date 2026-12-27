@@ -57,6 +57,17 @@ test("record components belong to their record", () => {
   assert.equal(names.sum, "a.b.Outer$Pair");
 });
 
+test("a record component with its record's name leaves every declaration named", () => {
+  const content = "package a.b;\npublic class Outer {\n  record a(String a, long b) {}\n  class c {}\n}\n";
+  assert.deepEqual(namesOf(content), [
+    ["Outer", "a.b.Outer"],
+    ["a", "a.b.Outer$a"],
+    ["a", "a.b.Outer$a"],
+    ["b", "a.b.Outer$a"],
+    ["c", "a.b.Outer$c"]
+  ]);
+});
+
 test("types and members inside method bodies, anonymous classes and enum constant bodies stay unnamed", () => {
   const content = [
     "package a.b;",

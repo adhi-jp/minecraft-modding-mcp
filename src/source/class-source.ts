@@ -926,7 +926,7 @@ export function declarationClassNames(
         : identifierColumn(text, symbol.symbolName, column);
       if (at < 0) return unnamed;
       follow(text, column, at);
-      column = at;
+      column = at + symbol.symbolName.length;
       if (pendingType && pendingType.frameDepth === frames.length && parenDepth <= pendingType.parenDepth) {
         return unnamed;
       }
