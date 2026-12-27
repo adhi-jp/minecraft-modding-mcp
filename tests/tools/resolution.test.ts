@@ -82,7 +82,11 @@ globalThis.fetch = (async (input: string | URL | Request) => {
     );
   }
   if (url === VERSION_JSON_URL) {
-    return new Response(JSON.stringify({ id: APPROX_VERSION, downloads: { client: { url: CLIENT_JAR_URL } } }), {
+    return new Response(JSON.stringify({
+      id: APPROX_VERSION,
+      downloads: { client: { url: CLIENT_JAR_URL } },
+      libraries: [{ name: "org.example.shipped:gfx:3.3.3" }, { name: "org.example.shipped:solo:1.0" }]
+    }), {
       status: 200,
       headers: { "content-type": "application/json" }
     });
@@ -481,6 +485,9 @@ test("the Fabric API retry opens the declared version even when the project prop
   const [retry] = envelope.meta.nextActions!;
   assert.deepEqual(retry.params, { target: { kind: "dependency", group, name, dependencyVersion: version } });
   assert.equal((await catalog(retry.tool, retry.params)).isError, false);
+  const finding = await catalog("class-find", { target: { ...module, projectPath }, className: "Screen" });
+  assert.equal(finding.envelope.meta.nextActions![0]!.tool, "artifact-resolve");
+  assert.deepEqual(finding.envelope.meta.nextActions![0]!.params, retry.params, "another artifact is not the failed call's target");
   const legacy = await eightX("resolve-artifact", { target: module, projectPath });
   const [first] = legacy.envelope.error!.exampleCalls;
   assert.deepEqual(first.params, { target: { kind: "dependency", group, name, version }, projectPath });
@@ -523,6 +530,15 @@ test("an uncached module points first to a runnable umbrella target for listing,
   assert.match(retry.reason!, /class-find.*source-read.*file-list.*entries: "jar"/);
   assert.match(retry.reason!, /META-INF\/jars\/.*version/);
   assert.equal((await catalog(retry.tool, retry.params)).isError, false);
+  const finding = await catalog("class-find", { target: { ...module, projectPath }, className: "Widget" });
+  assert.deepEqual(finding.envelope.meta.nextActions!.map(({ tool, params, template }) => ({ tool, params, template })), [
+    { tool: "artifact-resolve", params: retry.params, template: undefined },
+    {
+      tool: "class-find",
+      params: { target: { ...module, projectPath, dependencyVersion: "<your-version>" }, className: "Widget" },
+      template: true
+    }
+  ]);
   const listed = await catalog("file-list", { ...retry.params, entries: "jar" });
   assert.ok(listed.envelope.result?.files.includes(entry));
   const found = await catalog("class-find", { ...retry.params, className: "Widget" });
@@ -545,6 +561,68 @@ test("an uncached module points first to a runnable umbrella target for listing,
   assert.equal(legacyFind.envelope.result?.matches[0].qualifiedName, "demo.Widget");
   const legacyRead = await eightX("get-class-source", { ...first.params, className: "demo.Widget", mode: "full" });
   assert.equal(legacyRead.envelope.result?.sourceText, read.envelope.result?.items[0].sourceText);
+});
+
+test("a failed call on an ambiguous library that Minecraft ships is offered again with the shipped version", async () => {
+  const projectPath = join(root, "shipped-library-project");
+  const group = "org.example.shipped";
+  const name = "gfx";
+  const target = { kind: "dependency", group, name, projectPath };
+  mkdirSync(projectPath);
+  writeFileSync(join(projectPath, "gradle.properties"), `minecraft_version=${APPROX_VERSION}\n`);
+  for (const version of ["3.3.3", "3.4.1"]) {
+    mkdirSync(join(root, "gradle-home/caches/modules-2/files-2.1", group, name, version), { recursive: true });
+  }
+  const dir = join(root, "m2", "org", "example", "shipped", name, "3.3.3");
+  mkdirSync(dir, { recursive: true });
+  await createJar(join(dir, `${name}-3.3.3.jar`), {
+    "demo/Gfx.class": buildClassFile({ internalName: "demo/Gfx" })
+  });
+  await createJar(join(dir, `${name}-3.3.3-sources.jar`), {
+    "demo/Gfx.java": "package demo;\npublic class Gfx { java.util.List<Gfx> parts; }\n"
+  });
+
+  // The query's own angle brackets are not a placeholder.
+  for (const [tool, request] of [
+    ["class-find", { target, className: "Gfx", limit: 5 }],
+    ["source-search", { target, query: "List<Gfx>", intent: "text" }]
+  ] as const) {
+    const failed = envelopeOf(await session.callTool(tool, request)).envelope;
+    assert.equal(failed.error?.code, "ERR_DEPENDENCY_VERSION_UNRESOLVED", JSON.stringify(failed));
+    assert.ok(failed.error.detail.endsWith(` Minecraft ${APPROX_VERSION} ships ${group}:${name}:3.3.3.`), failed.error.detail);
+    const actions = failed.meta.nextActions!;
+    assert.deepEqual(actions.map((action) => ({ tool: action.tool, params: action.params, template: action.template })), [
+      { tool, params: { ...request, target: { ...target, dependencyVersion: "3.3.3" } }, template: undefined },
+      { tool, params: { ...request, target: { ...target, dependencyVersion: "<your-version>" } }, template: true }
+    ]);
+    const retried = envelopeOf(await session.callTool(actions[0]!.tool, actions[0]!.params));
+    assert.equal(retried.isError, false, retried.text);
+    assert.match(JSON.stringify(retried.envelope.result), /demo[./]Gfx/);
+  }
+});
+
+test("a library read at the only cached version warns that Minecraft ships another one", async () => {
+  const projectPath = join(root, "solo-library-project");
+  const group = "org.example.shipped";
+  const name = "solo";
+  mkdirSync(projectPath);
+  writeFileSync(join(projectPath, "gradle.properties"), `minecraft_version=${APPROX_VERSION}\n`);
+  mkdirSync(join(root, "gradle-home/caches/modules-2/files-2.1", group, name, "2.0"), { recursive: true });
+  const dir = join(root, "m2", "org", "example", "shipped", name, "2.0");
+  mkdirSync(dir, { recursive: true });
+  await createJar(join(dir, `${name}-2.0-sources.jar`), { "demo/Solo.java": "package demo;\npublic class Solo {}\n" });
+
+  const { envelope } = await catalog("class-find", {
+    target: { kind: "dependency", group, name, projectPath },
+    className: "Solo"
+  });
+  assert.equal(envelope.result?.classes[0].className, "demo.Solo", JSON.stringify(envelope));
+  assert.deepEqual(envelope.meta.warnings, [{
+    code: "dependency_version_mismatch",
+    severity: "warning",
+    message: `${group}:${name} resolved to 2.0, the only version in Gradle's module cache, but Minecraft ${APPROX_VERSION} ships 1.0. ` +
+      "To read that one, name its version explicitly in the target."
+  }]);
 });
 
 const PROJECT_VERSION_HINT_OPENING = "If you want the version this project uses, omit dependencyVersion";

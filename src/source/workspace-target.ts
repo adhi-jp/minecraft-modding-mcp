@@ -250,6 +250,33 @@ export async function synthesizeWorkspaceTarget(
   };
 }
 
+/**
+ * The version of `group:name` that the project's Minecraft version ships, when
+ * its metadata lists exactly one. It only adds advice to an error or a success,
+ * so a failed lookup (offline, unknown version) counts as no answer.
+ */
+async function findShippedLibraryVersion(
+  svc: SourceService,
+  projectPath: string,
+  group: string,
+  name: string
+): Promise<{ minecraftVersion: string; version: string } | undefined> {
+  try {
+    const minecraftVersion = await svc.workspaceMappingService.detectProjectMinecraftVersion(projectPath);
+    if (!minecraftVersion) return undefined;
+    const prefix = `${group}:${name}:`;
+    const versions = new Set(
+      (await svc.getVersionLibraries(minecraftVersion))
+        .filter((library) => library.startsWith(prefix))
+        .map((library) => library.slice(prefix.length).split(":")[0])
+    );
+    const [version] = versions;
+    return version && versions.size === 1 ? { minecraftVersion, version } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function synthesizeDependencyTarget(
   svc: SourceService,
   input: ResolveArtifactInput,
@@ -402,6 +429,7 @@ export async function synthesizeDependencyTarget(
       ? `Multiple cached versions for ${group}:${name} in the modules-2 cache (${result.candidatesSeen.join(", ")}). Neither gradle.properties nor build.gradle(.kts) identified a single version.`
       : `Could not resolve a version for dependency ${group}:${name} from gradle.properties, build.gradle(.kts), or the modules-2 cache.`;
     const { umbrella } = result;
+    const shipped = umbrella ? undefined : await findShippedLibraryVersion(svc, projectPath, group, name);
     const nextAction = umbrella
       ? `Resolve ${group}:${umbrella.name} with resolve-artifact. Its jar can bundle ${name}. ` +
         'Use the suggested target and projectPath with find-class and get-class-source. Add include: ["provenance"] to resolve-artifact to see provenance.nestedJars. ' +
@@ -412,7 +440,11 @@ export async function synthesizeDependencyTarget(
           : " If relying on the modules-2 cache, check that it contains a single release version.");
     throw createError({
       code: ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED,
-      message: umbrella ? `${message} The project specifies the umbrella ${group}:${umbrella.name}:${umbrella.version}.` : message,
+      message: umbrella
+        ? `${message} The project specifies the umbrella ${group}:${umbrella.name}:${umbrella.version}.`
+        : shipped
+          ? `${message} Minecraft ${shipped.minecraftVersion} ships ${group}:${name}:${shipped.version}.`
+          : message,
       details: {
         group,
         name,
@@ -436,6 +468,14 @@ export async function synthesizeDependencyTarget(
               },
               reason: nextAction
             }] : []),
+            ...(shipped ? [{
+              params: {
+                target: { kind: "dependency", group, name, version: shipped.version },
+                projectPath
+              },
+              reason: `Reads the version that Minecraft ${shipped.minecraftVersion} ships. ` +
+                "Gradle can select a newer one if another dependency asks for it. The project's resolved version was not checked."
+            }] : []),
             {
               params: {
                 target: {
@@ -454,20 +494,34 @@ export async function synthesizeDependencyTarget(
     });
   }
 
-  const latest = svc.workspaceContextCache.read(projectPath);
-  const dependencyVersions = new Map(latest?.dependencyVersions);
-  dependencyVersions.set(cacheKey, result.version);
-  svc.workspaceContextCache.write({
-    ...(latest ?? { projectPath, detectedAt: Date.now(), evidence: [], partial: true }),
-    dependencyVersions,
-    fingerprint: mergedFingerprint(latest, inputs)
-  });
+  const warnings: string[] = [];
+  if (result.source.startsWith("modules-2:")) {
+    const shipped = await findShippedLibraryVersion(svc, projectPath, group, name);
+    if (shipped && shipped.version !== result.version) {
+      warnings.push(
+        `${group}:${name} resolved to ${result.version}, the only version in Gradle's module cache, but Minecraft ${shipped.minecraftVersion} ships ${shipped.version}. ` +
+          "To read that one, name its version explicitly in the target."
+      );
+    }
+  }
+
+  // The cache holds the version without its warning, so a version that warns is not cached.
+  if (warnings.length === 0) {
+    const latest = svc.workspaceContextCache.read(projectPath);
+    const dependencyVersions = new Map(latest?.dependencyVersions);
+    dependencyVersions.set(cacheKey, result.version);
+    svc.workspaceContextCache.write({
+      ...(latest ?? { projectPath, detectedAt: Date.now(), evidence: [], partial: true }),
+      dependencyVersions,
+      fingerprint: mergedFingerprint(latest, inputs)
+    });
+  }
 
   const coordinate = `${group}:${name}:${result.version}`;
   return {
     target: { kind: "coordinate", value: coordinate },
     requestedMapping: input.mapping ? normalizeMapping(input.mapping) : undefined,
-    warnings: [],
+    warnings,
     provenance: {
       group,
       name,

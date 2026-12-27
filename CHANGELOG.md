@@ -7,6 +7,11 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed
+
+- If a `dependency` target fails with `ERR_DEPENDENCY_VERSION_UNRESOLVED` for a library that the project's Minecraft version ships, such as `org.lwjgl:lwjgl`, the error now names the shipped version and offers a call that uses it. The server still does not choose the version for you, because Gradle can select a newer one. Tools such as `class-find` and `source-read` now offer your failed call again with `dependencyVersion` added. Previously they offered only `artifact-resolve` with a `<your-version>` placeholder.
+- A `dependency` target whose version comes only from Gradle's module cache now warns if the project's Minecraft version ships a different version of that library. The warning names both versions. This can happen when Gradle has removed the older version and a newer project left its own. The server still reads the cached version, as before, but previously gave no warning. To read the shipped version, set `dependencyVersion`.
+
 ### Fixed
 
 - Reads of bundled `skill://` files now keep serving the contents loaded at startup. Previously, replacing or removing a skill file while the server was running could make `resources/read` fail with `-32603`. Restart the server to pick up updated skill files.

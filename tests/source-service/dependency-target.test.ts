@@ -219,6 +219,7 @@ test("a library version property alone leaves the ambiguous dependency error and
   t.after(() => rm(projectPath, { recursive: true, force: true }));
   const home = join(projectPath, ".gradle");
   const service = new SourceService(buildTestConfig(projectPath));
+  service.getVersionLibraries = async () => [];
   const group = "mezz.jei";
   const name = "jei-1.21.1-common-api";
   const target = { kind: "dependency", group, name } as const;
@@ -244,6 +245,99 @@ test("a library version property alone leaves the ambiguous dependency error and
         ]);
         return true;
       });
+  });
+});
+
+test("an ambiguous library that Minecraft ships offers the shipped version only when it is certain", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "org.lwjgl", name: "lwjgl" } as const;
+  for (const version of ["3.3.3", "3.4.1"]) {
+    await mkdir(join(home, "caches/modules-2/files-2.1/org.lwjgl/lwjgl", version), { recursive: true });
+  }
+  const errorWith = async (properties: string, libraries: () => Promise<string[]>) => {
+    await writeFile(join(projectPath, "gradle.properties"), properties);
+    service.getVersionLibraries = libraries;
+    const error = await service.synthesizeDependencyTarget({ projectPath, target }, target).then(
+      () => assert.fail("the version stays unresolved"),
+      (caught: Error & { code: string; details: { exampleCalls: unknown[] } }) => caught
+    );
+    return { code: error.code, message: error.message, details: error.details };
+  };
+  const withMinecraft = (libraries: () => Promise<string[]>) => errorWith("minecraft_version=1.21.1\n", libraries);
+  await withGradleUserHome(home, async () => {
+    const plain = await errorWith("# none\n", async () => ["org.lwjgl:lwjgl:3.3.3"]);
+    assert.equal(plain.code, ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED);
+    assert.equal(plain.details.exampleCalls.length, 1);
+
+    const shipped = await withMinecraft(async () => [
+      "org.lwjgl:lwjgl-glfw:3.3.2", "org.lwjgl:lwjgl:3.3.3", "org.lwjgl:lwjgl:3.3.3:natives-linux"
+    ]);
+    assert.deepEqual(shipped, {
+      code: plain.code,
+      message: `${plain.message} Minecraft 1.21.1 ships org.lwjgl:lwjgl:3.3.3.`,
+      details: {
+        ...plain.details,
+        exampleCalls: [
+          {
+            tool: "resolve-artifact",
+            params: { target: { ...target, version: "3.3.3" }, projectPath },
+            reason: "Reads the version that Minecraft 1.21.1 ships. Gradle can select a newer one if another dependency asks for it. The project's resolved version was not checked.",
+            valid: true
+          },
+          ...plain.details.exampleCalls
+        ]
+      }
+    });
+
+    assert.deepEqual(await withMinecraft(async () => ["org.lwjgl:lwjgl-glfw:3.3.3"]), plain, "not listed");
+    assert.deepEqual(await withMinecraft(async () => ["org.lwjgl:lwjgl:3.3.3", "org.lwjgl:lwjgl:3.2.1"]), plain, "two versions");
+    assert.deepEqual(await withMinecraft(async () => { throw new Error("offline"); }), plain, "failed lookup");
+  });
+});
+
+test("the only cached version of an undeclared library warns on every call when Minecraft ships another", async (t) => {
+  const projectPath = await makeHost();
+  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  const home = join(projectPath, ".gradle");
+  const service = new SourceService(buildTestConfig(projectPath));
+  const target = { kind: "dependency", group: "com.mojang", name: "brigadier" } as const;
+  await mkdir(join(home, "caches/modules-2/files-2.1/com.mojang/brigadier/1.3.11"), { recursive: true });
+  let lookups = 0;
+  let shipped = "1.3.10";
+  service.getVersionLibraries = async () => {
+    lookups += 1;
+    return [`com.mojang:brigadier:${shipped}`];
+  };
+  const resolve = async () => {
+    const { target: resolved, warnings } = await service.synthesizeDependencyTarget({ projectPath, target }, target);
+    return { value: resolved.value, warnings };
+  };
+  await withGradleUserHome(home, async () => {
+    const properties = join(projectPath, "gradle.properties");
+    await writeFile(properties, "minecraft_version=1.21.10\nbrigadier_version=1.3.11\n");
+    assert.deepEqual(await resolve(), { value: "com.mojang:brigadier:1.3.11", warnings: [] });
+    assert.equal(lookups, 0, "a declared version needs no lookup");
+
+    await writeFile(properties, "minecraft_version=1.21.10\n");
+    const mismatch = {
+      value: "com.mojang:brigadier:1.3.11",
+      warnings: [
+        "com.mojang:brigadier resolved to 1.3.11, the only version in Gradle's module cache, but Minecraft 1.21.10 ships 1.3.10. " +
+          "To read that one, name its version explicitly in the target."
+      ]
+    };
+    assert.deepEqual(await resolve(), mismatch);
+    assert.deepEqual(await resolve(), mismatch, "a repeated call warns again");
+
+    shipped = "1.3.11";
+    lookups = 0;
+    const same = { value: "com.mojang:brigadier:1.3.11", warnings: [] };
+    assert.deepEqual(await resolve(), same);
+    assert.deepEqual(await resolve(), same);
+    assert.equal(lookups, 1, "a version that needs no warning is cached");
   });
 });
 

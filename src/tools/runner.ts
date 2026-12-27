@@ -132,7 +132,8 @@ export async function runCatalogTool<TInput>(
       reportedError = reportedFailure(caughtError, tool, requestId, runtime.sqlitePath);
       const mapped = moveSuggestionsToNextActions(
         mapErrorToProblem(reportedError, requestId, { tool, normalizedInput: rawInput }),
-        tool
+        tool,
+        rawInput
       );
       problem = mapped.problem;
       nextActions = mapped.nextActions;
@@ -168,10 +169,12 @@ export async function runCatalogTool<TInput>(
  */
 function moveSuggestionsToNextActions(
   problem: ProblemDetails,
-  tool: string
+  tool: string,
+  rawInput: unknown
 ): { problem: ProblemDetails; nextActions: CatalogNextAction[] } {
   const { suggestedCall, exampleCalls, hints, ...rest } = problem;
   const candidates: CatalogNextAction[] = [];
+  const versionUnresolved = problem.code === ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED;
   if (suggestedCall !== undefined) {
     const translated = translateServiceSuggestedCall(suggestedCall, tool);
     if (translated !== undefined) candidates.push(translated);
@@ -179,7 +182,8 @@ function moveSuggestionsToNextActions(
   for (const example of exampleCalls ?? []) {
     const translated = translateServiceSuggestedCall(example, tool);
     if (translated === undefined) continue;
-    candidates.push(containsPlaceholder(translated.params) ? { ...translated, template: true } : translated);
+    const action = versionUnresolved ? repeatWithOfferedVersion(translated, tool, rawInput) : translated;
+    candidates.push(containsPlaceholder(translated.params) ? { ...action, template: true } : action);
   }
   const keptHints = (hints ?? [])
     .filter((hint) => hint !== SUGGESTION_FALLBACK_HINT)
@@ -200,7 +204,34 @@ function moveSuggestionsToNextActions(
   for (const key of Object.keys(cleaned) as Array<keyof ProblemDetails>) {
     if (cleaned[key] === undefined) delete cleaned[key];
   }
-  return { problem: cleaned, nextActions: finalizeNextActions(candidates) };
+  // Only a repeated call carries the caller's own strings, which can look like placeholders.
+  const requestStrings = versionUnresolved ? requestStringValues(rawInput) : undefined;
+  return { problem: cleaned, nextActions: finalizeNextActions(candidates, requestStrings) };
+}
+
+/**
+ * Turns an `artifact-resolve` suggestion that only adds a version to the
+ * dependency another tool was called on into that same call with the version.
+ */
+function repeatWithOfferedVersion(action: CatalogNextAction, tool: string, rawInput: unknown): CatalogNextAction {
+  const request = rawInput as { target?: Record<string, unknown> };
+  const offered = action.params.target as Record<string, unknown>;
+  const { target } = request;
+  if (
+    tool === "artifact-resolve" ||
+    target?.kind !== "dependency" ||
+    target.dependencyVersion !== undefined ||
+    offered.dependencyVersion === undefined ||
+    offered.group !== target.group ||
+    offered.name !== target.name
+  ) {
+    return action;
+  }
+  return {
+    ...action,
+    tool,
+    params: { ...request, target: { ...target, dependencyVersion: offered.dependencyVersion } }
+  };
 }
 
 function formatPath(path: ReadonlyArray<PropertyKey>): string {

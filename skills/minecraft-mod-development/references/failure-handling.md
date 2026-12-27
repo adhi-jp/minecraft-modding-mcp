@@ -55,10 +55,13 @@ Read both on every failure, failed items included. They are independent:
 - `ERR_WORKSPACE_VERSION_UNRESOLVED`: the workspace's Minecraft version could
   not be read from `gradle.properties`. Use a `version` target with the version
   from workspace evidence, or record the version as missing.
-- `ERR_DEPENDENCY_VERSION_UNRESOLVED`: no local version was found for the
-  dependency. Check the module or artifact name first (a Fabric API module
-  name the installed version does not have fails this way), then pass
-  the module's own `dependencyVersion` if the build files specify it.
+- `ERR_DEPENDENCY_VERSION_UNRESOLVED`: no single local version was found for
+  the dependency. For a library that Minecraft ships, such as LWJGL or Guava,
+  `meta.nextActions` can offer the failed call with the shipped version. Send
+  it as is if that version is what you need; Gradle can select a newer one for
+  the project. Otherwise, check the module or artifact name first (a Fabric
+  API module name the installed version does not have fails this way), then
+  pass the module's own `dependencyVersion` if the build files specify it.
   If they specify only the Fabric API version, follow the `artifact-resolve`
   call in `meta.nextActions` that opens Fabric API instead.
 - `ERR_MAPPING_NOT_APPLIED`: the server cannot serve that namespace for that

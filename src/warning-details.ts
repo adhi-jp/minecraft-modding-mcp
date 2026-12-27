@@ -90,6 +90,13 @@ const WARNING_RULES: WarningRule[] = [
     category: "coverage",
     severity: "warning",
     affectedFields: ["scope"]
+  },
+  {
+    test: /the only version in Gradle's module cache, but Minecraft .+ ships /,
+    code: "dependency_version_mismatch",
+    category: "coverage",
+    severity: "warning",
+    affectedFields: ["version"]
   }
 ];
 
