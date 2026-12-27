@@ -758,6 +758,35 @@ test("extractSymbolsFromSource keeps members of a class whose header splits befo
   ]);
 });
 
+test("extractSymbolsFromSource skips wrapped nested type headers and keeps their members", () => {
+  const source = [
+    "class Outer {",
+    "  interface Helper<",
+    "      K, V, E extends java.util.function.BiFunction<K, E, V>>",
+    "  { K key(); }",
+    "  static class Both",
+    "      implements Cloneable, java.io.Serializable",
+    "  { int count; }",
+    "  record Pair(",
+    "      int left,",
+    "      int right)",
+    "  { static int total; }",
+    "}"
+  ].join("\n");
+
+  assert.deepEqual(symbolRows(source), [
+    "class Outer 1",
+    "interface Helper 2",
+    "method key 4",
+    "class Both 5",
+    "field count 7",
+    "record Pair 8",
+    "field left 9",
+    "field right 10",
+    "field total 11"
+  ]);
+});
+
 test("extractSymbolsFromSource does not read record type parameters as components", () => {
   const source = "record Box<@Tag(id = 1) T>(T value) {}";
 

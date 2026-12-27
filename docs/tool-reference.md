@@ -85,6 +85,8 @@ Resolve a target to a source artifact whose `artifactId` the other tools reuse. 
 
 Rebuild the cached file and symbol index of an artifact. Writes the cache: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true`.
 
+After an upgrade that changes the symbol index, resolve the original target again or run `artifact-index` with the stored `artifactId`. Until then, `source-search` with that ID can still return old symbols, including type parameters mistaken for fields.
+
 - Inputs: `target` (all kinds), `force` (default `false`; rebuild even when the index is current). A target that is not cached yet is resolved and indexed first.
 - Result: `artifact` with the `result.artifact` fields plus `reindexed`, `reason`, `counts: { files, symbols, ftsRows }`, `indexedAt`.
 - Jar-in-Jar shells: this call decompiles and indexes the shell's own classes, unless an earlier call that needed their source already did. If Java or the decompiler fails, the call fails with that error and an existing index stays usable. A shell without classes of its own keeps an empty index and needs no Java.

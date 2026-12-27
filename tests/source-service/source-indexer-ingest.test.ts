@@ -382,6 +382,15 @@ test("resolveIndexRebuildReason classifies each rebuild branch", () => {
       force: false,
       expectedSignature: "sig-current",
       hasFiles: true,
+      meta: metaRow({ indexSchemaVersion: 3 })
+    }),
+    "schema_mismatch"
+  );
+  assert.equal(
+    resolveIndexRebuildReason({
+      force: false,
+      expectedSignature: "sig-current",
+      hasFiles: true,
       meta: metaRow({ indexSchemaVersion: INDEX_SCHEMA_VERSION + 1 })
     }),
     "schema_mismatch"
@@ -443,7 +452,7 @@ test("an index stored at schema version 2 without annotation types is rebuilt by
 
     await service.resolveArtifact({ target, mapping: "obfuscated" });
 
-    assert.equal(service.indexMetaRepo.get(artifactId)?.indexSchemaVersion, 3);
+    assert.equal(service.indexMetaRepo.get(artifactId)?.indexSchemaVersion, INDEX_SCHEMA_VERSION);
     const found = service.findClass({ className: "GameTest", artifactId });
     assert.equal(found.total, 1, `simple-name lookup should resolve, got ${JSON.stringify(found.matches)}`);
     assert.equal(found.matches[0]?.qualifiedName, "a.b.GameTest");

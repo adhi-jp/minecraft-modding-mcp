@@ -212,6 +212,8 @@ These notes cover high-frequency decisions during onboarding. For the full pitfa
 }
 ```
 
+For a nested type, pass the binary name returned by `class-find`, such as `a.b.Outer$Inner`. `source-read` returns the source file that contains the declaration.
+
 ### Map a symbol to another namespace
 
 ```json

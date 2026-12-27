@@ -376,7 +376,8 @@ export function extractSymbolsFromCode(
       scan(text, column, column + 1);
       column += 1;
     }
-    const memberPosition = index > headEndIndex && inMemberPosition();
+    // A wrapped type header is outside its own body even while the enclosing type is open.
+    const memberPosition = pendingType === undefined && index > headEndIndex && inMemberPosition();
     // Outside member position only a type declaration can be emitted. Most such lines are
     // statements in method bodies, so they are skipped before normalizing unless a type
     // keyword occurs on them.

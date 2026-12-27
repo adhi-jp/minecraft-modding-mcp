@@ -29,7 +29,7 @@ import {
 } from "./cache-metrics.js";
 import { normalizePathStyle } from "./shared-utils.js";
 
-export const INDEX_SCHEMA_VERSION = 3;
+export const INDEX_SCHEMA_VERSION = 4;
 
 /**
  * Injectable dependencies let remap-cache regression tests run without Java.

@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { __getZipOpenCount, __resetZipOpenCount } from "../../src/source-jar-reader.ts";
 import { SourceService } from "../../src/source-service.ts";
+import { INDEX_SCHEMA_VERSION } from "../../src/source/indexer.ts";
 import { createError, ERROR_CODES } from "../../src/errors.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
@@ -582,7 +583,7 @@ for (const route of ["target", "artifactId"]) {
       : await resolveArtifact(service, request, "members");
     const old = service.indexMetaRepo.get(artifactId)!;
     assert.equal(old.filesCount, 0);
-    assert.equal(old.indexSchemaVersion, 3);
+    assert.equal(old.indexSchemaVersion, INDEX_SCHEMA_VERSION);
     await install();
     const other = join(root, "other-sources.jar");
     await createJar(other, { "plain/Other.java": "package plain;\npublic class Other {}" });

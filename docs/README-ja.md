@@ -198,6 +198,8 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 }
 ```
 
+入れ子の型を読むには、`class-find` が返す `a.b.Outer$Inner` のようなバイナリ名を指定します。`source-read` はその型を宣言しているソースファイルを返します。
+
 ### シンボルを別の名前空間に変換する
 
 ```json

@@ -2294,6 +2294,42 @@ test("class-find resolves the declared class identity", async (t) => {
   });
 });
 
+test("a wrapped nested type header preserves the identity of an earlier nested class", async () => {
+  const jarPath = join(root, "wrapped-nested-header-sources.jar");
+  await createJar(jarPath, {
+    "names/Registry.java": [
+      "package names;",
+      "class Registry {",
+      "  enum Strength { STRONG, WEAK }",
+      "  interface Helper<",
+      "      K, V, E extends java.util.function.BiFunction<K, E, V>> {",
+      "    E entry();",
+      "  }",
+      "}"
+    ].join("\n")
+  });
+  const target = { kind: "jar", jarPath };
+  const binary = "names.Registry$Strength";
+  const dotted = "names.Registry.Strength";
+  for (const className of [binary, dotted]) {
+    const { envelope } = await catalog("class-find", { target, className });
+    assert.equal(envelope.result?.status, "ok", JSON.stringify(envelope));
+    assert.deepEqual(envelope.result?.classes, [{
+      className: binary, filePath: "names/Registry.java", line: 3, symbolKind: "enum",
+      nested: true, enclosingClass: "names.Registry"
+    }]);
+  }
+
+  const missing = ["names.Registry$Missing", "names.Registry.Missing"];
+  for (const className of missing) {
+    const { envelope } = await catalog("class-find", { target, className });
+    assert.equal(envelope.result?.status, "not_found", JSON.stringify(envelope));
+  }
+
+  const { envelope } = await catalog("source-read", { target, classes: [binary, dotted, ...missing], mode: "full" });
+  assert.deepEqual(envelope.result?.items?.map((item) => item.status), ["ok", "ok", "not_found", "not_found"]);
+});
+
 test("a nested class found by class-find under its binary name reads, lists and exports under that name", async () => {
   const fixtureRoot = mkdtempSync(join(root, "nested-names-"));
   const nestedJar = join(fixtureRoot, "nested-lib-1.0.0.jar");
