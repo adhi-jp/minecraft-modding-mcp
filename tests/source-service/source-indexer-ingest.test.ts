@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -16,9 +16,13 @@ import {
   type BinaryRemapDeps
 } from "../../src/source/indexer.ts";
 import type { ArtifactIndexMetaRow } from "../../src/storage/index-meta-repo.ts";
+import { binarySnapshotPath, DEFERRED_SOURCE_INDEX } from "../../src/source/binary-snapshot.ts";
 import { SourceServiceState } from "../../src/source/state.ts";
 import type { SourceService } from "../../src/source-service.ts";
 import type { ResolvedSourceArtifact } from "../../src/types.ts";
+import { buildClassFile } from "../helpers/classfile.ts";
+import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
+import { ageIndex, atNextTransaction, storedIndex } from "../helpers/seed-artifact.ts";
 import { withTempDir } from "../helpers/temp-dir.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
@@ -458,6 +462,297 @@ test("an index stored at schema version 2 without annotation types is rebuilt by
     assert.equal(found.matches[0]?.qualifiedName, "a.b.GameTest");
     assert.equal(found.matches[0]?.symbolKind, "interface");
     assert.equal(found.matches[0]?.line, 2);
+  });
+});
+
+/** A Minecraft runtime jar whose decompiled source was indexed, with the decompiler output gone from disk. */
+async function indexedDecompile(root: string) {
+  const vineflowerJarPath = join(root, "vineflower.jar");
+  await writeFile(vineflowerJarPath, "PK");
+  const runs = mockJavaRunner(async ({ args }) => {
+    const directory = join(args.at(-1)!, "a");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "First.java"), "package a;\npublic class First {\n  int one;\n}\n");
+    await writeFile(join(directory, "Second.java"), "package a;\npublic class Second {\n  int two;\n}\n");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const value = join(root, "client.jar");
+  await createJar(value, {
+    "version.json": JSON.stringify({ id: "26.3" }),
+    "net/minecraft/SharedConstants.class": buildClassFile({ internalName: "net/minecraft/SharedConstants" })
+  });
+  const { SourceService: Service } = await import("../../src/source-service.ts");
+  const config = buildTestConfig(root, { vineflowerJarPath });
+  const service = new Service(config);
+  const target = { kind: "jar", value } as const;
+  const { artifactId } = await service.resolveArtifact({ target });
+  assert.equal(runs.calls.length, 1, "positive control: the default resolve decompiles");
+  await rm(join(config.cacheDir, "decompiled"), { recursive: true });
+  return { service, target, artifactId, runs, openSecond: () => new Service(config) };
+}
+
+const symbolNames = (service: SourceService, artifactId: string) =>
+  storedIndex(service, artifactId).symbols.map((row) => row.symbol_name).sort();
+
+const REFRESHED_SYMBOLS = ["First", "Second", "one", "two"];
+
+for (const version of [1, 2, 3]) {
+  test(`a decompiled index of version ${version} is served after its symbols are refreshed from the stored text`, async (t) => {
+    await withTempDir("source-index-refresh-", async (root) => {
+      const { service, target, artifactId, runs } = await indexedDecompile(root);
+      ageIndex(service, artifactId, version);
+      service.db.prepare("UPDATE artifacts SET alias = NULL").run();
+      const before = storedIndex(service, artifactId);
+      const hit = t.mock.method(service.metrics, "recordArtifactCacheHit");
+
+      let resolved!: Awaited<ReturnType<typeof service.resolveArtifact>>;
+      await assert.doesNotReject(async () => {
+        resolved = await service.resolveArtifact({ target, allowDecompile: false });
+      }, "declining decompilation still serves the source that is already indexed");
+
+      assert.equal(resolved.artifactId, artifactId);
+      assert.deepEqual(symbolNames(service, artifactId), REFRESHED_SYMBOLS);
+      const after = storedIndex(service, artifactId);
+      assert.deepEqual(after.files, before.files);
+      assert.deepEqual(
+        { ...after.meta, indexedAt: undefined, indexDurationMs: undefined },
+        { ...before.meta, indexSchemaVersion: INDEX_SCHEMA_VERSION, symbolsCount: 4, indexedAt: undefined, indexDurationMs: undefined }
+      );
+      assert.equal(service.getArtifact(resolved.artifactAlias!).artifactId, artifactId);
+      assert.equal(hit.mock.callCount(), 1);
+      assert.equal(runs.calls.length, 1);
+    });
+  });
+}
+
+for (const [label, spoil] of [
+  ["a newer version", (service, id) => ageIndex(service, id, INDEX_SCHEMA_VERSION + 1)],
+  ["a version below the oldest reusable one", (service, id) => ageIndex(service, id, 0)],
+  ["another signature", (service, id) =>
+    service.indexMetaRepo.upsert({ ...service.indexMetaRepo.get(id)!, artifactSignature: "other" })],
+  ["fewer file rows than it counted", (service, id) =>
+    service.indexMetaRepo.upsert({ ...service.indexMetaRepo.get(id)!, filesCount: 3 })],
+  ["a deferred source index", (service, id) =>
+    service.artifactsRepo.upsertArtifact({
+      ...service.getArtifact(id), qualityFlags: [DEFERRED_SOURCE_INDEX], timestamp: new Date().toISOString()
+    })]
+] as Array<[string, (service: SourceService, artifactId: string) => void]>) {
+  test(`an older index with ${label} is left alone when decompilation is declined, then rebuilt by default`, async () => {
+    await withTempDir("source-index-ineligible-", async (root) => {
+      const { service, target, artifactId, runs } = await indexedDecompile(root);
+      ageIndex(service, artifactId);
+      spoil(service, artifactId);
+      const before = storedIndex(service, artifactId);
+
+      await assert.rejects(service.resolveArtifact({ target, allowDecompile: false }), {
+        code: ERROR_CODES.SOURCE_NOT_FOUND,
+        message: "No source jar was found for Minecraft 26.3, no usable source index is available, and decompile is disabled."
+      });
+      assert.deepEqual(storedIndex(service, artifactId), before);
+      assert.equal(runs.calls.length, 1);
+
+      await service.resolveArtifact({ target });
+      assert.equal(runs.calls.length, 2);
+      assert.deepEqual(symbolNames(service, artifactId), REFRESHED_SYMBOLS);
+    });
+  });
+}
+
+test("an older index of a sources jar is refreshed without rewriting its file rows", async () => {
+  await withTempDir("source-index-refresh-sources-", async (root) => {
+    const { SourceService: Service } = await import("../../src/source-service.ts");
+    const value = join(root, "lib.jar");
+    await createJar(value, { "a/Lib.class": buildClassFile({ internalName: "a/Lib" }) });
+    await createJar(join(root, "lib-sources.jar"), { "a/Lib.java": "package a;\npublic class Lib {\n  int size;\n}\n" });
+    const service = new Service(buildTestConfig(root));
+    const target = { kind: "jar", value } as const;
+    const { artifactId, isDecompiled } = await service.resolveArtifact({ target });
+    assert.equal(isDecompiled, false);
+    ageIndex(service, artifactId);
+    const before = storedIndex(service, artifactId);
+
+    await service.resolveArtifact({ target });
+
+    assert.deepEqual(storedIndex(service, artifactId).files, before.files);
+    assert.deepEqual(symbolNames(service, artifactId), ["Lib", "size"]);
+    assert.equal(service.indexMetaRepo.get(artifactId)?.indexSchemaVersion, INDEX_SCHEMA_VERSION);
+  });
+});
+
+test("refreshing an older index writes only the symbol rows of files whose symbols differ", async () => {
+  await withTempDir("source-index-refresh-partial-", async (root) => {
+    const { SourceService: Service } = await import("../../src/source-service.ts");
+    const value = join(root, "lib.jar");
+    await createJar(value, { "a/Same.class": buildClassFile({ internalName: "a/Same" }) });
+    const names = ["Same", "Added", "Removed", "Kind", "Name", "Owner", "Line"];
+    await createJar(join(root, "lib-sources.jar"), Object.fromEntries(names.map((name) => [
+      `a/${name}.java`, `package a;\npublic class ${name} {\n  int zeta;\n  int alpha;\n}\n`
+    ])));
+    const service = new Service(buildTestConfig(root));
+    const target = { kind: "jar", value } as const;
+    const { artifactId } = await service.resolveArtifact({ target });
+    const symbols = () => service.db.prepare(`SELECT file_path, symbol_kind, symbol_name, qualified_name, line
+      FROM symbols WHERE artifact_id = ? ORDER BY file_path, symbol_kind, symbol_name, line`).all([artifactId]);
+    const current = symbols();
+    assert.equal(current.length, names.length * 3);
+
+    const alter = (sql: string) => service.db.prepare(sql).run();
+    alter("DELETE FROM symbols WHERE file_path = 'a/Added.java' AND symbol_name = 'zeta'");
+    alter(`INSERT INTO symbols SELECT artifact_id, file_path, symbol_kind, 'local', qualified_name, 9
+      FROM symbols WHERE file_path = 'a/Removed.java' AND symbol_name = 'zeta'`);
+    alter("UPDATE symbols SET symbol_kind = 'method' WHERE file_path = 'a/Kind.java' AND symbol_name = 'zeta'");
+    alter("UPDATE symbols SET symbol_name = 'eta' WHERE file_path = 'a/Name.java' AND symbol_name = 'zeta'");
+    alter("UPDATE symbols SET qualified_name = NULL WHERE file_path = 'a/Owner.java' AND symbol_name = 'zeta'");
+    alter("UPDATE symbols SET line = 9 WHERE file_path = 'a/Line.java' AND symbol_name = 'zeta'");
+    service.indexMetaRepo.upsert({ ...service.indexMetaRepo.get(artifactId)!, indexSchemaVersion: 3 });
+    // Without this index SQLite reads a file's rows by name, not in the order they are extracted.
+    alter("DROP INDEX idx_symbols_file_line");
+    alter("CREATE TEMP TABLE written (file_path TEXT)");
+    for (const [event, row] of [["INSERT", "NEW"], ["DELETE", "OLD"], ["UPDATE", "OLD"]]) {
+      alter(`CREATE TEMP TRIGGER written_${event} AFTER ${event} ON symbols
+        BEGIN INSERT INTO written VALUES (${row}.file_path); END`);
+    }
+
+    await service.resolveArtifact({ target });
+
+    assert.deepEqual(
+      service.db.prepare("SELECT DISTINCT file_path FROM written ORDER BY file_path").all().map((row) => row.file_path),
+      ["Added", "Kind", "Line", "Name", "Owner", "Removed"].map((name) => `a/${name}.java`),
+      "the unchanged file keeps its rows"
+    );
+    assert.deepEqual(symbols(), current);
+    assert.equal(service.indexMetaRepo.get(artifactId)?.symbolsCount, current.length);
+  });
+});
+
+test("indexArtifact marks an artifact as just used when it refreshes an older index", async () => {
+  await withTempDir("source-index-refresh-used-", async (root) => {
+    const { service, artifactId } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const longAgo = "2026-01-01T00:00:00.000Z";
+    service.artifactsRepo.touchArtifact(artifactId, longAgo);
+
+    assert.equal((await service.indexArtifact({ artifactId })).reason, "schema_mismatch");
+
+    const { updatedAt } = service.getArtifact(artifactId);
+    assert.ok(updatedAt > longAgo, updatedAt);
+    assert.equal(service.state.lru.toArray().at(-1)?.value.updatedAt, updatedAt, "the eviction order follows the row");
+  });
+});
+
+test("indexArtifact refreshes an older index from its stored text, and rebuilds the file rows only when forced", async (t) => {
+  await withTempDir("source-index-artifact-refresh-", async (root) => {
+    const { service, artifactId, runs } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const before = storedIndex(service, artifactId);
+    const reindexed = t.mock.method(service.metrics, "recordReindex");
+
+    const refreshed = await service.indexArtifact({ artifactId });
+
+    assert.equal(runs.calls.length, 1);
+    const after = storedIndex(service, artifactId);
+    assert.deepEqual(after.files, before.files);
+    assert.deepEqual(symbolNames(service, artifactId), REFRESHED_SYMBOLS);
+    assert.deepEqual(refreshed, {
+      artifactId,
+      reindexed: true,
+      reason: "schema_mismatch",
+      counts: { files: 2, symbols: 4, ftsRows: 2 },
+      indexedAt: after.meta!.indexedAt,
+      durationMs: after.meta!.indexDurationMs,
+      mappingApplied: service.reportedArtifactNamespace(service.getArtifact(artifactId))
+    });
+    assert.equal(reindexed.mock.callCount(), 1);
+
+    ageIndex(service, artifactId);
+    const forced = await service.indexArtifact({ artifactId, force: true });
+    assert.equal(forced.reason, "force");
+    assert.equal(runs.calls.length, 2);
+    assert.ok(storedIndex(service, artifactId).files.every((row) => row.content_hash !== "stored-before"));
+    assert.deepEqual(symbolNames(service, artifactId), REFRESHED_SYMBOLS);
+  });
+});
+
+test("a second connection uses the index that the first one has just refreshed", async (t) => {
+  await withTempDir("source-index-refresh-race-", async (root) => {
+    const { service, target, artifactId, runs, openSecond } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const second = openSecond();
+    let first: Promise<unknown> | undefined;
+    atNextTransaction(t, second, "before", () => {
+      first = service.indexArtifact({ artifactId });
+      assert.equal(service.indexMetaRepo.get(artifactId)!.indexSchemaVersion, INDEX_SCHEMA_VERSION);
+      service.indexMetaRepo.upsert({ ...service.indexMetaRepo.get(artifactId)!, indexedAt: "refreshed-by-first" });
+    });
+
+    await second.resolveArtifact({ target, allowDecompile: false });
+    await first;
+
+    assert.ok(first, "positive control: the first connection refreshed in between");
+    assert.equal(second.indexMetaRepo.get(artifactId)!.indexedAt, "refreshed-by-first");
+    assert.deepEqual(symbolNames(second, artifactId), REFRESHED_SYMBOLS);
+    assert.equal(runs.calls.length, 1);
+  });
+});
+
+test("refreshing an older index does not recreate an artifact that another connection deleted", async (t) => {
+  await withTempDir("source-index-refresh-deleted-", async (root) => {
+    const { service, target, artifactId, runs, openSecond } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const second = openSecond();
+    atNextTransaction(t, second, "before", () => service.artifactsRepo.deleteArtifact(artifactId));
+
+    await assert.rejects(second.resolveArtifact({ target, allowDecompile: false }), { code: ERROR_CODES.SOURCE_NOT_FOUND });
+
+    assert.equal(service.artifactsRepo.getArtifact(artifactId), undefined);
+    assert.deepEqual(storedIndex(service, artifactId), { files: [], symbols: [], meta: undefined });
+    assert.equal(runs.calls.length, 1);
+  });
+});
+
+test("a resolve that refreshed an index reports and keeps the binary jar another connection stored meanwhile", async (t) => {
+  await withTempDir("source-index-refresh-row-", async (root) => {
+    const { service, target, artifactId, openSecond } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const second = openSecond();
+    const snapshot = binarySnapshotPath(service.config.sqlitePath, artifactId)!;
+    assert.notEqual(service.getArtifact(artifactId).binaryJarPath, snapshot);
+    atNextTransaction(t, second, "before", () => service.artifactsRepo.updateBinaryJarPath(artifactId, snapshot));
+
+    const resolved = await second.resolveArtifact({ target, allowDecompile: false });
+
+    assert.equal(resolved.binaryJarPath, snapshot);
+    assert.equal(service.getArtifact(artifactId).binaryJarPath, snapshot);
+  });
+});
+
+test("an index that lost its files to another connection is not taken for an empty shell", async (t) => {
+  await withTempDir("source-index-refresh-emptied-", async (root) => {
+    const { service, target, artifactId, openSecond } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const second = openSecond();
+    atNextTransaction(t, second, "before", () => {
+      service.filesRepo.clearFilesForArtifact(artifactId);
+      service.indexMetaRepo.upsert({ ...service.indexMetaRepo.get(artifactId)!, filesCount: 0, symbolsCount: 0 });
+    });
+
+    await assert.rejects(second.resolveArtifact({ target, allowDecompile: false }), { code: ERROR_CODES.SOURCE_NOT_FOUND });
+    assert.equal(service.indexMetaRepo.get(artifactId)!.indexSchemaVersion, 3);
+  });
+});
+
+test("a failed symbol insert leaves the older index as it was", async () => {
+  await withTempDir("source-index-refresh-failure-", async (root) => {
+    const { service, target, artifactId } = await indexedDecompile(root);
+    ageIndex(service, artifactId);
+    const before = storedIndex(service, artifactId);
+    service.db.prepare(`CREATE TRIGGER refuse_symbol BEFORE INSERT ON symbols WHEN NEW.symbol_name = 'two'
+      BEGIN SELECT RAISE(ABORT, 'symbol refused'); END`).run();
+
+    await assert.rejects(service.resolveArtifact({ target, allowDecompile: false }), (error) =>
+      isAppError(error) && error.details?.reason === "symbol refused");
+
+    assert.deepEqual(storedIndex(service, artifactId), before);
   });
 });
 

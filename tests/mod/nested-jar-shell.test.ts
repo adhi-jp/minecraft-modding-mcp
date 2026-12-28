@@ -11,6 +11,7 @@ import { createError, ERROR_CODES } from "../../src/errors.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
+import { ageIndex, atNextTransaction, storedIndex } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createCraftedJar } from "../helpers/zip-crafted.ts";
 import { createJar } from "../helpers/zip.ts";
@@ -603,6 +604,93 @@ for (const route of ["target", "artifactId"]) {
     assert.equal(rebuild.mock.callCount(), 1);
   });
 }
+
+test("a shell's own indexed classes stay readable from an index of an older version without decompiling", async () => {
+  const { service, request, install, runs } = await smallMod();
+  await install();
+  const { artifactId } = await service.resolveArtifact(request);
+  const read = { ...request, className: "own.Api0", mode: "full" as const };
+  const { sourceText } = await service.getClassSource(read);
+  ageIndex(service, artifactId);
+  const before = storedIndex(service, artifactId);
+  const resolved = await service.resolveArtifact({ ...request, allowDecompile: false });
+  assert.deepEqual(storedIndex(service, artifactId).files, before.files);
+  assert.equal(resolved.isDecompiled, true);
+  assert.ok(resolved.qualityFlags.includes("shell-jar"));
+  assert.deepEqual(resolved.provenance.nestedJars, ["META-INF/jars/lib.jar"]);
+  assert.equal(service.indexMetaRepo.get(artifactId)?.indexSchemaVersion, INDEX_SCHEMA_VERSION);
+  assert.equal((await service.getClassSource({ ...read, allowDecompile: false })).sourceText, sourceText);
+  const search = async (query: string) =>
+    (await service.searchClassSource({ artifactId, query, intent: "symbol" })).hits.map((hit) => hit.symbol?.symbolName);
+  assert.deepEqual(await search("Api0"), ["Api0"]);
+  assert.deepEqual(await search("staleSymbol"), []);
+  assert.equal(runs.calls.length, 1);
+});
+
+test("an empty shell index of an older version only gets the current version, and its own classes can be indexed later", async (t) => {
+  const { service, request, install, runs } = await smallMod();
+  await install();
+  const { artifactId } = await service.resolveArtifact(request);
+  ageIndex(service, artifactId);
+  const rebuild = t.mock.method(service.metrics, "recordReindex");
+  const resolved = await service.resolveArtifact({ ...request, allowDecompile: false });
+  assert.equal(resolved.isDecompiled, false);
+  assert.deepEqual(resolved.provenance.nestedJars, ["META-INF/jars/lib.jar"]);
+  assert.equal(rebuild.mock.callCount(), 0, "the shell is not registered again");
+  const meta = service.indexMetaRepo.get(artifactId)!;
+  assert.deepEqual([meta.indexSchemaVersion, meta.filesCount], [INDEX_SCHEMA_VERSION, 0]);
+  assert.equal(runs.calls.length, 0);
+  const built = await service.indexArtifact({ artifactId });
+  assert.deepEqual([built.reindexed, built.counts.files], [true, 1]);
+  assert.equal(runs.calls.length, 1);
+});
+
+/** An empty shell index of an older version, and the commit by which another connection indexes the shell's own class. */
+async function emptyShellAndIndexer() {
+  const { service, request, install, runs } = await smallMod();
+  await install();
+  const { artifactId } = await service.resolveArtifact(request);
+  const other = new SourceService(service.config);
+  const timestamp = new Date().toISOString();
+  const state = () => ({
+    row: { ...other.getArtifact(artifactId), timestamp },
+    files: other.filesRepo.getFileContentsByPaths(artifactId, ["own/Api0.java"]),
+    symbols: [...other.symbolsRepo.iterateSymbolsForArtifact(artifactId)],
+    meta: other.indexMetaRepo.get(artifactId)!
+  });
+  const store = ({ row, files, symbols, meta }: ReturnType<typeof state>) => other.db.transaction(() => {
+    other.artifactsRepo.upsertArtifact(row);
+    other.filesRepo.replaceFilesForArtifact(artifactId, files);
+    other.symbolsRepo.replaceSymbolsForArtifact(artifactId, symbols);
+    other.indexMetaRepo.upsert(meta);
+  }, "immediate")();
+  const empty = state();
+  await other.getClassSource({ artifactId, className: "own.Api0", mode: "full" });
+  const indexed = state();
+  assert.equal(indexed.files.length, 1);
+  store(empty);
+  ageIndex(service, artifactId);
+  assert.equal(service.getArtifact(artifactId).isDecompiled, false);
+  assert.equal(runs.calls.length, 1);
+  return { service, request, artifactId, runs, indexOwnClass: () => store(indexed) };
+}
+
+test("resolving an empty shell index of an older version keeps the own classes another connection indexes meanwhile", async (t) => {
+  const { service, request, artifactId, runs, indexOwnClass } = await emptyShellAndIndexer();
+  atNextTransaction(t, service, "after", indexOwnClass);
+  await service.resolveArtifact({ ...request, allowDecompile: false });
+  assert.deepEqual(storedIndex(service, artifactId).files.map((row) => row.file_path), ["own/Api0.java"]);
+  assert.equal(service.getArtifact(artifactId).isDecompiled, true);
+  assert.equal(runs.calls.length, 1);
+});
+
+test("a resolve that found a shell index refreshed by another connection reports the state it left", async (t) => {
+  const { service, request, runs, indexOwnClass } = await emptyShellAndIndexer();
+  atNextTransaction(t, service, "before", indexOwnClass);
+  const resolved = await service.resolveArtifact({ ...request, allowDecompile: false });
+  assert.equal(resolved.isDecompiled, true);
+  assert.equal(runs.calls.length, 1);
+});
 
 test("jarjar alone never makes a shell and a classless shell never invokes Java", async () => {
   const { detectShellJarInventory } = await import("../../src/source/nested-jars.ts");

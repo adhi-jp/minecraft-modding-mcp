@@ -14,7 +14,7 @@ import { binarySnapshotPath, DEFERRED_SOURCE_INDEX, withBinarySnapshot } from ".
 import { iterateJavaEntriesAsUtf8 } from "../source-jar-reader.js";
 import type { SourceService } from "../source-service.js";
 import type { ArtifactIndexMetaRow } from "../storage/index-meta-repo.js";
-import type { ArtifactRow, ResolvedSourceArtifact } from "../types.js";
+import type { ArtifactRow, ResolvedSourceArtifact, SymbolRow } from "../types.js";
 import { extractSymbolsFromSource } from "../symbols/symbol-extractor.js";
 import { remapJar } from "../tiny-remapper-service.js";
 import { resolveTinyRemapperJar } from "../tiny-remapper-resolver.js";
@@ -29,7 +29,10 @@ import {
 } from "./cache-metrics.js";
 import { normalizePathStyle } from "./shared-utils.js";
 
+// Raising the first refreshes the symbols of an older index from its stored text.
+// A change to the stored file rows must raise the second too: older text is then unusable.
 export const INDEX_SCHEMA_VERSION = 4;
+const OLDEST_VERSION_WITH_CURRENT_FILE_ROWS = 1;
 
 /**
  * Injectable dependencies let remap-cache regression tests run without Java.
@@ -124,20 +127,29 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
 
   const deferred = artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX);
   const buildShell = own?.size && reason !== "already_current";
-  if (deferred || buildShell || reason === "already_current") {
+  const refreshed = reason === "schema_mismatch"
+    ? refreshSymbolsFromStoredText(svc, artifact.artifactId, expectedSignature)
+    : undefined;
+  if (deferred || buildShell || refreshed || reason === "already_current") {
     if (deferred) {
       await getIndexedArtifact(svc, artifact.artifactId);
       meta = svc.indexMetaRepo.get(artifact.artifactId);
     } else if (buildShell) {
       await buildShellIndex(svc, artifact, reason);
       meta = svc.indexMetaRepo.get(artifact.artifactId);
+    } else if (refreshed) {
+      meta = refreshed;
+      const touchedAt = new Date().toISOString();
+      svc.artifactsRepo.touchArtifact(artifact.artifactId, touchedAt);
+      touchCacheMetrics(svc, artifact.artifactId, touchedAt);
+      svc.metrics.recordReindex();
     } else {
       svc.metrics.recordReindexSkip();
     }
     const currentMeta = meta as ArtifactIndexMetaRow;
     return {
       artifactId: artifact.artifactId,
-      reindexed: deferred || !!buildShell,
+      reindexed: deferred || !!buildShell || !!refreshed,
       reason,
       counts: {
         files: currentMeta.filesCount,
@@ -145,7 +157,7 @@ export async function indexArtifact(svc: SourceService, input: IndexArtifactInpu
         ftsRows: currentMeta.ftsRowsCount
       },
       indexedAt: currentMeta.indexedAt,
-      durationMs: deferred || buildShell ? currentMeta.indexDurationMs : 0,
+      durationMs: deferred || buildShell || refreshed ? currentMeta.indexDurationMs : 0,
       mappingApplied: svc.reportedArtifactNamespace(artifact)
     };
   }
@@ -191,6 +203,73 @@ export function resolveIndexRebuildReason(input: {
     return "signature_mismatch";
   }
   return "already_current";
+}
+
+/** The same text for the same symbol rows, whatever their order. */
+function symbolRowsKey(symbols: Array<Omit<SymbolRow, "artifactId" | "filePath">>): string {
+  return symbols
+    .map(({ symbolKind, symbolName, qualifiedName, line }) => JSON.stringify([symbolKind, symbolName, qualifiedName, line]))
+    .sort()
+    .join("\n");
+}
+
+/**
+ * Brings an older index up to date without its jar or a decompiler. Returns the
+ * current metadata, or undefined with nothing changed when the stored text cannot be used.
+ */
+function refreshSymbolsFromStoredText(
+  svc: SourceService,
+  artifactId: string,
+  expectedSignature: string
+): ArtifactIndexMetaRow | undefined {
+  return svc.db.transaction(() => {
+    const startedAt = performance.now();
+    const artifact = svc.artifactsRepo.getArtifact(artifactId);
+    const meta = svc.indexMetaRepo.get(artifactId);
+    if (
+      !artifact || artifact.qualityFlags.includes(DEFERRED_SOURCE_INDEX) ||
+      !meta || meta.artifactSignature !== expectedSignature ||
+      // Only a shell legitimately indexes no files.
+      (meta.filesCount <= 0 && !artifact.qualityFlags.includes("shell-jar"))
+    ) {
+      return undefined;
+    }
+    // Another process may have refreshed or rebuilt the index since the caller read its version.
+    if (meta.indexSchemaVersion === INDEX_SCHEMA_VERSION) return meta;
+    if (
+      meta.indexSchemaVersion > INDEX_SCHEMA_VERSION ||
+      meta.indexSchemaVersion < OLDEST_VERSION_WITH_CURRENT_FILE_ROWS
+    ) {
+      return undefined;
+    }
+
+    let filesRead = 0;
+    let symbolsCount = 0;
+    // Writing only the files that differ keeps the write lock short for other processes.
+    const changed: Array<{ filePath: string; symbols: RebuiltArtifactData["symbols"] }> = [];
+    for (const { filePath, content } of svc.filesRepo.iterateFileContents(artifactId)) {
+      filesRead += 1;
+      const symbols = extractSymbolsFromSource(filePath, content).map((symbol) => ({ filePath, ...symbol }));
+      symbolsCount += symbols.length;
+      if (symbolRowsKey(symbols) !== symbolRowsKey(svc.symbolsRepo.listSymbolsForFile(artifactId, filePath))) {
+        changed.push({ filePath, symbols });
+      }
+    }
+    if (filesRead !== meta.filesCount) return undefined;
+
+    for (const { filePath, symbols } of changed) {
+      svc.symbolsRepo.clearSymbolsForFile(artifactId, filePath);
+      svc.symbolsRepo.insertSymbolsForArtifact(artifactId, symbols);
+    }
+    svc.indexMetaRepo.upsert({
+      ...meta,
+      indexSchemaVersion: INDEX_SCHEMA_VERSION,
+      symbolsCount,
+      indexedAt: new Date().toISOString(),
+      indexDurationMs: Math.round(performance.now() - startedAt)
+    });
+    return svc.indexMetaRepo.get(artifactId);
+  }, "immediate")();
 }
 
 function toResolvedArtifact(artifact: ArtifactRow): ResolvedSourceArtifact {
@@ -464,10 +543,7 @@ export async function ingestIfNeeded(
   decompileDeclined?: () => Error,
   deferSourceIndex = false
 ): Promise<void> {
-  const existing = svc.artifactsRepo.getArtifact(resolved.artifactId);
-  if (existing?.binaryJarPath && existing.binaryJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)) {
-    resolved.binaryJarPath = existing.binaryJarPath;
-  }
+  let existing = svc.artifactsRepo.getArtifact(resolved.artifactId);
   const meta = svc.indexMetaRepo.get(resolved.artifactId);
   // Derive hasFiles from meta instead of a separate listFiles probe: when meta is
   // absent the reason is "missing_meta" regardless of hasFiles, and when present
@@ -483,7 +559,16 @@ export async function ingestIfNeeded(
     hasFiles,
     meta
   });
-  if (existing && reason === "already_current") {
+  let current = reason === "already_current";
+  if (reason === "schema_mismatch" && refreshSymbolsFromStoredText(svc, resolved.artifactId, resolved.artifactSignature)) {
+    current = true;
+    // Another process may have rebuilt the artifact while the refresh waited for its lock.
+    existing = svc.artifactsRepo.getArtifact(resolved.artifactId);
+  }
+  if (existing?.binaryJarPath && existing.binaryJarPath === binarySnapshotPath(svc.config.sqlitePath, resolved.artifactId)) {
+    resolved.binaryJarPath = existing.binaryJarPath;
+  }
+  if (existing && current) {
     reconcileShellState(resolved, existing);
     await reconcileMojangBinaryJar(svc, resolved);
     // The row's binary_jar_path tracks whatever the resolver just proved usable.

@@ -5,6 +5,9 @@
  * and source-service-get-class-members-status.test.ts so both slices share one
  * definition.
  */
+import type { TestContext } from "node:test";
+
+import type { SourceService } from "../../src/source-service.ts";
 
 export type ArtifactSeed = {
   artifactId: string;
@@ -84,6 +87,45 @@ export function seedIndexedArtifact(service: unknown, input: ArtifactSeed): void
     }))
   );
   repos.symbolsRepo.insertSymbolsForArtifact(input.artifactId, input.symbols);
+}
+
+/**
+ * Puts an indexed artifact into the state an older release left behind: its index
+ * version and symbol rows that today's extractor would not store. The marked
+ * hashes show whether a later call rewrote the file rows.
+ */
+export function ageIndex(service: SourceService, artifactId: string, indexSchemaVersion = 3): void {
+  service.db.prepare("UPDATE files SET content_hash = 'stored-before' WHERE artifact_id = ?").run([artifactId]);
+  const symbols = service.filesRepo.listFiles(artifactId, { limit: 1 }).items.map((filePath) => ({
+    filePath, symbolKind: "field", symbolName: "staleSymbol", qualifiedName: "stale.Owner", line: 1
+  }));
+  service.symbolsRepo.replaceSymbolsForArtifact(artifactId, symbols);
+  service.indexMetaRepo.upsert({
+    ...service.indexMetaRepo.get(artifactId)!, indexSchemaVersion, symbolsCount: symbols.length
+  });
+}
+
+/** Everything the index stores for an artifact, for comparing it before and after a call. */
+export function storedIndex(service: SourceService, artifactId: string) {
+  const rows = (table: string) => service.db
+    .prepare(`SELECT * FROM ${table} WHERE artifact_id = ? ORDER BY file_path`).all([artifactId]);
+  return { files: rows("files"), symbols: rows("symbols"), meta: service.indexMetaRepo.get(artifactId) };
+}
+
+/** Runs `step`, a commit on another connection, right before or after the next transaction of the service. */
+export function atNextTransaction(
+  t: TestContext, service: SourceService, when: "before" | "after", step: () => void
+): void {
+  const open = service.db.transaction.bind(service.db);
+  t.mock.method(service.db, "transaction", (...args: Parameters<typeof open>) => {
+    const run = open(...args);
+    return () => {
+      if (when === "before") step();
+      const result = run();
+      if (when === "after") step();
+      return result;
+    };
+  }, { times: 1 });
 }
 
 /** A signature-response context as the bytecode explorer reports it, for stubbed getSignature results. */

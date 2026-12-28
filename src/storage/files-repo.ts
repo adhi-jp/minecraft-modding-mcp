@@ -377,6 +377,10 @@ export class FilesRepo {
     };
   }
 
+  iterateFileContents(artifactId: string) {
+    return this.scanContentStmt.iterate(artifactId, "", -1);
+  }
+
   // An unfiltered scan needs every body until the crossing file. Stop the
   // SQLite iterator there, even in the middle of a page.
   scanContentPage(artifactId: string, after: string, limit: number, remainingBytes: number) {

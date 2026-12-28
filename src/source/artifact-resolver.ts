@@ -1924,7 +1924,7 @@ function decompileDeclinedError(input: {
   const version = input.minecraftVersion;
   return createError({
     code: ERROR_CODES.SOURCE_NOT_FOUND,
-    message: `No source jar was found for Minecraft ${version}, its decompiled source is not cached, and decompile is disabled.`,
+    message: `No source jar was found for Minecraft ${version}, no usable source index is available, and decompile is disabled.`,
     details: {
       ...details,
       version,

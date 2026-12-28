@@ -55,7 +55,9 @@ function escapeLikeLiteral(value: string): string {
 
 export class SymbolsRepo {
   private readonly deleteStmt;
+  private readonly deleteByFileStmt;
   private readonly insertStmt;
+  private readonly listByFileStmt;
   private readonly listByArtifactStmt;
   private readonly listByArtifactKindStmt;
   // Dynamic WHERE-clause builders produce a small bounded set of SQL strings;
@@ -66,6 +68,16 @@ export class SymbolsRepo {
   constructor(private readonly db: SqliteDatabase) {
     this.deleteStmt = this.db.prepare(`
       DELETE FROM symbols WHERE artifact_id = ?
+    `);
+
+    this.deleteByFileStmt = this.db.prepare(`
+      DELETE FROM symbols WHERE artifact_id = ? AND file_path = ?
+    `);
+
+    this.listByFileStmt = this.db.prepare<StoredSymbol>(`
+      SELECT file_path, symbol_kind, symbol_name, qualified_name, line
+      FROM symbols
+      WHERE artifact_id = ? AND file_path = ?
     `);
 
     this.insertStmt = this.db.prepare(`
@@ -107,6 +119,14 @@ export class SymbolsRepo {
 
   clearSymbolsForArtifact(artifactId: string): void {
     this.deleteStmt.run([artifactId]);
+  }
+
+  clearSymbolsForFile(artifactId: string, filePath: string): void {
+    this.deleteByFileStmt.run(artifactId, filePath);
+  }
+
+  listSymbolsForFile(artifactId: string, filePath: string): SymbolRow[] {
+    return this.listByFileStmt.all(artifactId, filePath).map((row) => toSymbolRow(artifactId, row));
   }
 
   insertSymbolsForArtifact(artifactId: string, symbols: IndexedSymbol[]): void {

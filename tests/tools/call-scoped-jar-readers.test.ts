@@ -657,10 +657,10 @@ test("a missed source in an indexed decompile skips the Java scan only while the
   assert.equal(__getZipOpenCount() - before, 1, "only the binary shape inspection opens the unchanged jar");
   assert.equal(decompile.mock.callCount(), 1);
 
-  // A stale index can no longer serve the fallback under false, but a real
+  // An index of a newer version cannot serve the fallback under false, but a real
   // bytecode miss in the same batch must keep its ordinary not-found status.
   const meta = service.indexMetaRepo.get(artifactId)!;
-  service.indexMetaRepo.upsert({ ...meta, indexSchemaVersion: meta.indexSchemaVersion - 1 });
+  service.indexMetaRepo.upsert({ ...meta, indexSchemaVersion: meta.indexSchemaVersion + 1 });
   const declined = await read([fqnOf(1), fqnOf(99)], false);
   assert.deepEqual(declined.result?.items.map((item: any) => [item.status, item.error?.code]), [
     ["unavailable", "ERR_DECOMPILE_DISABLED"], ["not_found", "ERR_CLASS_NOT_FOUND"]

@@ -11,7 +11,9 @@
  *    writes fixed sources shared by both paths.
  */
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -25,7 +27,7 @@ import { VersionService } from "../../src/version-service.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { withEnv } from "../helpers/env.ts";
 import { exactClassMapping, withVersionManifestStub } from "../helpers/source-service-fixtures.ts";
-import { seedIndexedArtifact, stubExplorer } from "../helpers/seed-artifact.ts";
+import { ageIndex, seedIndexedArtifact, storedIndex, stubExplorer } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
@@ -751,6 +753,64 @@ test("false reads a Minecraft version's cached decompiled source and refuses an 
     })
   );
 });
+
+for (const [label, targetKind, sourcesJar] of [
+  ["a binary jar", "jar", false],
+  ["a Minecraft version", "version", false],
+  ["a class missing from an incomplete sources jar", "jar", true]
+] as const) {
+  test(`false still serves the decompiled source of ${label} from an index of an older version`, async (t) => {
+    const version = "26.3";
+    const className = "net.minecraft.world.item.Item";
+    t.mock.method(javaRunner, "assertAvailable", async () => {});
+    const runs = t.mock.method(javaRunner, "run", async (options: JavaProcessOptions) => {
+      const outputDir = join(options.args.at(-1)!, "net/minecraft/world/item");
+      mkdirSync(outputDir, { recursive: true });
+      writeFileSync(join(outputDir, "Item.java"), "package net.minecraft.world.item;\npublic class Item {\n  public int decompiledMarker;\n}\n");
+      return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+    });
+    const fixtureRoot = mkdtempSync(join(root, "older-index-"));
+    const binary = join(fixtureRoot, "client.jar");
+    await createJar(binary, {
+      ...(targetKind === "version" ? {
+        "version.json": JSON.stringify({ id: version }),
+        "net/minecraft/SharedConstants.class": buildClassFile({ internalName: "net/minecraft/SharedConstants" })
+      } : {}),
+      "net/minecraft/world/item/Item.class": buildClassFile({ internalName: "net/minecraft/world/item/Item" })
+    });
+    if (sourcesJar) await createJar(join(fixtureRoot, "client-sources.jar"), { "a/Other.java": "package a;\npublic class Other {}\n" });
+    const config = buildTestConfig(fixtureRoot, { vineflowerJarPath });
+    const request = {
+      target: targetKind === "version" ? { kind: "version", version } : { kind: "jar", jarPath: binary },
+      classes: [className], mode: "full"
+    };
+
+    await withEnv({ MCP_VINEFLOWER_JAR_PATH: vineflowerJarPath }, () =>
+      withVersionManifestStub({ version, clientJarBytes: readFileSync(binary) }, async () => {
+        const older = new SourceService(config);
+        const indexed = await injected("source-read", request, older);
+        assert.equal(indexed.result?.items?.[0]?.status, "ok", JSON.stringify(indexed));
+        assert.equal(runs.mock.callCount(), 1, "positive control: the default call decompiles");
+        const artifactId = indexed.result!.items![0]!.artifactId ?? indexed.result!.artifact.artifactId;
+        assert.equal(older.getArtifact(artifactId).isDecompiled, true);
+        ageIndex(older, artifactId);
+        const before = storedIndex(older, artifactId);
+        rmSync(join(config.cacheDir, "decompiled"), { recursive: true });
+
+        const service = new SourceService(config);
+        const served = await injected("source-read", { ...request, allowDecompile: false }, service);
+        assert.equal(served.error, undefined, JSON.stringify(served));
+        assert.deepEqual(served.result, indexed.result, "false serves what the default call served before the upgrade");
+        const search = async (query: string) =>
+          (await service.searchClassSource({ artifactId, query, intent: "symbol" })).hits.map((hit) => hit.symbol?.symbolName);
+        assert.deepEqual(await search("decompiledMarker"), ["decompiledMarker"]);
+        assert.deepEqual(await search("staleSymbol"), []);
+        assert.deepEqual(storedIndex(service, artifactId).files, before.files);
+        assert.equal(runs.mock.callCount(), 1, "no decompiler runs");
+      })
+    );
+  });
+}
 
 test("source-read suggests class spellings without distant word extensions", async () => {
   const service = new SourceService(buildTestConfig(mkdtempSync(join(root, "class-spellings-"))));
