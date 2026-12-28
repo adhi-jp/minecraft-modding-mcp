@@ -55,6 +55,7 @@ import {
   getProcessWorkspaceContextCache,
   type WorkspaceContextCache
 } from "./workspace-context-cache.js";
+import { OptionalLookup } from "./optional-lookup.js";
 import type {
   AccessTransformerNamespace,
   ArtifactProvenance,
@@ -752,6 +753,8 @@ export class SourceService {
   readonly mappingService: MappingService;
   readonly workspaceMappingService: WorkspaceMappingService;
   readonly workspaceContextCache: WorkspaceContextCache;
+  /** Asks Mojang which library versions a Minecraft version ships, to add advice to a reply. */
+  readonly shippedLibraryLookup: OptionalLookup;
   readonly explorerService: MinecraftExplorerService;
   readonly registryService: RegistryService;
   readonly versionDiffService: VersionDiffService;
@@ -762,7 +765,7 @@ export class SourceService {
   constructor(
     explicitConfig?: Config,
     metrics = new RuntimeMetrics(),
-    deps: { workspaceContextCache?: WorkspaceContextCache } = {}
+    deps: { workspaceContextCache?: WorkspaceContextCache; shippedLibraryLookup?: OptionalLookup } = {}
   ) {
     this.config = explicitConfig ?? loadConfig();
     this.metrics = metrics;
@@ -770,6 +773,7 @@ export class SourceService {
     this.mappingService = new MappingService(this.config, this.versionService);
     this.workspaceMappingService = new WorkspaceMappingService();
     this.workspaceContextCache = deps.workspaceContextCache ?? getProcessWorkspaceContextCache();
+    this.shippedLibraryLookup = deps.shippedLibraryLookup ?? new OptionalLookup(2_000);
     this.explorerService = new MinecraftExplorerService(this.config);
     this.registryService = new RegistryService(this.config, this.versionService);
     this.versionDiffService = new VersionDiffService(this.config, this.versionService, this.registryService);

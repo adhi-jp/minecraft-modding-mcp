@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
 import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { CallScope, runInCallScope } from "../../src/call-scope.ts";
 import { ERROR_CODES } from "../../src/errors.ts";
 import { parseCoordinate } from "../../src/maven-resolver.ts";
+import { OptionalLookup } from "../../src/optional-lookup.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { createWorkspaceContextCache } from "../../src/workspace-context-cache.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
@@ -339,6 +343,149 @@ test("the only cached version of an undeclared library warns on every call when 
     assert.deepEqual(await resolve(), same);
     assert.equal(lookups, 1, "a version that needs no warning is cached");
   });
+});
+
+/** How long a call would take that waits for a silent host although it should not. */
+const METADATA_HOLD_MS = 10_000;
+/** Below that by far, and far above what a call without a wait takes on a slow machine. */
+const METADATA_SOON_MS = 4_000;
+
+/**
+ * A project on Minecraft 1.21.10, which ships Brigadier 1.3.10, with the
+ * `cached` versions in Gradle's module cache, and Mojang's metadata host on a real socket.
+ * `respond` handles each request to it; `answer` gives the good reply.
+ * `resolve` can lower the time that its call may wait.
+ */
+async function withMetadataHost(
+  respond: (response: ServerResponse, answer: () => void, request: number) => void,
+  body: (host: {
+    resolve: (waitMs?: number) => Promise<{ warnings: string[]; cacheHit: boolean }>;
+    lookup: OptionalLookup;
+    requests: () => number;
+  }) => Promise<void>,
+  { cached = ["1.3.11"], listed = "1.21.10", shipped = "1.3.10" } = {}
+): Promise<void> {
+  const projectPath = await makeHost();
+  const home = join(projectPath, ".gradle");
+  const target = { kind: "dependency", group: "com.mojang", name: "brigadier" } as const;
+  for (const version of cached) {
+    await mkdir(join(home, "caches/modules-2/files-2.1/com.mojang/brigadier", version), { recursive: true });
+  }
+  await writeFile(join(projectPath, "gradle.properties"), "minecraft_version=1.21.10\n");
+  let requests = 0;
+  const server = createHttpServer((request, response) => {
+    requests += 1;
+    respond(response, () => response.end(JSON.stringify(
+      request.url === "/manifest"
+        ? { versions: [{ id: listed, type: "release", url: `${origin}/version` }] }
+        : { libraries: [{ name: `com.mojang:brigadier:${shipped}` }] }
+    )), requests);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const lookup = new OptionalLookup(METADATA_HOLD_MS);
+  try {
+    await withEnv({ MCP_VERSION_MANIFEST_URL: `${origin}/manifest` }, () => withGradleUserHome(home, async () => {
+      const service = new SourceService(buildTestConfig(projectPath, { fetchTimeoutMs: METADATA_HOLD_MS }), undefined, {
+        workspaceContextCache: createWorkspaceContextCache(),
+        shippedLibraryLookup: lookup
+      });
+      await body({
+        resolve: (waitMs = METADATA_HOLD_MS) => runInCallScope(new CallScope(waitMs), async () => {
+          const { warnings, provenance } = await service.synthesizeDependencyTarget({ projectPath, target }, target);
+          return { warnings, cacheHit: provenance.cacheHit };
+        }),
+        lookup,
+        requests: () => requests
+      });
+    }));
+  } finally {
+    server.close();
+    server.closeAllConnections();
+    await lookup.idle();
+    await rm(projectPath, { recursive: true, force: true });
+  }
+}
+
+/** Runs a call against a host that would hold it for METADATA_HOLD_MS. */
+async function notHeld<T>(name: string, run: () => Promise<T>): Promise<T> {
+  const startedAt = performance.now();
+  const value = await run();
+  const ms = performance.now() - startedAt;
+  assert.ok(ms < METADATA_SOON_MS, `the ${name} call took ${ms} ms`);
+  return value;
+}
+
+test("silent version metadata delays a dependency once, and the advice appears after it answers", async () => {
+  const held: Array<() => void> = [];
+  let silent = true;
+  await withMetadataHost((_response, answer) => (silent ? held.push(answer) : answer()), async ({ resolve, lookup, requests }) => {
+    const first = await notHeld("first", () => resolve(300));
+    const second = await notHeld("second", () => resolve());
+    assert.equal(requests(), 1);
+    assert.deepEqual([first.warnings, second.warnings, second.cacheHit], [[], [], false], "a missing warning is not remembered");
+
+    silent = false;
+    for (const answer of held) answer();
+    await lookup.idle();
+    const { warnings } = await resolve();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /resolved to 1\.3\.11, .* but Minecraft 1\.21\.10 ships 1\.3\.10\./);
+    assert.equal(requests(), 2, "metadata in memory is used without a request");
+  });
+});
+
+test("silent version metadata delays the error for an unresolved version once", async () => {
+  await withMetadataHost(() => {}, async ({ resolve, requests }) => {
+    const unresolved = expectAppErrorCode(ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED);
+    await notHeld("first", () => assert.rejects(resolve(300), unresolved));
+    await notHeld("second", () => assert.rejects(resolve(), unresolved));
+    assert.equal(requests(), 1);
+  }, { cached: ["1.3.10", "1.3.11"] });
+});
+
+test("version metadata is asked again at once after a quick failure, and only once", async () => {
+  await withMetadataHost((response, answer, request) => (request === 1 ? response.destroy() : answer()), async ({ resolve, requests }) => {
+    assert.equal((await resolve()).warnings.length, 1);
+    assert.equal(requests(), 3, "the failed request, its repetition and the version's details");
+  });
+
+  await withMetadataHost((response) => response.writeHead(503).end(), async ({ resolve, requests }) => {
+    const { warnings, cacheHit } = await resolve();
+    assert.deepEqual([warnings, cacheHit], [[], false]);
+    assert.equal((await resolve()).cacheHit, false);
+    assert.equal(requests(), 2, "the second call asks nothing");
+  });
+});
+
+test("malformed version metadata neither fails a call nor hides the warning that good metadata gives", async () => {
+  const [manifest, details] = [1, 2];
+  for (const [malformed, body] of [
+    [manifest, "{}"], [manifest, '{"versions":[null]}'], [details, '{"libraries":{}}'], [details, "{}"], [details, "null"]
+  ] as const) {
+    let broken = true;
+    await withMetadataHost((response, answer, request) => (
+      broken && request >= malformed ? response.end(body) : answer()
+    ), async ({ resolve, lookup }) => {
+      for (const call of ["first", "second"]) {
+        assert.deepEqual(await resolve(), { warnings: [], cacheHit: false }, `${body}, ${call} call`);
+      }
+      assert.equal(await lookup.ask("other", METADATA_HOLD_MS, async () => ({ value: "asked", answered: true })), undefined, "suspended");
+      broken = false;
+      lookup.reset();
+      assert.equal((await resolve()).warnings.length, 1, body);
+    });
+  }
+});
+
+test("an answer without advice lets the version be cached, also when Mojang does not list the Minecraft version", async () => {
+  for (const variant of [{ listed: "1.21.9" }, { shipped: "1.3.11" }]) {
+    await withMetadataHost((_response, answer) => answer(), async ({ resolve, lookup }) => {
+      assert.deepEqual((await resolve()).warnings, []);
+      assert.equal((await resolve()).cacheHit, true, JSON.stringify(variant));
+      assert.equal(await lookup.ask("next", METADATA_HOLD_MS, async () => ({ value: "asked", answered: true })), "asked");
+    }, variant);
+  }
 });
 
 test("a known umbrella property guides ambiguous module resolution without supplying its version", async (t) => {

@@ -20,12 +20,14 @@ import { join } from "node:path";
 import test, { after, before } from "node:test";
 
 import { buildClassFile } from "../helpers/classfile.ts";
+import { withGlobalFetch } from "../helpers/env.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
 import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 import { createError, ERROR_CODES } from "../../src/errors.ts";
+import { minecraftLibraryLookup } from "../../src/source-resolver.ts";
 import { SourceService } from "../../src/source-service.ts";
 import { heavyToolExecutionGate } from "../../src/tool-execution-gate.ts";
 import { ALIAS_TOOL_INVENTORY } from "../../src/tools/inventory.ts";
@@ -650,6 +652,61 @@ test("a dependency version the caller wrote that is not found says how to use th
   const hint = withProject.envelope.error!.hints!.join(" ");
   assert.ok(hint.endsWith(`${PROJECT_VERSION_HINT_OPENING}${PROJECT_VERSION_HINT_CLOSING}`), hint);
   assert.doesNotMatch(hint, /pass projectPath/, "the target already carries projectPath");
+});
+
+test("a library that Mojang's failing repository leaves without original sources says so, and an error names that repository", async (t) => {
+  t.after(() => minecraftLibraryLookup.reset());
+  const dir = mkdtempSync(join(root, "failing-library-host-"));
+  const vineflowerJarPath = join(dir, "vineflower.jar");
+  writeFileSync(vineflowerJarPath, "PK");
+  await createJar(join(dir, "m2/com/mojang/demo-lib/1.0/demo-lib-1.0.jar"), {
+    "demo/Demo.class": buildClassFile({ internalName: "demo/Demo" })
+  });
+  mockJavaRunner(async ({ args }) => {
+    mkdirSync(join(args.at(-1)!, "demo"), { recursive: true });
+    writeFileSync(join(args.at(-1)!, "demo/Demo.java"), "package demo;\npublic class Demo {}");
+    return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+  });
+  const service = new SourceService(buildTestConfig(dir, {
+    vineflowerJarPath, minecraftLibraryRepo: "https://libraries.minecraft.net", sourceRepos: ["https://repo.example.test"]
+  }));
+  const runtime = { ...injectedRuntime(service), config: service.config };
+  const call = async (tool: string, params: Record<string, unknown>) =>
+    (await runCatalogTool(CATALOG_TOOL_SPECS.find((entry) => entry.name === tool)!, params, runtime)).structuredContent as Envelope;
+  const target = { kind: "coordinate", coordinate: "com.mojang:demo-lib:1.0" };
+  const failing = (async (input: string | URL | Request) =>
+    new Response("", { status: String(input).startsWith("https://libraries.minecraft.net/") ? 503 : 404 })) as typeof fetch;
+
+  await withGlobalFetch(failing, async () => {
+    for (const [tool, params] of [["member-list", { classes: ["demo.Demo"] }], ["source-read", { classes: ["demo.Demo"] }]] as const) {
+      const reply = await call(tool, { target, ...params });
+      assert.equal(reply.result?.items[0].status, "ok", JSON.stringify(reply));
+      assert.deepEqual(reply.meta.warnings, [{
+        code: "original-sources-unavailable",
+        severity: "info",
+        message:
+          "The original sources of com.mojang:demo-lib:1.0 could not be fetched from Mojang's repository, so its local JAR is used instead. " +
+          "The same target can later return the original sources, under another artifactId and with other line numbers. " +
+          "To keep reading the local JAR, target this reply's artifactId."
+      }], tool);
+    }
+
+    const declined = (await call("artifact-resolve", { target, allowDecompile: false })).error!;
+    assert.equal(declined.code, "ERR_REPO_FETCH_FAILED");
+    assert.deepEqual(declined.hints, [
+      "Mojang's repository (https://libraries.minecraft.net) is currently unavailable. " +
+        "Repeat the call in about a minute to get the original sources, or allow decompilation to read the local JAR."
+    ]);
+
+    const missing = (await call("class-find", {
+      target: { kind: "dependency", group: "com.mojang", name: "demo-lib", dependencyVersion: "2.0" },
+      className: "Demo"
+    })).error!;
+    assert.equal(missing.code, "ERR_REPO_FETCH_FAILED");
+    assert.deepEqual(missing.hints, [
+      "Mojang's repository (https://libraries.minecraft.net) answered with HTTP status 503. Repeat the call later."
+    ], "no advice about the version, which may well exist");
+  });
 });
 
 test("a binary-only dependency with decompilation disabled gets source recovery advice for the requested version", async () => {

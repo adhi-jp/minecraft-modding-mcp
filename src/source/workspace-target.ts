@@ -2,8 +2,9 @@ import { resolve as resolvePath } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { dependencyTargetsDisabled } from "../config.js";
-import { ERROR_CODES, createError } from "../errors.js";
+import { ERROR_CODES, createError, isAppError } from "../errors.js";
 import { normalizeOptionalProjectPath } from "../gradle-paths.js";
+import type { LookupAttempt } from "../optional-lookup.js";
 import type { SourceService } from "../source-service.js";
 import type {
   ArtifactScope,
@@ -250,31 +251,62 @@ export async function synthesizeWorkspaceTarget(
   };
 }
 
+/** A failure that came faster than this is worth one more request at once. */
+const QUICK_FAILURE_MS = 1_000;
+
+/** One attempt to read a version's libraries from Mojang. A version that Mojang does not list is an answer too. */
+async function requestVersionLibraries(
+  svc: SourceService,
+  minecraftVersion: string
+): Promise<LookupAttempt<string[] | undefined>> {
+  const startedAt = performance.now();
+  for (let isRetry = false; ; isRetry = true) {
+    try {
+      return { answered: true, value: await svc.getVersionLibraries(minecraftVersion) };
+    } catch (caught) {
+      const code = isAppError(caught) ? caught.code : undefined;
+      if (code === ERROR_CODES.VERSION_NOT_FOUND) {
+        // Known only when the manifest does not list the version; the code also stands for an unreadable version document.
+        const known = svc.versionService.knownVersionLibraries(minecraftVersion);
+        if (known) return { answered: true, value: known };
+      } else if (code !== ERROR_CODES.REPO_FETCH_FAILED) {
+        return { answered: undefined, value: undefined };
+      }
+      if (isRetry || performance.now() - startedAt >= QUICK_FAILURE_MS) return { answered: false, value: undefined };
+    }
+  }
+}
+
 /**
  * The version of `group:name` that the project's Minecraft version ships, when
  * its metadata lists exactly one. It only adds advice to an error or a success,
- * so a failed lookup (offline, unknown version) counts as no answer.
+ * so a call goes on without it when Mojang does not answer; `unavailable` then
+ * says that there may be advice to give.
  */
 async function findShippedLibraryVersion(
   svc: SourceService,
   projectPath: string,
   group: string,
   name: string
-): Promise<{ minecraftVersion: string; version: string } | undefined> {
-  try {
-    const minecraftVersion = await svc.workspaceMappingService.detectProjectMinecraftVersion(projectPath);
-    if (!minecraftVersion) return undefined;
-    const prefix = `${group}:${name}:`;
-    const versions = new Set(
-      (await svc.getVersionLibraries(minecraftVersion))
-        .filter((library) => library.startsWith(prefix))
-        .map((library) => library.slice(prefix.length).split(":")[0])
-    );
-    const [version] = versions;
-    return version && versions.size === 1 ? { minecraftVersion, version } : undefined;
-  } catch {
-    return undefined;
-  }
+): Promise<{ shipped?: { minecraftVersion: string; version: string }; unavailable?: boolean }> {
+  const minecraftVersion = await svc.workspaceMappingService
+    .detectProjectMinecraftVersion(projectPath)
+    .catch(() => undefined);
+  if (!minecraftVersion) return {};
+  const libraries =
+    svc.versionService.knownVersionLibraries(minecraftVersion) ??
+    (await svc.shippedLibraryLookup.ask(minecraftVersion, svc.config.fetchTimeoutMs, () =>
+      requestVersionLibraries(svc, minecraftVersion)
+    ));
+  if (!libraries) return { unavailable: true };
+  const prefix = `${group}:${name}:`;
+  const versions = new Set(
+    libraries
+      .filter((library) => library.startsWith(prefix))
+      .map((library) => library.slice(prefix.length).split(":")[0])
+  );
+  const [version] = versions;
+  return version && versions.size === 1 ? { shipped: { minecraftVersion, version } } : {};
 }
 
 export async function synthesizeDependencyTarget(
@@ -429,7 +461,7 @@ export async function synthesizeDependencyTarget(
       ? `Multiple cached versions for ${group}:${name} in the modules-2 cache (${result.candidatesSeen.join(", ")}). Neither gradle.properties nor build.gradle(.kts) identified a single version.`
       : `Could not resolve a version for dependency ${group}:${name} from gradle.properties, build.gradle(.kts), or the modules-2 cache.`;
     const { umbrella } = result;
-    const shipped = umbrella ? undefined : await findShippedLibraryVersion(svc, projectPath, group, name);
+    const shipped = umbrella ? undefined : (await findShippedLibraryVersion(svc, projectPath, group, name)).shipped;
     const nextAction = umbrella
       ? `Resolve ${group}:${umbrella.name} with resolve-artifact. Its jar can bundle ${name}. ` +
         'Use the suggested target and projectPath with find-class and get-class-source. Add include: ["provenance"] to resolve-artifact to see provenance.nestedJars. ' +
@@ -495,8 +527,10 @@ export async function synthesizeDependencyTarget(
   }
 
   const warnings: string[] = [];
+  let mayLackWarning = false;
   if (result.source.startsWith("modules-2:")) {
-    const shipped = await findShippedLibraryVersion(svc, projectPath, group, name);
+    const { shipped, unavailable } = await findShippedLibraryVersion(svc, projectPath, group, name);
+    mayLackWarning = unavailable === true;
     if (shipped && shipped.version !== result.version) {
       warnings.push(
         `${group}:${name} resolved to ${result.version}, the only version in Gradle's module cache, but Minecraft ${shipped.minecraftVersion} ships ${shipped.version}. ` +
@@ -505,8 +539,8 @@ export async function synthesizeDependencyTarget(
     }
   }
 
-  // The cache holds the version without its warning, so a version that warns is not cached.
-  if (warnings.length === 0) {
+  // The cache holds the version without its warning, so a version that warns, or may have to, is not cached.
+  if (warnings.length === 0 && !mayLackWarning) {
     const latest = svc.workspaceContextCache.read(projectPath);
     const dependencyVersions = new Map(latest?.dependencyVersions);
     dependencyVersions.set(cacheKey, result.version);

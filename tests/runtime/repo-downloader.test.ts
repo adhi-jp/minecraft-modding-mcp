@@ -770,6 +770,79 @@ test("downloadToCache keeps credentials, query and fragment out of a failed down
   );
 });
 
+test("a downloadToCache retry window ends the call at once when no attempt can start inside it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "download-retry-window-"));
+  const attempts = async (respond: () => Promise<Response>, options: { retryWindowMs: number; timeoutMs?: number }) => {
+    let requests = 0;
+    const startedAt = performance.now();
+    const outcome = await downloadToCache("https://repo.example.test/demo.jar", join(root, "demo.jar"), {
+      retries: 2,
+      ...options,
+      fetchFn: (async (_input: unknown, init?: RequestInit) => {
+        requests += 1;
+        return await Promise.race([
+          respond(),
+          new Promise<never>((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted"))))
+        ]);
+      }) as typeof fetch
+    }).catch((error: { code?: string }) => error);
+    return { requests, outcome, ms: performance.now() - startedAt };
+  };
+
+  const pausing = await attempts(
+    async () => new Response("busy", { status: 503, headers: { "retry-after": "20" } }),
+    { retryWindowMs: 10_000 }
+  );
+  assert.deepEqual([pausing.requests, pausing.outcome], [1, { ok: false, statusCode: 503 }]);
+  assert.ok(pausing.ms < 10_000, `took ${pausing.ms} ms, although the pause asked for is 20 s`);
+
+  const silent = await attempts(() => new Promise<never>(() => {}), { retryWindowMs: 50, timeoutMs: 150 });
+  assert.equal(silent.requests, 1, "the first attempt outlasted the window");
+  assert.equal((silent.outcome as { code?: string }).code, ERROR_CODES.REPO_FETCH_FAILED);
+
+  const refused = await attempts(async () => { throw new TypeError("fetch failed"); }, { retryWindowMs: 10_000 });
+  assert.equal(refused.requests, 3, "quick failures are still retried");
+});
+
+test("downloadToCache can limit a whole attempt, so that a body that trickles without end stops", async () => {
+  const root = await mkdtemp(join(tmpdir(), "download-whole-attempt-"));
+  let requests = 0;
+  let chunks = 0;
+  const fetchFn = (async (_input: unknown, init?: RequestInit) => {
+    requests += 1;
+    return new Response(new ReadableStream({
+      start(controller) {
+        const trickle = setInterval(() => {
+          chunks += 1;
+          controller.enqueue(new Uint8Array(1));
+        }, 10);
+        // Without a limit on the whole attempt the download then succeeds, and the test fails instead of hanging.
+        const end = setTimeout(() => {
+          clearInterval(trickle);
+          controller.close();
+        }, 6_000);
+        init!.signal!.addEventListener("abort", () => {
+          clearInterval(trickle);
+          clearTimeout(end);
+        });
+      }
+    }));
+  }) as typeof fetch;
+  await assert.rejects(
+    downloadToCache("https://repo.example.test/endless.jar", join(root, "endless.jar"), {
+      retries: 0, timeoutMs: 1_000, limitWholeAttempt: true, fetchFn
+    }),
+    (error: Error & { code?: string }) => {
+      assert.equal(error.code, ERROR_CODES.REPO_FETCH_FAILED);
+      assert.match(error.message, /not complete after 1000 ms\.$/);
+      return true;
+    }
+  );
+  assert.equal(requests, 1);
+  assert.ok(chunks >= 5, `data kept arriving: ${chunks} chunks`);
+  assert.deepEqual(await readdir(root), [], "no partial file stays");
+});
+
 test("resolveCachedDownload(immutable) adopts an already-cached jar that has no sidecar without touching the network", async () => {
   const root = await mkdtemp(join(tmpdir(), "downloader-immutable-legacy-"));
   const destination = join(root, "legacy.jar");

@@ -75,7 +75,14 @@ interface DownloadOptions {
    * timeout leaves it unset, so the reply names nothing a user cannot change.
    */
   timeoutSetting?: string;
+  /** Makes `timeoutMs` limit each attempt as a whole, so that a body that trickles without end still stops. */
+  limitWholeAttempt?: boolean;
   retries?: number;
+  /**
+   * No further attempt starts once this much time has passed since the first
+   * one, and a pause that would end later ends the call at once.
+   */
+  retryWindowMs?: number;
   fetchFn?: typeof fetch;
   /**
    * Extra request headers, e.g. the conditional validators of a revalidation.
@@ -152,7 +159,7 @@ interface CachedDownloadFailure {
  * caller cannot accidentally derive a different identity for a cache hit than
  * for a fresh download.
  */
-type CachedDownloadResult = CachedDownloadSuccess | CachedDownloadFailure;
+export type CachedDownloadResult = CachedDownloadSuccess | CachedDownloadFailure;
 
 /**
  * Sidecar schema generation.
@@ -665,7 +672,7 @@ function downloadFailure(
   url: string,
   timedOut: boolean,
   timeoutMs: number,
-  timeoutSetting: string | undefined
+  { timeoutSetting, limitWholeAttempt }: DownloadOptions
 ): Error {
   if (isAppError(error)) {
     return error;
@@ -684,7 +691,9 @@ function downloadFailure(
   if (timedOut) {
     return createError({
       code: ERROR_CODES.REPO_FETCH_FAILED,
-      message: `Download timed out for "${safeUrl}": no response or data for ${timeoutMs} ms.`,
+      message:
+        `Download timed out for "${safeUrl}": ` +
+        (limitWholeAttempt ? `not complete after ${timeoutMs} ms.` : `no response or data for ${timeoutMs} ms.`),
       details: {
         url: safeUrl,
         timeoutMs,
@@ -1110,6 +1119,35 @@ function cachedByteCount(filePath: string): number {
 }
 
 /**
+ * What is known about an immutable url without a request: the cached bytes, or
+ * a rejection that is still remembered. Undefined when only the repository can
+ * tell.
+ */
+export async function recallImmutableDownload(
+  url: string,
+  destinationPath: string,
+  artifactKind: DownloadArtifactKind
+): Promise<CachedDownloadResult | undefined> {
+  if (cachedByteCount(destinationPath) > 0) {
+    const hit = await cachedBytesResult(url, destinationPath, readDownloadSidecar(destinationPath, url), "hit");
+    if (hit) {
+      return hit;
+    }
+    // The bytes were pruned or replaced between the stat that found them and
+    // the hash that would have described them. An entry that is not there is a
+    // cache miss - failing here would hand the caller's repository loop an
+    // ENOENT as its reason to fail over.
+  }
+
+  // A repository's definitive answer about this url, still inside its window.
+  // Below the cached-bytes hit on purpose: bytes we hold outrank a remembered
+  // refusal, and the 404 leg of `resolveCachedDownload` deliberately keeps the
+  // bytes it found. Only immutable urls are ever recorded, so this can never
+  // answer for a -SNAPSHOT.
+  return readRememberedRejection(url, destinationPath, artifactKind, Date.now());
+}
+
+/**
  * Resolve a URL into a cached file, deciding here - inside the module that owns
  * the download cache - whether the network is needed at all.
  *
@@ -1152,31 +1190,14 @@ export async function resolveCachedDownload(
   requireHttpUrl(url);
 
   const { freshness, artifactKind = "binary", ...downloadOptions } = options;
+  if (freshness === "immutable") {
+    const known = await recallImmutableDownload(url, destinationPath, artifactKind);
+    if (known !== undefined) {
+      return known;
+    }
+  }
   const hasCachedBytes = cachedByteCount(destinationPath) > 0;
   const sidecar = hasCachedBytes ? readDownloadSidecar(destinationPath, url) : undefined;
-
-  if (hasCachedBytes && freshness === "immutable") {
-    const hit = await cachedBytesResult(url, destinationPath, sidecar, "hit");
-    if (hit) {
-      return hit;
-    }
-    // The bytes were pruned or replaced between the stat that found them and
-    // the hash that would have described them. An entry that is not there is a
-    // cache miss, so fall through to the transfer below - failing here would
-    // hand the caller's repository loop an ENOENT as its reason to fail over.
-  }
-
-  if (freshness === "immutable") {
-    // A repository's definitive answer about this url, still inside its window.
-    // Below the cached-bytes hit above on purpose: bytes we hold outrank a
-    // remembered refusal, and the 404 leg further down deliberately keeps the
-    // bytes it found. Only immutable urls are ever recorded, so this can never
-    // answer for a -SNAPSHOT.
-    const remembered = readRememberedRejection(url, destinationPath, artifactKind, Date.now());
-    if (remembered !== undefined) {
-      return remembered;
-    }
-  }
 
   const conditionalHeaders = freshness === "revalidate" ? conditionalHeadersFor(sidecar) : undefined;
 
@@ -1481,13 +1502,19 @@ export async function downloadToCache(
   mkdirSync(dirname(destinationPath), { recursive: true });
 
   let attempt = 0;
+  const startedAt = performance.now();
+  const mayRetryAfter = (pauseMs: number): boolean =>
+    attempt < maxRetries &&
+    (opts.retryWindowMs === undefined || performance.now() - startedAt + pauseMs <= opts.retryWindowMs);
   while (true) {
-    // The timer bounds idle time, not the whole attempt: it is re-armed when
-    // the response arrives and on every body chunk, so a slow but live
-    // transfer runs to completion while a stalled request or body aborts.
+    // Unless the caller limits the whole attempt, the timer bounds idle time:
+    // it is re-armed when the response arrives and on every body chunk, so a
+    // slow but live transfer runs to completion while a stalled request or
+    // body aborts.
     const timeout = new AbortController();
     let timer = setTimeout(() => timeout.abort(), timeoutMs);
     const rearmTimeout = (): void => {
+      if (opts.limitWholeAttempt) return;
       clearTimeout(timer);
       timer = setTimeout(() => timeout.abort(), timeoutMs);
     };
@@ -1521,11 +1548,6 @@ export async function downloadToCache(
       }
 
       if (status === 429 || (status >= 500 && status < 600)) {
-        if (attempt >= maxRetries) {
-          releaseBody(response);
-          return { ok: false, statusCode: status };
-        }
-
         // A repository-supplied Retry-After is a hint, not a mandate: an
         // unreasonable value (or a hostile one) must not stall the caller far
         // past what a retry is worth, so it is capped rather than trusted whole.
@@ -1534,6 +1556,9 @@ export async function downloadToCache(
           resolveRetryAfterMs(response.headers.get("retry-after"), Date.now()) ??
           retryDelay(200, attempt);
         releaseBody(response);
+        if (!mayRetryAfter(waitMs)) {
+          return { ok: false, statusCode: status };
+        }
         await sleep(waitMs);
         attempt += 1;
         continue;
@@ -1646,17 +1671,18 @@ export async function downloadToCache(
       // fault: the next attempt fetches the same oversized body and is refused
       // at the same byte. Retrying it would triple the bandwidth the ceiling
       // exists to save, so it leaves the loop immediately.
-      if (isDownloadLimitError(caughtError) || attempt >= maxRetries) {
+      const pauseMs = retryDelay(200, attempt);
+      if (isDownloadLimitError(caughtError) || !mayRetryAfter(pauseMs)) {
         throw downloadFailure(
           caughtError,
           url,
           timeout.signal.aborted,
           timeoutMs,
-          opts.timeoutSetting
+          opts
         );
       }
 
-      await sleep(retryDelay(200, attempt));
+      await sleep(pauseMs);
       attempt += 1;
     } finally {
       clearTimeout(timer);

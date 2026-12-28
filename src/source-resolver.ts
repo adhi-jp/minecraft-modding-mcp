@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve as resolvePath, sep } from "node:path"
 
 import fastGlob from "fast-glob";
 
+import { recordCallWarnings } from "./call-scope.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { resolveGradleUserHomePath } from "./gradle-paths.js";
 import type {
@@ -23,10 +24,13 @@ import {
   normalizedCoordinateValue,
   type MavenCoordinate
 } from "./maven-resolver.js";
+import { OptionalLookup, type LookupAttempt } from "./optional-lookup.js";
 import {
   defaultDownloadPath,
   discardCachedDownload,
+  recallImmutableDownload,
   resolveCachedDownload,
+  type CachedDownloadResult,
   type CacheFreshness
 } from "./repo-downloader.js";
 import { buildJarCacheIdentity, normalizeJarPath } from "./path-resolver.js";
@@ -695,6 +699,8 @@ export interface ResolveSourceTargetOptions {
    * from its contents without walking the archive a second time.
    */
   onSubjectJarScanned?: (scan: JavaSourceScan) => void;
+  /** Replaces {@link minecraftLibraryLookup}, for tests that must not share its state. */
+  minecraftLibraryLookup?: OptionalLookup;
   onRepoFailover?: (event: {
     stage: "source" | "binary";
     repoUrl: string;
@@ -793,11 +799,150 @@ function describeThrownRepoFailure(
   return failure;
 }
 
+/**
+ * Whether Mojang's repository answers, as far as this process knows. A call
+ * that can go on without it waits at most five seconds, and one that cannot
+ * starts no retry after that time.
+ */
+export const minecraftLibraryLookup = new OptionalLookup(5_000);
+
+/** What Mojang's repository, or the download cache in its place, told about one jar of a library. */
+type LibraryJarOutcome =
+  | { kind: "found"; url: string; jarPath: string; contentSha256: string; archive?: BinaryJarArchive }
+  | { kind: "absent" }
+  /** The repository gave no usable answer; `problem` says so, with the repository as its subject. */
+  | { kind: "unavailable"; failure: RepoAttemptFailure; problem: string }
+  /** The failure lies on this side, such as a size limit or a cache file that cannot be read. */
+  | { kind: "failed"; failure: RepoAttemptFailure };
+
+/**
+ * The first of `urls` that holds a usable jar: a readable archive, and for
+ * sources one with Java sources in it. Undefined when `download` returns
+ * nothing for a url that decides the outcome.
+ */
+async function findLibraryJar(
+  stage: "source" | "binary",
+  urls: string[],
+  cacheDir: string,
+  download: (url: string, destinationPath: string) => Promise<CachedDownloadResult | undefined>
+): Promise<LibraryJarOutcome | undefined> {
+  for (const url of urls) {
+    const destinationPath = defaultDownloadPath(cacheDir, url);
+    let result: CachedDownloadResult | undefined;
+    try {
+      result = await download(url, destinationPath);
+    } catch (caughtError) {
+      const failure = describeThrownRepoFailure(stage, url, caughtError, destinationPath);
+      if (failure.code !== ERROR_CODES.REPO_FETCH_FAILED) return { kind: "failed", failure };
+      // Of the transfer failures, only a timeout names a setting to raise.
+      const problem = failure.nextAction ? "did not deliver the file in time" : "could not be reached";
+      return { kind: "unavailable", failure, problem };
+    }
+    if (result === undefined) return undefined;
+
+    const { statusCode } = result;
+    if (result.ok) {
+      const { path: jarPath, contentSha256 } = result;
+      if (stage === "binary") {
+        const archive = await inspectBinaryJarArchive(jarPath);
+        if (archive) return { kind: "found", url, jarPath, contentSha256, archive };
+      } else {
+        const hasSources = await hasJavaSources(jarPath).catch(() => undefined);
+        if (hasSources) return { kind: "found", url, jarPath, contentSha256 };
+        if (hasSources === false) continue;
+      }
+      // Kept in the cache, these bytes would answer every later call for this immutable url.
+      discardCachedDownload(jarPath, { url, contentSha256 });
+    } else if (statusCode === 404 || statusCode === 410) {
+      continue;
+    }
+    const isStatusFailure = !result.ok && statusCode !== 200;
+    return {
+      kind: "unavailable",
+      failure: {
+        stage,
+        repoUrl: url,
+        statusCode,
+        reason: isStatusFailure ? "download-failed" : "downloaded-not-an-archive"
+      },
+      problem: isStatusFailure ? `answered with HTTP status ${statusCode}` : "sent a file that is not a readable JAR"
+    };
+  }
+  return { kind: "absent" };
+}
+
+function libraryJarUrls(stage: "source" | "binary", coordinate: string, repoUrl: string): string[] {
+  return (stage === "source" ? buildRemoteSourceUrls : buildRemoteBinaryUrls)([repoUrl], coordinate);
+}
+
+/** What the download cache knows about one jar of a library. Sends no request; undefined when only the repository can tell. */
+async function recallLibraryJar(
+  stage: "source" | "binary",
+  coordinate: string,
+  repoUrl: string,
+  cacheDir: string
+): Promise<LibraryJarOutcome | undefined> {
+  return await findLibraryJar(stage, libraryJarUrls(stage, coordinate, repoUrl), cacheDir, (url, destinationPath) =>
+    recallImmutableDownload(url, destinationPath, stage === "source" ? "sources" : "binary")
+  );
+}
+
+/**
+ * Looks one jar of a library up in Mojang's repository. What the download
+ * cache knows is used first; `need` is asked only when that is not enough.
+ *
+ * - `"optional"`: the call has another jar to read, so it waits a limited time
+ *   and not at all while the repository is known to fail.
+ * - `"essential"`: the call fails without the jar, so the repository is always asked.
+ */
+async function lookUpLibraryJar(
+  stage: "source" | "binary",
+  coordinate: string,
+  repoUrl: string,
+  config: Config,
+  lookup: OptionalLookup,
+  need: () => Promise<"optional" | "essential">
+): Promise<LibraryJarOutcome> {
+  const known = await recallLibraryJar(stage, coordinate, repoUrl, config.cacheDir);
+  if (known !== undefined) return known;
+  const needed = await need();
+
+  const urls = libraryJarUrls(stage, coordinate, repoUrl);
+  const startedAt = performance.now();
+  const attempt = async (): Promise<LookupAttempt<LibraryJarOutcome>> => {
+    // A download always has a result, and so has the search over downloads.
+    const value = (await findLibraryJar(stage, urls, config.cacheDir, (url, destinationPath) =>
+      resolveCachedDownload(url, destinationPath, {
+        freshness: "immutable",
+        artifactKind: stage === "source" ? "sources" : "binary",
+        retries: config.fetchRetries,
+        timeoutMs: config.fetchTimeoutMs,
+        timeoutSetting: "MCP_FETCH_TIMEOUT_MS",
+        ...(needed === "essential"
+          ? { limitWholeAttempt: true, retryWindowMs: lookup.waitMs - (performance.now() - startedAt) }
+          : {})
+      })
+    ))!;
+    return { value, answered: value.kind === "failed" ? undefined : value.kind !== "unavailable" };
+  };
+  if (needed === "essential") {
+    const { value, answered } = await attempt();
+    lookup.record(answered);
+    return value;
+  }
+  return (await lookup.ask(coordinate, config.fetchTimeoutMs, attempt)) ?? {
+    kind: "unavailable",
+    failure: { stage, repoUrl: urls[0]!, reason: "no-answer" },
+    problem: "is currently unavailable"
+  };
+}
+
 export async function resolveSourceTarget(
   input: SourceTargetInput,
   options: ResolveSourceTargetOptions,
   explicitConfig: Config
 ): Promise<ResolvedSourceArtifact> {
+  const repos = options.preferredRepos?.length ? options.preferredRepos : explicitConfig.sourceRepos;
   let sawRemoteRepoFailure = false;
   let keptRepoFailure: RepoAttemptFailure | undefined;
 
@@ -959,11 +1104,6 @@ export async function resolveSourceTarget(
   }
 
   const coordinate = normalizedCoordinateValue(input.value);
-  const configuredRepos =
-    explicitConfig.minecraftLibraryRepo !== undefined && isMojangPublishedLibrary(coordinate)
-      ? [explicitConfig.minecraftLibraryRepo, ...explicitConfig.sourceRepos]
-      : explicitConfig.sourceRepos;
-  const repos = options.preferredRepos?.length ? options.preferredRepos : configuredRepos;
   // Maven republishes -SNAPSHOT coordinates under the same name, so their cached
   // downloads have to be confirmed with the repository; every other version is
   // immutable and is served straight from the download cache. Decided once so
@@ -1104,6 +1244,97 @@ export async function resolveSourceTarget(
     )
   ];
 
+  let localDecompilableBinaryCheck: Promise<BinaryJarArchive | undefined> | undefined;
+  const readableLocalBinary = (): Promise<BinaryJarArchive | undefined> =>
+    (localDecompilableBinaryCheck ??= firstReadableJarArchive(localDecompilableBinaryCandidates));
+
+  // Set only for a library that Mojang alone publishes. It is asked apart from
+  // `repos`, because a call that works without it must not depend on it.
+  const mojangRepo =
+    !options.preferredRepos?.length && downloadFreshness === "immutable" && isMojangPublishedLibrary(coordinate)
+      ? explicitConfig.minecraftLibraryRepo
+      : undefined;
+  let mojangUnavailable: Extract<LibraryJarOutcome, { kind: "unavailable" }> | undefined;
+
+  // An earlier call may have downloaded the binary jar from there. It can stand
+  // in for the original sources just as a local one can.
+  let downloadedBinaryCheck: Promise<LibraryJarOutcome | undefined> | undefined;
+  const downloadedMojangBinary = async (): Promise<Extract<LibraryJarOutcome, { kind: "found" }> | undefined> => {
+    if (mojangRepo === undefined) return undefined;
+    const known = await (downloadedBinaryCheck ??= recallLibraryJar("binary", coordinate, mojangRepo, explicitConfig.cacheDir));
+    return known?.kind === "found" ? known : undefined;
+  };
+  const hasBinaryToRead = async (): Promise<boolean> =>
+    ((await readableLocalBinary()) ?? (await downloadedMojangBinary())) !== undefined;
+
+  const askMojang = async (
+    stage: "source" | "binary",
+    need: () => Promise<"optional" | "essential">
+  ): Promise<LibraryJarOutcome | undefined> => {
+    if (mojangRepo === undefined) return undefined;
+    const lookup = options.minecraftLibraryLookup ?? minecraftLibraryLookup;
+    const outcome = await lookUpLibraryJar(stage, coordinate, mojangRepo, explicitConfig, lookup, need);
+    if (outcome.kind !== "unavailable" && outcome.kind !== "failed") return outcome;
+    sawRemoteRepoFailure = true;
+    if (outcome.kind === "unavailable") mojangUnavailable ??= outcome;
+    else recordRepoFailure(outcome.failure);
+    if (repos.length > 0) {
+      const { repoUrl, statusCode, reason } = outcome.failure;
+      options.onRepoFailover?.({ stage, repoUrl, statusCode, reason, attempt: 1, totalAttempts: repos.length + 1 });
+    }
+    return outcome;
+  };
+
+  /** Tells a caller who gets a decompiled jar only because Mojang's repository failed. */
+  const warnWithoutOriginalSources = (): void => {
+    if (mojangUnavailable === undefined) return;
+    recordCallWarnings([{
+      code: "original-sources-unavailable",
+      severity: "info",
+      message:
+        `The original sources of ${coordinate} could not be fetched from Mojang's repository, so its local JAR is used instead. ` +
+        "The same target can later return the original sources, under another artifactId and with other line numbers. " +
+        "To keep reading the local JAR, target this reply's artifactId."
+    }]);
+  };
+
+  /** The error of a call that fails while Mojang's repository is unavailable; undefined when it is not. */
+  const mojangUnavailableError = async (): Promise<Error | undefined> => {
+    if (mojangUnavailable === undefined) return undefined;
+    const { failure: { nextAction: timeoutAdvice, ...failure }, problem } = mojangUnavailable;
+    const recovery = (await hasBinaryToRead())
+      ? "Repeat the call in about a minute to get the original sources, or allow decompilation to read the local JAR."
+      : `Repeat the call later.${timeoutAdvice ? ` ${timeoutAdvice}` : ""}`;
+    return createError({
+      code: ERROR_CODES.REPO_FETCH_FAILED,
+      message:
+        `No ${options.allowDecompile ? "source or binary" : "source"} jar of "${coordinate}" could be read, ` +
+        "because Mojang's repository was unavailable.",
+      details: {
+        coordinate,
+        lastRepoFailure: failure,
+        ...(failure.code ? { repoFailureCode: failure.code } : {}),
+        nextAction: `Mojang's repository (${mojangRepo}) ${problem}. ${recovery}`
+      }
+    });
+  };
+
+  const mojangSources = await askMojang("source", async () =>
+    (await hasBinaryToRead()) ? "optional" : "essential"
+  );
+  if (mojangSources?.kind === "found") {
+    return coordinateArtifact({
+      coordinate,
+      idSource: "remote-repo",
+      signature: contentDigestSignature(mojangSources.contentSha256),
+      origin: "remote-repo",
+      sourceJarPath: mojangSources.jarPath,
+      binaryJarPath: (await firstReadableJarArchive(localBinaryJarCandidates))?.jarPath,
+      repoUrl: mojangSources.url,
+      isDecompiled: false
+    });
+  }
+
   const remoteSourceUrls = buildRemoteSourceUrls(repos, coordinate);
   for (let index = 0; index < remoteSourceUrls.length; index++) {
     const sourceUrl = remoteSourceUrls[index];
@@ -1208,6 +1439,8 @@ export async function resolveSourceTarget(
   }
 
   if (!options.allowDecompile) {
+    const mojangError = await mojangUnavailableError();
+    if (mojangError) throw mojangError;
     throw createError({
       code: sawRemoteRepoFailure ? ERROR_CODES.REPO_FETCH_FAILED : ERROR_CODES.SOURCE_NOT_FOUND,
       message: sawRemoteRepoFailure
@@ -1239,11 +1472,11 @@ export async function resolveSourceTarget(
   // a truncated local copy would otherwise be handed to the decompiler on every
   // call with no way out. When none of the candidates is, the remote binary loop
   // below is exactly the repair path, so this falls through to it instead of
-  // failing. The zips are opened here and only here - nothing upstream has looked
-  // inside these jars, and control only reaches this point when the branch is
-  // about to be taken.
-  const localDecompilableBinary = await firstReadableJarArchive(localDecompilableBinaryCandidates);
+  // failing. The zips are not opened before control reaches this point, unless
+  // the answer has already decided how long Mojang's repository may delay the call.
+  const localDecompilableBinary = await readableLocalBinary();
   if (localDecompilableBinary) {
+    warnWithoutOriginalSources();
     const signature = await contentSignature(localDecompilableBinary.jarPath);
     return coordinateArtifact({
       coordinate,
@@ -1254,6 +1487,27 @@ export async function resolveSourceTarget(
       isDecompiled: true,
       mappingVariant: options.mappingVariant ?? "pass",
       qualityFlags: binaryJarQualityFlags(localDecompilableBinary)
+    });
+  }
+
+  let mojangBinary: LibraryJarOutcome | undefined = await downloadedMojangBinary();
+  if (mojangBinary) {
+    warnWithoutOriginalSources();
+  } else if (!(mojangSources?.kind === "unavailable" && mojangSources.failure.code !== undefined)) {
+    // After no response at all to the sources request, this one would only wait again.
+    mojangBinary = await askMojang("binary", async () => "essential");
+  }
+  if (mojangBinary?.kind === "found") {
+    return coordinateArtifact({
+      coordinate,
+      idSource: "decompiled",
+      signature: contentDigestSignature(mojangBinary.contentSha256),
+      origin: "decompiled",
+      binaryJarPath: mojangBinary.jarPath,
+      repoUrl: mojangBinary.url,
+      isDecompiled: true,
+      mappingVariant: options.mappingVariant ?? "pass",
+      qualityFlags: mojangBinary.archive ? binaryJarQualityFlags(mojangBinary.archive) : []
     });
   }
 
@@ -1362,6 +1616,8 @@ export async function resolveSourceTarget(
     }
   }
 
+  const mojangError = await mojangUnavailableError();
+  if (mojangError) throw mojangError;
   throw createError({
     code: sawRemoteRepoFailure ? ERROR_CODES.REPO_FETCH_FAILED : ERROR_CODES.SOURCE_NOT_FOUND,
     message: sawRemoteRepoFailure

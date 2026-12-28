@@ -120,7 +120,8 @@ function hasCachedJar(path: string): boolean {
 }
 
 function isVersionManifest(value: unknown): value is VersionManifest {
-  return typeof value === "object" && value !== null;
+  const versions = (value as VersionManifest | null)?.versions;
+  return Array.isArray(versions) && versions.every((entry: unknown) => typeof entry === "object" && entry !== null);
 }
 
 function listVersionsHintDetails(version: string): Record<string, unknown> {
@@ -129,6 +130,14 @@ function listVersionsHintDetails(version: string): Record<string, unknown> {
     nextAction: "Use list-versions to see available Minecraft versions.",
     ...buildSuggestedCall({ tool: "list-versions", params: {} })
   };
+}
+
+/** Undefined when the details carry no library list, as no usable version document does. */
+function libraryNames({ libraries }: VersionDetails): string[] | undefined {
+  if (!Array.isArray(libraries)) return undefined;
+  return libraries
+    .map((lib) => lib?.name)
+    .filter((name): name is string => typeof name === "string" && name.length > 0);
 }
 
 function ensureVersionDetail(value: unknown, version: string): VersionDetails {
@@ -269,10 +278,32 @@ export class VersionService {
       });
     }
 
-    const { details } = await this.resolveVersionEntry(normalizedVersion);
-    return (details.libraries ?? [])
-      .map((lib) => lib?.name)
-      .filter((name): name is string => typeof name === "string" && name.length > 0);
+    const { versionEntry, details } = await this.resolveVersionEntry(normalizedVersion);
+    const names = libraryNames(details);
+    if (names === undefined) {
+      // Kept in the cache, this document would answer every later call for an hour.
+      this.versionDetailCache.delete(versionEntry.url);
+      throw createError({
+        code: ERROR_CODES.REPO_FETCH_FAILED,
+        message: `Response from "${versionEntry.url}" has no library list.`,
+        details: { url: versionEntry.url }
+      });
+    }
+    return names;
+  }
+
+  /**
+   * What {@link getVersionLibraries} can tell from the metadata in memory,
+   * without a request: undefined when it is not loaded or has no library list,
+   * and an empty list for a version that the loaded manifest does not contain.
+   */
+  knownVersionLibraries(version: string): string[] | undefined {
+    const now = Date.now();
+    if (!this.manifestCache || this.manifestCache.expiresAt <= now) return undefined;
+    const versionEntry = this.manifestCache.value.versions?.find((entry) => entry.id === version.trim());
+    if (!versionEntry) return [];
+    const details = this.versionDetailCache.get(versionEntry.url);
+    return details && details.expiresAt > now ? libraryNames(details.value) : undefined;
   }
 
   async resolveServerJar(version: string): Promise<ResolvedServerJar> {

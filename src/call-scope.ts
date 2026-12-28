@@ -103,10 +103,40 @@ async function useOwnReader<T>(jarPath: string, task: (reader: JarEntryReader) =
   }
 }
 
+/** Longest time one call spends on all its waits for optional lookups together. */
+const MAX_OPTIONAL_WAIT_MS = 5_000;
+
+/** What is left of that time. Waits that overlap are counted once. */
+class OptionalWaitBudget {
+  private waiting = 0;
+  private countedUntil = 0;
+
+  constructor(private leftMs: number) {}
+
+  async spend<T>(limitMs: number, wait: (ms: number) => Promise<T>): Promise<T> {
+    this.count();
+    this.waiting += 1;
+    try {
+      // A timer can fire a fraction of a millisecond early, and that rest is no time to wait.
+      return await wait(Math.max(0, Math.floor(Math.min(limitMs, this.leftMs))));
+    } finally {
+      this.count();
+      this.waiting -= 1;
+    }
+  }
+
+  private count(): void {
+    const now = performance.now();
+    if (this.waiting > 0) this.leftMs -= now - this.countedUntil;
+    this.countedUntil = now;
+  }
+}
+
 /**
  * What one catalog tool call shares across everything it runs: the warnings
- * collected so far, so a failure can still report them, and the jar readers
- * its bytecode reads share. Code running outside any scope (the 8.x tools,
+ * collected so far, so a failure can still report them, the jar readers its
+ * bytecode reads share, and the time it may spend waiting for optional
+ * lookups. Code running outside any scope (the 8.x tools,
  * direct service calls) sees no scope and behaves as if this module did not
  * exist.
  */
@@ -115,6 +145,11 @@ export class CallScope {
   readonly jarReaders = new JarReaderPool();
   /** Work started once per call and awaited by every part of it that asks, by key. */
   readonly sharedWork = new Map<string | object, Promise<unknown>>();
+  readonly optionalWait: OptionalWaitBudget;
+
+  constructor(optionalWaitMs = MAX_OPTIONAL_WAIT_MS) {
+    this.optionalWait = new OptionalWaitBudget(optionalWaitMs);
+  }
 
   /** Warnings registered so far, in registration order. */
   get warnings(): readonly CallScopeWarning[] {
@@ -157,6 +192,15 @@ export function withCallScope<T>(task: () => Promise<T>): Promise<T> {
 /** Registers warnings with the current call; does nothing outside a scope. */
 export function recordCallWarnings(warnings: ReadonlyArray<CallScopeWarning>): void {
   if (warnings.length > 0) storage.getStore()?.addWarnings(warnings);
+}
+
+/**
+ * Runs `wait` with the time it may take: `limitMs`, or what the current call
+ * has left for such waits when that is less.
+ */
+export function waitWithinCall<T>(limitMs: number, wait: (ms: number) => Promise<T>): Promise<T> {
+  const scope = storage.getStore();
+  return scope !== undefined ? scope.optionalWait.spend(limitMs, wait) : wait(limitMs);
 }
 
 /**

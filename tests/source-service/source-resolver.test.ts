@@ -1,24 +1,29 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
+import { createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath, sep } from "node:path";
 import test from "node:test";
 
 import * as yauzl from "yauzl";
 
+import { CallScope, runInCallScope } from "../../src/call-scope.ts";
 import { ERROR_CODES, isAppError } from "../../src/errors.ts";
 import type { MavenCoordinate } from "../../src/maven-resolver.ts";
-import { defaultDownloadPath, downloadSidecarPath } from "../../src/repo-downloader.ts";
+import { OptionalLookup } from "../../src/optional-lookup.ts";
+import { clearRememberedRejections, defaultDownloadPath, downloadSidecarPath } from "../../src/repo-downloader.ts";
 import {
   localM2CoordinateCandidatePaths,
   resolveSourceTarget
 } from "../../src/source-resolver.ts";
 import { mapErrorToProblem } from "../../src/tool-guidance.ts";
-import { withGlobalFetch, withGradleUserHome } from "../helpers/env.ts";
+import type { Config } from "../../src/types.ts";
+import { withEnv, withGlobalFetch, withGradleUserHome } from "../helpers/env.ts";
 import { gradleCacheJarPath, writeUnreadableJar } from "../helpers/gradle-cache-jars.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
@@ -402,6 +407,474 @@ test("Mojang's repository is asked first for the libraries only it publishes, an
     published = "-sources.jar";
     assert.deepEqual(await hostsAskedFor("com.mojang:logging:1.7.12", mojang), [mojang, other]);
   }));
+});
+
+/** How long a call would take that waits for a silent host although it should not. */
+const LIBRARY_HOLD_MS = 10_000;
+/** Below that by far, and far above what a call without a wait takes on a slow machine. */
+const LIBRARY_SOON_MS = 5_000;
+/** What a call may wait, and how long a request may take, where a test lets that time run out. */
+const LIBRARY_WAIT_MS = 500;
+const LIBRARY_TIMEOUT_MS = 1_000;
+const LIBRARY_CLASS = { "com/mojang/demo/Demo.class": Buffer.from([0xca, 0xfe, 0xba, 0xbe]) };
+const LIBRARY_SOURCE = { "com/mojang/demo/Demo.java": "package com.mojang.demo;\npublic interface Demo {}\n" };
+
+type FaultServer = (jar: Buffer) => NetServer;
+
+const answerWith = (status: number, headers: Record<string, string> = {}): FaultServer => () =>
+  createHttpServer((_request, response) => response.writeHead(status, headers).end());
+const answerEach = (handle: (response: ServerResponse, jar: Buffer) => void): FaultServer => (jar) =>
+  createHttpServer((_request, response) => handle(response, jar));
+
+/** Opens a local server and returns how to reach and how to stop it, connections included. */
+async function openServer(server: NetServer): Promise<{ origin: string; close: () => void }> {
+  const sockets = new Set<Socket>();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {}).on("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () => {
+      server.close();
+      for (const socket of sockets) socket.destroy();
+    }
+  };
+}
+
+/**
+ * One library whose `mojang` host is a server of its own on a real socket.
+ * Every other repository answers 404.
+ */
+class LibraryHost {
+  readonly asked: string[] = [];
+  readonly url = `https://${randomUUID()}.libraries.test`;
+  lookup = new OptionalLookup(LIBRARY_HOLD_MS);
+  private stop: () => void = () => {};
+  private origin = "";
+
+  constructor(readonly root: string) {}
+
+  async serve(server: NetServer): Promise<void> {
+    this.stop();
+    ({ origin: this.origin, close: this.stop } = await openServer(server));
+    libraryHosts.set(this.url, this);
+  }
+
+  close(): void {
+    this.stop();
+  }
+
+  fetch(url: URL, init?: RequestInit): Promise<Response> {
+    this.asked.push(url.pathname.split("/").at(-1)!);
+    return realFetch(this.origin + url.pathname, init);
+  }
+
+  /** Puts a file for `group:artifact:version` into the local Maven repository. */
+  async addLocal(coordinate: string, fileName: string, content: Record<string, string | Buffer> | Buffer): Promise<void> {
+    const [group, artifact, version] = coordinate.split(":") as [string, string, string];
+    const path = join(this.root, "m2", ...group.split("."), artifact, version, fileName);
+    await (Buffer.isBuffer(content) ? writeUnreadableJar(path, content) : createJar(path, content));
+  }
+
+  /** Resolves inside a tool call that may wait `waitMs`, and reports what a caller of the tool can tell. */
+  async resolve(
+    value: string,
+    { allowDecompile = true, waitMs = LIBRARY_HOLD_MS, ...config }: { allowDecompile?: boolean; waitMs?: number } & Partial<Config> = {}
+  ) {
+    const scope = new CallScope(waitMs);
+    const startedAt = performance.now();
+    const outcome = await runInCallScope(scope, () =>
+      resolveSourceTarget(
+        { kind: "coordinate", value },
+        { allowDecompile, minecraftLibraryLookup: this.lookup },
+        buildTestConfig(this.root, {
+          sourceRepos: ["https://repo.example.test"],
+          minecraftLibraryRepo: this.url,
+          fetchTimeoutMs: LIBRARY_HOLD_MS,
+          fetchRetries: 2,
+          ...config
+        })
+      )
+    ).then(
+      (artifact) => ({ artifact, error: undefined }),
+      (error: unknown) => {
+        assert.ok(isAppError(error), String(error));
+        return { artifact: undefined, error };
+      }
+    );
+    const warnings = scope.warnings.map((warning) => (typeof warning === "string" ? warning : warning.code));
+    return { ...outcome, warnings, ms: performance.now() - startedAt };
+  }
+}
+
+const realFetch = globalThis.fetch;
+const libraryHosts = new Map<string, LibraryHost>();
+const routeToLibraryHosts = (async (input: string | URL | Request, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  return await (libraryHosts.get(url.origin)?.fetch(url, init) ?? new Response("not found", { status: 404 }));
+}) as typeof fetch;
+
+/** Runs `body` with library hosts of its own, below a fresh directory without a Gradle cache. */
+async function withLibraryHosts(body: (newHost: () => LibraryHost) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "resolver-library-host-"));
+  const hosts: LibraryHost[] = [];
+  const newHost = () => {
+    const host = new LibraryHost(join(root, String(hosts.length)));
+    hosts.push(host);
+    return host;
+  };
+  try {
+    await withGradleUserHome(join(root, "gradle-home"), () => withGlobalFetch(routeToLibraryHosts, () => body(newHost)));
+  } finally {
+    for (const host of hosts) host.close();
+    libraryHosts.clear();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function jarBytes(root: string, entries: Record<string, string | Buffer>): Promise<Buffer> {
+  const path = join(root, `${randomUUID()}.jar`);
+  await createJar(path, entries);
+  return await readFile(path);
+}
+
+const LIBRARY = "com.mojang:demo:1.0";
+const LIBRARY_SOURCES_FILE = "demo-1.0-sources.jar";
+const LIBRARY_BINARY_FILE = "demo-1.0.jar";
+
+/**
+ * How Mojang's host can behave, the requests for the sources until the outcome
+ * is known, those for the binary when no local one exists, and the failure as
+ * the error states it. A `hangs` host still has the request open when the call
+ * stops waiting.
+ */
+const LIBRARY_FAULTS: Record<string, {
+  server: FaultServer;
+  sources: number;
+  binary?: number;
+  problem?: string;
+  hangs?: true;
+}> = {
+  "silent": { server: () => createNetServer(), sources: 1, problem: "did not deliver the file in time", hangs: true },
+  "stalled body": {
+    server: answerEach((response, jar) => response.writeHead(200, { "content-length": jar.length }).write(jar.subarray(0, 50))),
+    sources: 1, problem: "did not deliver the file in time", hangs: true
+  },
+  "endless trickle": {
+    server: answerEach((response) => {
+      response.writeHead(200).write("x");
+      const timer = setInterval(() => response.write("x"), 100);
+      response.on("close", () => clearInterval(timer));
+    }),
+    sources: 1, problem: "did not deliver the file in time", hangs: true
+  },
+  "reset": { server: () => createNetServer((socket) => socket.destroy()), sources: 3, problem: "could not be reached" },
+  "refused": { server: () => createNetServer(), sources: 3, problem: "could not be reached" },
+  "503": { server: answerWith(503), sources: 3, binary: 3, problem: "answered with HTTP status 503" },
+  "503 with Retry-After": {
+    server: answerWith(503, { "retry-after": "20" }), sources: 1, binary: 1, problem: "answered with HTTP status 503", hangs: true
+  },
+  "429": { server: answerWith(429), sources: 3, binary: 3, problem: "answered with HTTP status 429" },
+  "403": { server: answerWith(403), sources: 1, binary: 1, problem: "answered with HTTP status 403" },
+  // The fetch standard turns a 407 into a network error.
+  "407": { server: answerWith(407), sources: 3, problem: "could not be reached" },
+  "HTML with 200": {
+    server: answerEach((response) => response.end("<html>sign in</html>")),
+    sources: 1, binary: 1, problem: "sent a file that is not a readable JAR"
+  },
+  "404": { server: answerWith(404), sources: 1, binary: 1 },
+  "healthy": { server: answerEach((response, jar) => response.end(jar)), sources: 1 },
+  "healthy after a failed connection": {
+    server: (jar) => {
+      let connections = 0;
+      const http = createHttpServer((_request, response) => response.end(jar));
+      return createNetServer((socket) => {
+        connections += 1;
+        if (connections === 1) socket.destroy();
+        else http.emit("connection", socket);
+      });
+    },
+    sources: 2
+  }
+};
+
+test("whatever Mojang's host does, a call waits a limited time once and falls back to what it can read", async (t) => {
+  // The pause a server asks for must neither be shortened nor keep this file running, nor must the timeout beside it.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", ((...args: Parameters<typeof setTimeout>) => {
+    const timer = realSetTimeout(...args);
+    return (args[1] ?? 0) >= LIBRARY_HOLD_MS ? timer.unref() : timer;
+  }) as typeof setTimeout);
+  t.mock.method(Math, "random", () => 0);
+
+  await withLibraryHosts(async (newHost) => {
+    const jar = await jarBytes(newHost().root, LIBRARY_SOURCE);
+    const check = async (name: string, state: "local" | "local, no decompile" | "none") => {
+      const fault = LIBRARY_FAULTS[name]!;
+      const label = `${name}, ${state}`;
+      const host = newHost();
+      await host.serve(fault.server(jar));
+      if (name === "refused") host.close();
+      const isLocal = state !== "none";
+      if (isLocal) await host.addLocal(LIBRARY, LIBRARY_BINARY_FILE, LIBRARY_CLASS);
+      const runsOut = fault.hangs && (isLocal || !fault.binary);
+      const options: Parameters<LibraryHost["resolve"]>[1] = { allowDecompile: state !== "local, no decompile" };
+      if (runsOut && !isLocal) {
+        host.lookup = new OptionalLookup(LIBRARY_WAIT_MS);
+        options.fetchTimeoutMs = LIBRARY_TIMEOUT_MS;
+      }
+
+      const first = await host.resolve(LIBRARY, runsOut && isLocal ? { ...options, waitMs: LIBRARY_WAIT_MS } : options);
+      const requests = [...host.asked];
+      const second = await host.resolve(LIBRARY, options);
+
+      assert.ok(first.ms < LIBRARY_SOON_MS, `${label}: the first call took ${first.ms} ms`);
+      assert.ok(second.ms < LIBRARY_SOON_MS, `${label}: the second call took ${second.ms} ms`);
+      if (runsOut) assert.ok(first.ms >= (isLocal ? LIBRARY_WAIT_MS : LIBRARY_TIMEOUT_MS) - 5, `${label}: ${first.ms} ms`);
+      if (isLocal) assert.deepEqual(host.asked, requests, `${label}: the second call asks nothing`);
+      assert.deepEqual(requests, [
+        ...Array(fault.sources).fill(LIBRARY_SOURCES_FILE),
+        ...Array(isLocal ? 0 : fault.binary ?? 0).fill(LIBRARY_BINARY_FILE)
+      ], label);
+
+      for (const { artifact, error, warnings } of [first, second]) {
+        if (name.startsWith("healthy")) {
+          assert.equal(artifact?.origin, "remote-repo", label);
+          assert.deepEqual(warnings, [], label);
+        } else if (state === "local") {
+          const plain = await host.resolve(LIBRARY, { minecraftLibraryRepo: undefined });
+          assert.equal(artifact?.artifactId, plain.artifact!.artifactId, label);
+          assert.deepEqual(warnings, fault.problem ? ["original-sources-unavailable"] : [], label);
+        } else if (fault.problem === undefined) {
+          assert.equal(error?.code, ERROR_CODES.SOURCE_NOT_FOUND, label);
+        } else {
+          assert.equal(error?.code, ERROR_CODES.REPO_FETCH_FAILED, label);
+          assert.deepEqual(warnings, [], label);
+          const { nextAction, lastRepoFailure } = error.details as { nextAction: string; lastRepoFailure: { repoUrl: string } };
+          assert.ok(lastRepoFailure.repoUrl.startsWith(`${host.url}/`), `${label}: ${lastRepoFailure.repoUrl}`);
+          assert.ok(nextAction.startsWith(`Mojang's repository (${host.url}) `), `${label}: ${nextAction}`);
+          if (isLocal) {
+            assert.match(nextAction, /Repeat the call in about a minute .*, or allow decompilation to read the local JAR\.$/, label);
+          } else {
+            assert.ok(nextAction.includes(` ${fault.problem}. Repeat the call later.`), `${label}: ${nextAction}`);
+            assert.equal(nextAction.includes("MCP_FETCH_TIMEOUT_MS"), fault.hangs === true && !fault.binary, `${label}: ${nextAction}`);
+          }
+        }
+      }
+    };
+    await Promise.all(Object.keys(LIBRARY_FAULTS).flatMap((name) =>
+      (["local", "local, no decompile", "none"] as const).map((state) => check(name, state))
+    ));
+  });
+});
+
+const healthy = answerEach((response, jar) => response.end(jar));
+
+test("only a readable local JAR with the coordinate's full name lets a call go on without Mojang", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const silent = async (prepare: (host: LibraryHost) => Promise<void>, coordinate: string) => {
+      const host = newHost();
+      await host.serve(createNetServer());
+      await prepare(host);
+      host.lookup = new OptionalLookup(LIBRARY_WAIT_MS);
+      const { error, ms } = await host.resolve(coordinate, { fetchTimeoutMs: LIBRARY_TIMEOUT_MS });
+      assert.equal(error?.code, ERROR_CODES.REPO_FETCH_FAILED);
+      assert.ok(ms >= LIBRARY_TIMEOUT_MS - 5, `took ${ms} ms, no longer than a call that can go on without Mojang`);
+    };
+    await Promise.all([
+      silent((host) => host.addLocal(LIBRARY, LIBRARY_BINARY_FILE, Buffer.from("PK, but truncated")), LIBRARY),
+      silent((host) => host.addLocal(LIBRARY, LIBRARY_BINARY_FILE, LIBRARY_CLASS), `${LIBRARY}:natives-linux`)
+    ]);
+  });
+});
+
+test("a library with a classifier falls back to the common sources only when its own are certainly missing", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const jar = await jarBytes(newHost().root, LIBRARY_SOURCE);
+    const own = "demo-1.0-natives-linux-sources.jar";
+    const resolveWith = async (ownStatus: number) => {
+      const host = newHost();
+      await host.serve(createHttpServer((request, response) =>
+        request.url!.endsWith(`/${own}`) ? response.writeHead(ownStatus).end() : response.end(jar)
+      ));
+      await host.addLocal(LIBRARY, "demo-1.0-natives-linux.jar", LIBRARY_CLASS);
+      const { artifact } = await host.resolve(`${LIBRARY}:natives-linux`);
+      return { origin: artifact?.origin, asked: host.asked };
+    };
+    assert.deepEqual(await resolveWith(404), { origin: "remote-repo", asked: [own, LIBRARY_SOURCES_FILE] });
+    assert.deepEqual(await resolveWith(401), { origin: "local-m2", asked: [own] });
+  });
+});
+
+test("while Mojang's host is suspended, what is known is used and one background request finds out whether it answers", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    const jar = await jarBytes(host.root, LIBRARY_SOURCE);
+    const publishes = createHttpServer((request, response) =>
+      request.url!.includes("/cached/") ? response.end(jar) : response.writeHead(404).end()
+    );
+    const libraries = Object.fromEntries(["cached", "absent", "hidden", "wanted"].map((name) => [name, `com.mojang:${name}:1.0`]));
+    for (const [name, coordinate] of Object.entries(libraries)) await host.addLocal(coordinate, `${name}-1.0.jar`, LIBRARY_CLASS);
+    const pauseMs = 300;
+    const lookup = host.lookup = new OptionalLookup(LIBRARY_HOLD_MS, pauseMs);
+    const resolve = async (name: string, waitMs?: number) => {
+      const { artifact, warnings, ms } = await host.resolve(libraries[name]!, { waitMs });
+      return { origin: artifact?.origin, warned: warnings.length, held: ms >= LIBRARY_SOON_MS };
+    };
+
+    await host.serve(publishes);
+    assert.deepEqual(await resolve("cached"), { origin: "remote-repo", warned: 0, held: false });
+    assert.deepEqual(await resolve("absent"), { origin: "local-m2", warned: 0, held: false });
+    await host.serve(createNetServer());
+    assert.deepEqual(await resolve("hidden", 200), { origin: "local-m2", warned: 1, held: false });
+
+    host.asked.length = 0;
+    assert.deepEqual(await resolve("cached"), { origin: "remote-repo", warned: 0, held: false });
+    assert.deepEqual(await resolve("absent"), { origin: "local-m2", warned: 0, held: false });
+    assert.deepEqual(host.asked, [], "the cached JAR and the remembered 404 need no request");
+
+    // Ends the open request; its retries fail too.
+    host.close();
+    await lookup.idle();
+    await host.serve(createHttpServer((_request, response) => response.end(jar)));
+    host.asked.length = 0;
+    await new Promise((done) => setTimeout(done, pauseMs + 50));
+    assert.deepEqual(host.asked, [], "no timer asks");
+    assert.deepEqual(await resolve("wanted"), { origin: "local-m2", warned: 1, held: false });
+    await lookup.idle();
+    assert.deepEqual(host.asked, ["wanted-1.0-sources.jar"], "the background request names only this call's library");
+    assert.deepEqual(await resolve("wanted"), { origin: "remote-repo", warned: 0, held: false });
+    assert.deepEqual(await resolve("hidden"), { origin: "remote-repo", warned: 0, held: false }, "the answer ended the suspension");
+  });
+});
+
+test("a call that needs Mojang's JAR asks a suspended host, and the answer ends the suspension", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    const jar = await jarBytes(host.root, LIBRARY_SOURCE);
+    for (const name of ["first", "second"]) await host.addLocal(`com.mojang:${name}:1.0`, `${name}-1.0.jar`, LIBRARY_CLASS);
+    await host.serve(answerWith(403)(jar));
+    assert.equal((await host.resolve("com.mojang:first:1.0")).artifact?.origin, "local-m2");
+    await host.serve(healthy(jar));
+    assert.deepEqual((await host.resolve("com.mojang:second:1.0")).warnings, ["original-sources-unavailable"]);
+    assert.equal((await host.resolve(LIBRARY)).artifact?.origin, "remote-repo");
+    assert.equal((await host.resolve("com.mojang:second:1.0")).artifact?.origin, "remote-repo");
+  });
+});
+
+test("bytes that are no JAR leave the cache also when they arrive after the call", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    await host.addLocal(LIBRARY, LIBRARY_BINARY_FILE, LIBRARY_CLASS);
+    await host.serve(createHttpServer((_request, response) => setTimeout(() => response.end("<html>sign in</html>"), 200)));
+    assert.equal((await host.resolve(LIBRARY, { waitMs: 50 })).artifact?.origin, "local-m2");
+    await host.lookup.idle();
+    assert.equal(host.asked.length, 1);
+    const url = `${host.url}/com/mojang/demo/1.0/${LIBRARY_SOURCES_FILE}`;
+    assert.equal(existsSync(defaultDownloadPath(buildTestConfig(host.root).cacheDir, url)), false);
+  });
+});
+
+test("a failure on this side keeps its own advice and does not count against Mojang's host", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    const jar = await jarBytes(host.root, LIBRARY_SOURCE);
+    await host.serve(createHttpServer((request, response) =>
+      request.url!.includes("/large/") ? response.writeHead(200, { "content-length": 2 ** 21 }).end() : response.end(jar)
+    ));
+    for (const name of ["large", "small"]) await host.addLocal(`com.mojang:${name}:1.0`, `${name}-1.0.jar`, LIBRARY_CLASS);
+    await withEnv({ MCP_MAX_DOWNLOAD_BYTES: String(2 ** 20) }, async () => {
+      const refused = await host.resolve("com.mojang:large:1.0", { allowDecompile: false });
+      assert.equal(refused.error?.code, ERROR_CODES.REPO_FETCH_FAILED);
+      assert.match(String(refused.error.details?.nextAction), /^Raise MCP_MAX_DOWNLOAD_BYTES above/);
+      assert.equal(refused.error.details?.repoFailureCode, ERROR_CODES.LIMIT_EXCEEDED);
+    });
+
+    const unreadable = "com.mojang:unreadable:1.0";
+    await host.addLocal(unreadable, "unreadable-1.0.jar", LIBRARY_CLASS);
+    const slot = defaultDownloadPath(
+      buildTestConfig(host.root).cacheDir, `${host.url}/com/mojang/unreadable/1.0/unreadable-1.0-sources.jar`
+    );
+    await mkdir(join(slot, "entry"), { recursive: true });
+    const blocked = await host.resolve(unreadable, { allowDecompile: false });
+    assert.ok(String(blocked.error?.details?.nextAction).includes(slot), String(blocked.error?.details?.nextAction));
+
+    assert.equal((await host.resolve("com.mojang:small:1.0")).artifact?.origin, "remote-repo", "the host is still waited for");
+  });
+});
+
+test("a JAR that Mojang's host delivered earlier lets a later process go on without the host, as a local one does", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    const startProcess = () => {
+      clearRememberedRejections();
+      host.lookup = new OptionalLookup(LIBRARY_HOLD_MS);
+    };
+    const jar = await jarBytes(host.root, LIBRARY_CLASS);
+    await host.serve(createHttpServer((request, response) =>
+      request.url!.endsWith("-sources.jar") ? response.writeHead(404).end() : response.end(jar)
+    ));
+    const before = await host.resolve(LIBRARY);
+    assert.equal(before.artifact?.origin, "decompiled");
+    assert.deepEqual(before.warnings, []);
+
+    await host.serve(createNetServer());
+    for (const allowDecompile of [true, false]) {
+      startProcess();
+      host.asked.length = 0;
+      const first = await host.resolve(LIBRARY, { allowDecompile, waitMs: LIBRARY_WAIT_MS });
+      const second = await host.resolve(LIBRARY, { allowDecompile });
+      assert.ok(first.ms < LIBRARY_SOON_MS, `the first call took ${first.ms} ms`);
+      assert.ok(second.ms < LIBRARY_SOON_MS, `the second call took ${second.ms} ms`);
+      assert.deepEqual(host.asked, [LIBRARY_SOURCES_FILE], "looking for the earlier download sends no request");
+      for (const { artifact, error, warnings } of [first, second]) {
+        assert.equal(artifact?.artifactId, allowDecompile ? before.artifact.artifactId : undefined);
+        assert.deepEqual(warnings, allowDecompile ? ["original-sources-unavailable"] : []);
+        assert.equal(error?.code, allowDecompile ? undefined : ERROR_CODES.REPO_FETCH_FAILED);
+        assert.equal(error?.details?.nextAction, allowDecompile ? undefined :
+          `Mojang's repository (${host.url}) is currently unavailable. ` +
+          "Repeat the call in about a minute to get the original sources, or allow decompilation to read the local JAR.");
+      }
+    }
+  });
+});
+
+test("an earlier download that is no longer a readable JAR is fetched again in the same call", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    const jar = await jarBytes(host.root, LIBRARY_CLASS);
+    await host.serve(createHttpServer((request, response) =>
+      request.url!.endsWith("-sources.jar") ? response.writeHead(404).end() : response.end(jar)
+    ));
+    const before = await host.resolve(LIBRARY);
+    await writeFile(before.artifact!.binaryJarPath!, "PK, but truncated");
+    clearRememberedRejections();
+    host.asked.length = 0;
+    const after = await host.resolve(LIBRARY);
+    assert.equal(after.artifact?.artifactId, before.artifact!.artifactId);
+    assert.deepEqual(host.asked, [LIBRARY_SOURCES_FILE, LIBRARY_BINARY_FILE]);
+  });
+});
+
+test("a snapshot is never sent to Mojang, and a list of repositories that names its host is asked as any other", async () => {
+  await withLibraryHosts(async (newHost) => {
+    const host = newHost();
+    await host.serve(answerWith(503)(Buffer.alloc(0)));
+    const snapshot = await host.resolve("com.mojang:demo:1.1-SNAPSHOT");
+    assert.equal(snapshot.error?.code, ERROR_CODES.SOURCE_NOT_FOUND);
+    assert.deepEqual(host.asked, []);
+
+    await host.addLocal(LIBRARY, LIBRARY_BINARY_FILE, LIBRARY_CLASS);
+    const listed = { sourceRepos: [host.url], minecraftLibraryRepo: undefined, fetchRetries: 1 };
+    for (const call of [1, 2]) {
+      const { artifact, warnings } = await host.resolve(LIBRARY, listed);
+      assert.equal(artifact?.origin, "local-m2");
+      assert.deepEqual(warnings, []);
+      assert.equal(host.asked.length, call * 2, "every call asks, with its retries");
+    }
+  });
 });
 
 test("resolveSourceTarget(targetKind=coordinate) reuses the cached source jar instead of downloading it again", async () => {

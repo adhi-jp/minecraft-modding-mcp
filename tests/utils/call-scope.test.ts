@@ -9,6 +9,7 @@ import {
   MAX_SCOPED_JAR_READERS,
   recordCallWarnings,
   runInCallScope,
+  waitWithinCall,
   withJarEntryReader
 } from "../../src/call-scope.ts";
 import { __getOpenZipHandleCount, __getZipOpenCount } from "../../src/source-jar-reader.ts";
@@ -152,6 +153,36 @@ test("a jar that cannot be opened is not remembered as failed within the scope",
     assert.equal(await withJarEntryReader(path, "missing", async (reader) => (await reader.getEntryBuffer("a.txt")).toString("utf8")), "late");
   });
   assert.equal(__getOpenZipHandleCount(), 0);
+});
+
+test("the waits of one call share its time: overlapping ones count once, and a rest below a millisecond is none", async (t) => {
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
+  const granted: number[] = [];
+  /** A wait that starts now and lasts until the returned function is called. */
+  const wait = (limitMs: number) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const ended = waitWithinCall(limitMs, async (ms) => {
+      granted.push(ms);
+      await promise;
+    });
+    return async () => {
+      resolve();
+      await ended;
+    };
+  };
+  await runInCallScope(new CallScope(100), async () => {
+    const overlapping = [wait(60), wait(70)];
+    now += 60;
+    for (const end of overlapping) await end();
+    now += 500;
+    const rest = wait(60);
+    now += 39.5;
+    await rest();
+    await wait(60)();
+  });
+  await wait(60)();
+  assert.deepEqual(granted, [60, 70, 40, 0, 60], "the last one ran outside any scope");
 });
 
 test("warnings recorded inside a scope stay in that scope, and recording outside any scope does nothing", async () => {

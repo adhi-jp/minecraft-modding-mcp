@@ -604,6 +604,60 @@ test("getVersionLibraries returns library names from version details, dropping e
   assert.deepEqual(libraries, ["org.lwjgl:lwjgl-glfw:3.4.1", "org.lwjgl:lwjgl-glfw:3.4.1"]);
 });
 
+test("knownVersionLibraries answers from loaded metadata alone and never sends a request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vs-known-libraries-"));
+  const detailUrl = "https://example.invalid/detail.json";
+  const fetchFn = createFetchStub({
+    [DEFAULT_MANIFEST_URL]: () =>
+      jsonResponse({ versions: [
+        { id: "26.2", type: "release", url: detailUrl },
+        { id: "26.1", type: "release", url: "https://example.invalid/other.json" }
+      ] }),
+    [detailUrl]: () => jsonResponse({ libraries: [{ name: "com.mojang:brigadier:1.3.10" }] })
+  });
+  const svc = new VersionService(buildTestConfig(root), fetchFn);
+  assert.equal(svc.knownVersionLibraries("26.2"), undefined);
+
+  await svc.getVersionLibraries("26.2");
+  const requests = fetchFn.calls.length;
+  assert.deepEqual(svc.knownVersionLibraries("26.2"), ["com.mojang:brigadier:1.3.10"]);
+  assert.equal(svc.knownVersionLibraries("26.1"), undefined, "listed, but its details are not loaded");
+  assert.deepEqual(svc.knownVersionLibraries("99.99"), [], "the loaded manifest does not list it");
+  assert.equal(fetchFn.calls.length, requests);
+});
+
+test("a version document without a library list is unavailable, asked for again, and still good for its other data", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vs-malformed-libraries-"));
+  const detailUrl = "https://example.invalid/detail.json";
+  const downloads = { client_mappings: { url: "https://example.invalid/client.txt" } };
+  for (const libraries of [{}, undefined, null, "none"]) {
+    let details: unknown = { downloads, libraries };
+    const svc = new VersionService(buildTestConfig(root), createFetchStub({
+      [DEFAULT_MANIFEST_URL]: () => jsonResponse({ versions: [{ id: "26.2", type: "release", url: detailUrl }] }),
+      [detailUrl]: () => jsonResponse(details)
+    }));
+    assert.equal((await svc.resolveVersionMappings("26.2")).clientMappingsUrl, downloads.client_mappings.url);
+    assert.equal(svc.knownVersionLibraries("26.2"), undefined, String(libraries));
+    await assert.rejects(svc.getVersionLibraries("26.2"), expectAppErrorCode(ERROR_CODES.REPO_FETCH_FAILED));
+    details = { libraries: [{ name: "com.mojang:brigadier:1.3.10" }] };
+    assert.deepEqual(await svc.getVersionLibraries("26.2"), ["com.mojang:brigadier:1.3.10"]);
+  }
+});
+
+test("a manifest without a usable version list is a failed fetch, not an unknown version, and is not kept", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vs-malformed-manifest-"));
+  for (const malformed of [{}, { versions: {} }, { versions: [null] }]) {
+    let served: unknown = malformed;
+    const svc = new VersionService(buildTestConfig(root), createFetchStub({
+      [DEFAULT_MANIFEST_URL]: () => jsonResponse(served)
+    }));
+    await assert.rejects(svc.getVersionLibraries("26.2"), expectAppErrorCode(ERROR_CODES.REPO_FETCH_FAILED), JSON.stringify(malformed));
+    assert.equal(svc.knownVersionLibraries("26.2"), undefined);
+    served = { versions: [{ id: "26.2", type: "release", url: "https://example.invalid/detail.json" }] };
+    assert.deepEqual(await svc.listVersionIds(), ["26.2"]);
+  }
+});
+
 test("getVersionLibraries rejects when the version is not found in the manifest", async () => {
   const root = await mkdtemp(join(tmpdir(), "vs-libraries-missing-"));
   const fetchFn = createFetchStub({
