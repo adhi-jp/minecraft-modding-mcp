@@ -7,25 +7,27 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [9.3.0] - 2026-12-31
+
 ### Added
 
-- `class-find` accepts `namesOnly: true` for local JARs. Use it to check whether a class exists or find its full binary name without decompilation, even when Java is installed. It also searches bundled JARs in a Jar-in-Jar shell. Omit this option for source locations.
-
-### Performance
-
-- With the default Maven repositories, the server remembers missing release sources JARs (HTTP 404 and 410) for up to six hours across restarts. To read newly published sources sooner, use a local sources JAR.
-- Dependency version lookup skips unrelated builds below filesystem and WSL drive roots and below the home directory unless it has Gradle settings. The reply explains how to select the intended project. The warning survives a failed download of the inferred version.
-- `source-search` can skip file path reads for nonmatching symbol names in a package-scoped `contains` search. Ranking and pagination are unchanged.
+- To find a class in a local binary JAR without starting Java, pass `namesOnly: true` to `class-find` and omit `mapping`. This also searches readable JARs bundled in a Jar-in-Jar shell. Reuse the JAR path for follow-up calls. Omit `namesOnly` when you need a source location or an artifact ID.
 
 ### Changed
 
-- The server now tells agents when to parse a skill resource reply as JSON and recommends absolute project paths. The tool descriptions and bundled mod development guide show how to list local JAR classes without decompilation, read member arrays and choose a namespace for Fabric API lookups.
-- When several classes miss a regex-like `memberPattern`, `member-list` explains the filter once per reply. Each warning still names the class and its unmatched alternatives.
+- Dependency version lookup no longer searches subdirectories of filesystem roots, WSL drive roots or a home directory without Gradle settings. If the server skips your build, pass its absolute `projectPath` or set `target.dependencyVersion`. Check `meta.warnings` even if the inferred JAR could not be fetched.
+- When a regex-like `memberPattern` misses several classes, `member-list` now explains literal matching once and lists the unmatched alternatives for each class.
+- The server instructions and bundled modding guide now explain how to parse string-wrapped resource replies, choose a namespace for Fabric API, list JAR classes without Java and read the member arrays. Use absolute project paths to avoid resolving them from the server's working directory.
+
+### Performance
+
+- With the default Maven repositories, the server can skip repeat requests for a missing release sources JAR for up to six hours after an HTTP 404 or 410, even across restarts. To use newly published sources immediately, pass a local copy as a `jar` target.
+- For symbol searches with `match: "contains"` and `packagePrefix`, `source-search` can discard unrelated names before checking file paths. Results, ranking and pagination stay the same.
 
 ### Fixed
 
-- `member-list` finds a bundled class in a local Jar-in-Jar shell even when a sibling `-sources.jar` supplies the shell's sources. For bundled classes, member and source lookups prefer an exact binary name over a dotted alternative.
-- `file-read` can now read resources such as `fabric.mod.json` from binary JARs selected by `dependency` or `coordinate` without first decompiling them. Previously a JAR containing only resources could fail with `ERR_DECOMPILER_FAILED`.
+- `file-read` can read resources such as `fabric.mod.json` from a binary `dependency` or `coordinate` JAR without decompiling it. A JAR with no classes could previously fail with `ERR_DECOMPILER_FAILED`.
+- A sibling `-sources.jar` no longer hides bundled classes from `member-list`. Pass the local shell JAR and the binary name returned by `class-find` to inspect the class's signatures. Member and source lookups across bundled JARs prefer an exact binary name when a dotted spelling could refer to another class.
 
 ## [9.2.0] - 2026-12-29
 
