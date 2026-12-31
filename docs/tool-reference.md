@@ -196,6 +196,8 @@ Write the Java source of 1–50 classes from one artifact to files: `<outputDir>
 
 List the constructors, fields and methods of 1–50 classes from an artifact's bytecode: a Minecraft version, a dependency, or a mod jar through a `jar` target. Read-only.
 
+For a local Jar-in-Jar shell, pass the same `jar` target and the binary name from `class-find`. The shell's own class takes priority. If it is absent, the server checks the bundled JARs even when a sibling `-sources.jar` provides the shell's sources. For both member and source lookups across bundled JARs, an exact binary name takes priority over a dotted alternative. Multiple exact matches remain ambiguous.
+
 By default, the listing includes public and protected members. Use `access: "all"` to list private and package-private members too. At every detail level, an item's `counts.hiddenByAccess` gives the number of members hidden by access after `memberPattern`, `includeInherited` and `includeSynthetic` are applied, before paging. It is absent when nothing was hidden or when `access` is `"all"`. The other counts cover visible matches only.
 
 An override appears on the class that declares it even with `includeInherited: false`. When the mappings name the method only on a superclass or interface, `member-list`, `class-diff`, `mixin-validate` and `access-validate` use that name if the matching declarations agree. The full JVM descriptor must match, including the return type. If the names conflict, the method keeps its name from the jar.

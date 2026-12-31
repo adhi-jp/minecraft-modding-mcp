@@ -478,7 +478,8 @@ async function findNestedJarsContainingClass(args: {
   const classEntry = `${args.internalName}.class`;
   const qualifiedName = args.internalName.replaceAll("/", ".").replaceAll("$", ".");
   const suffix = qualifiedName.slice(qualifiedName.lastIndexOf(".") + 1) + ".class";
-  const matches: NestedJarMatch[] = [];
+  const exact: NestedJarMatch[] = [];
+  const dotted: NestedJarMatch[] = [];
   for (const entryName of args.inventory) {
     const loaded = await loadNestedJarClassSet({
       cacheDir: args.cacheDir,
@@ -487,21 +488,22 @@ async function findNestedJarsContainingClass(args: {
       entryName
     });
     if (!loaded) continue;
-    if (!loaded.classSet.has(classEntry)) {
-      // Dotted callers can spell an inner-class separator as a slash here.
-      let found = false;
-      for (const entry of loaded.classSet) {
-        if (entry.endsWith(suffix) &&
-            entry.slice(0, -".class".length).replaceAll("/", ".").replaceAll("$", ".") === qualifiedName) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) continue;
+    if (loaded.classSet.has(classEntry)) {
+      exact.push({ entryName, extractedPath: loaded.extractedPath });
+      continue;
     }
-    matches.push({ entryName, extractedPath: loaded.extractedPath });
+    // A dotted inner name is a fallback only. A different jar may contain
+    // a top-level class with that exact spelling in a subpackage.
+    if (exact.length) continue;
+    for (const entry of loaded.classSet) {
+      if (entry.endsWith(suffix) &&
+          entry.slice(0, -".class".length).replaceAll("/", ".").replaceAll("$", ".") === qualifiedName) {
+        dotted.push({ entryName, extractedPath: loaded.extractedPath });
+        break;
+      }
+    }
   }
-  return matches;
+  return exact.length ? exact : dotted;
 }
 
 /**
@@ -513,6 +515,8 @@ export async function resolveUniqueNestedJarForClass(args: {
   cacheDir: string;
   outerJarPath: string;
   outerArtifactId: string;
+  /** Extraction follows the binary even when the public handle identifies its sources. */
+  outerSignature?: string;
   inventory: string[];
   className: string;
 }): Promise<NestedJarMatch | undefined> {
@@ -520,7 +524,7 @@ export async function resolveUniqueNestedJarForClass(args: {
   const matches = await findNestedJarsContainingClass({
     cacheDir: args.cacheDir,
     outerJarPath: args.outerJarPath,
-    outerSignature: args.outerArtifactId,
+    outerSignature: args.outerSignature ?? args.outerArtifactId,
     inventory: args.inventory,
     internalName
   });

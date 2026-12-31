@@ -24,6 +24,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- `member-list` finds a bundled class in a local Jar-in-Jar shell even when a sibling `-sources.jar` supplies the shell's sources. For bundled classes, member and source lookups prefer an exact binary name over a dotted alternative.
 - `file-read` can now read resources such as `fabric.mod.json` from binary JARs selected by `dependency` or `coordinate` without first decompiling them. Previously a JAR containing only resources could fail with `ERR_DECOMPILER_FAILED`.
 
 ## [9.2.0] - 2026-12-29

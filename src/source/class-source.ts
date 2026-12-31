@@ -1,3 +1,4 @@
+import { jarArtifactIdentity } from "../artifact-identity.js";
 import { shareWithinCall } from "../call-scope.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { type AppError, ERROR_CODES, createError, isAppError } from "../errors.js";
@@ -41,7 +42,7 @@ import { collectDidYouMeanCandidates, fqnOfRow, TYPE_SYMBOL_KINDS, type DidYouMe
 import { matchesMemberPattern } from "./member-pattern.js";
 import { binarySnapshotPath, DEFERRED_SOURCE_INDEX } from "./binary-snapshot.js";
 import { buildShellIndex, getIndexedArtifact } from "./indexer.js";
-import { binaryClassEntries, findNestedJarClasses, resolveUniqueNestedJarForClass, shellClassEntries } from "./nested-jars.js";
+import { binaryClassEntries, detectShellJarInventory, findNestedJarClasses, resolveUniqueNestedJarForClass, shellClassEntries } from "./nested-jars.js";
 import { stripJavaNoise } from "../symbols/java-lexer.js";
 import { extractSymbolsFromCode, extractSymbolsFromSource } from "../symbols/symbol-extractor.js";
 import { buildPageContextKey, encodeOffsetCursor, resolveCursorOffset } from "../page-cursor.js";
@@ -1981,18 +1982,28 @@ export async function getClassMembers(svc: SourceService, input: GetClassMembers
     try {
       signature = await fetchSignature(binaryJarPath);
     } catch (missError) {
-      const inventory = provenance?.nestedJars;
-      if (
-        !isMissingBinaryClass(missError) ||
-        !inventory ||
-        inventory.length === 0
-      ) {
-        throw missError;
+      if (!isMissingBinaryClass(missError)) throw missError;
+      let inventory = provenance?.nestedJars;
+      let outerSignature = artifactId;
+      if (!inventory && origin === "local-jar" && sourceJarPath) {
+        // A source-backed index has no shell inventory. Its ID can stay
+        // unchanged when a rebuild replaces the binary and its bundled jars.
+        const shell = await shareWithinCall(`member-shell\u0000${binaryJarPath}`, async () => {
+          const entries = await detectShellJarInventory(binaryJarPath);
+          if (!entries) return undefined;
+          const identity = await jarArtifactIdentity(binaryJarPath);
+          return { entries, signature: identity.artifactId };
+        });
+        if (!shell) throw missError;
+        inventory = shell.entries;
+        outerSignature = shell.signature;
       }
+      if (!inventory?.length) throw missError;
       const match = await resolveUniqueNestedJarForClass({
         cacheDir: svc.config.cacheDir,
         outerJarPath: binaryJarPath,
         outerArtifactId: artifactId,
+        outerSignature,
         inventory,
         className: lookupClassName
       });

@@ -396,6 +396,54 @@ test("class-find namesOnly reads the selected binary jar and bundled classes wit
   }
 });
 
+test("member-list follows namesOnly into a rebuilt shell with unchanged sibling sources", async () => {
+  const dir = mkdtempSync(join(root, "shell-members-"));
+  const target = { kind: "jar", jarPath: join(dir, "shell.jar") };
+  await createJar(join(dir, "shell-sources.jar"), { "own/Main.java": "package own;\npublic class Main {}" });
+  const bytecode = (internalName: string, name: string) => buildClassFile({
+    internalName, fields: [{ name, descriptor: "I", accessFlags: 1 }]
+  });
+  for (const field of ["first", "replacement"]) {
+    const inner = await buildInnerJarBytes({
+      "lib/Api.class": bytecode("lib/Api", field),
+      "own/Main.class": bytecode("own/Main", "shadow")
+    });
+    await createShellJar(target.jarPath, { "META-INF/jars/lib.jar": inner }, {
+      extraEntries: { "own/Main.class": bytecode("own/Main", "outer") }
+    });
+    const found = await catalog("class-find", { target, className: "Api", namesOnly: true });
+    assert.equal(found.envelope.result?.classes[0].className, "lib.Api");
+    const { envelope } = await catalog("member-list", { target, classes: ["lib.Api", "own.Main", "lib.Missing"] });
+    const [api, main, missing] = envelope.result!.items;
+    assert.equal(api.status, "ok");
+    assert.equal(api.members.fields[0].name, field);
+    assert.equal(main.members.fields[0].name, "outer");
+    assert.equal(missing.status, "not_found");
+  }
+});
+
+test("member-list distinguishes exact bundled binary names from dotted alternatives", async () => {
+  const dir = mkdtempSync(join(root, "shell-binary-names-"));
+  const target = { kind: "jar", jarPath: join(dir, "shell.jar") };
+  await createJar(join(dir, "shell-sources.jar"), { "own/Main.java": "package own;\npublic class Main {}" });
+  const inner = (internalName: string) => buildInnerJarBytes({
+    [internalName + ".class"]: buildClassFile({ internalName }),
+    "lib/Duplicate.class": buildClassFile({ internalName: "lib/Duplicate" })
+  });
+  await createShellJar(target.jarPath, {
+    "META-INF/jars/a.jar": await inner("lib/Outer/Inner"),
+    "META-INF/jars/b.jar": await inner("lib/Outer$Inner")
+  });
+  const { envelope } = await catalog("member-list", {
+    target, classes: ["lib.Outer$Inner", "lib.Outer.Inner", "lib.Duplicate"], detail: "full"
+  });
+  const [nested, top, duplicate] = envelope.result!.items;
+  assert.equal(duplicate.status, "ambiguous");
+  assert.equal(nested.status, "ok");
+  assert.equal(nested.provenance.nestedJar.entryName, "META-INF/jars/b.jar");
+  assert.equal(top.provenance.nestedJar.entryName, "META-INF/jars/a.jar");
+});
+
 test("class-find namesOnly is a strict local jar option without mapping", async () => {
   const target = { kind: "artifact", artifactId: "unused" };
   for (const [args, field] of [

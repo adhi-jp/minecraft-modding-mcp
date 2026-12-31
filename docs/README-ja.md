@@ -260,7 +260,7 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 
 `projectPath` には絶対パスを推奨します。相対パスの基準はサーバーの作業ディレクトリです。依存関係のバージョン推定では、ドライブのルートや Gradle の設定ファイルがないホームディレクトリの下を再帰探索しません。推定したバージョンを取得できない場合も、探索を省いた範囲を `meta.warnings` で確認できます。
 
-ローカルのバイナリ JAR にクラスがあるか、完全修飾名が何かを調べるだけなら、`class-find` に `namesOnly: true` を指定し、`mapping` を省略します。Java が使える環境でも逆コンパイルを省けます。事前の `artifact-resolve` は不要です。続けて調べるときも同じ JAR パスを指定してください。ソースのパスや宣言行が必要なら、最初から `namesOnly` を省略します。
+ローカルのバイナリ JAR にクラスがあるか、完全修飾名が何かを調べるだけなら、`class-find` に `namesOnly: true` を指定し、`mapping` を省略します。Java が使える環境でも逆コンパイルを省けます。事前の `artifact-resolve` は不要です。続けて調べるときも同じ JAR パスを指定してください。ソースのパスや宣言行が必要なら、最初から `namesOnly` を省略します。隣に `-sources.jar` があっても、`member-list` はシェル JAR に同梱されたクラスのメンバーを取得できます。
 
 ローカル JAR 自体のクラス名を一覧するなら、`mod-inspect` に `withClasses: true` を指定すると逆コンパイルを省けます。署名を調べるには、`member-list` で取得に成功した各項目の `members` にある `constructors`、`fields`、`methods` の各配列を参照します。
 
