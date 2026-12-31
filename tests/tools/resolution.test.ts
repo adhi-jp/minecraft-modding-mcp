@@ -20,7 +20,7 @@ import { join } from "node:path";
 import test, { after, before } from "node:test";
 
 import { buildClassFile } from "../helpers/classfile.ts";
-import { withGlobalFetch } from "../helpers/env.ts";
+import { withEnv, withGlobalFetch } from "../helpers/env.ts";
 import { mockJavaRunner } from "../helpers/java-runner-mock.ts";
 import { buildInnerJarBytes, createShellJar } from "../helpers/nested-jar.ts";
 import { seedIndexedArtifact } from "../helpers/seed-artifact.ts";
@@ -513,6 +513,18 @@ test("class-find at the service's 200-match cap reports a full page as possibly 
   assert.equal(partial.result!.classes.length, 150);
   assert.equal(partial.result!.status, "ambiguous");
   assert.equal(partial.meta.truncation, undefined);
+});
+
+test("file-read retains the restricted Gradle scan warning when the inferred jar is missing", async () => {
+  const home = join(root, "restricted-home");
+  mkdirSync(home);
+  mkdirSync(join(root, "gradle-home/caches/modules-2/files-2.1/org.demo/missing/1"), { recursive: true });
+  await withEnv({ HOME: home, USERPROFILE: home }, async () => {
+    const target = { kind: "dependency", group: "org.demo", name: "missing", projectPath: home };
+    const { envelope } = await catalog("file-read", { target, filePath: "fabric.mod.json" });
+    assert.equal(envelope.error?.code, ERROR_CODES.SOURCE_NOT_FOUND);
+    assert.ok(envelope.meta.warnings?.some(({ message }) => message.includes(home) && message.includes("projectPath")));
+  });
 });
 
 test("a dependency target reads its version from target.projectPath or takes dependencyVersion", async () => {

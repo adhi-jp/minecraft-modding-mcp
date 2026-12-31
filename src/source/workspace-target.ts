@@ -1,6 +1,7 @@
 import { resolve as resolvePath } from "node:path";
 
 import { buildSuggestedCall } from "../build-suggested-call.js";
+import { recordCallWarnings } from "../call-scope.js";
 import { dependencyTargetsDisabled } from "../config.js";
 import { ERROR_CODES, createError, isAppError } from "../errors.js";
 import { normalizeOptionalProjectPath } from "../gradle-paths.js";
@@ -532,6 +533,8 @@ export async function synthesizeDependencyTarget(
   }
 
   const warnings = scopeWarning ? [scopeWarning] : [];
+  // The inferred coordinate may fail to resolve before the catalog sees the artifact.
+  recordCallWarnings(warnings);
   let mayLackWarning = false;
   if (result.source.startsWith("modules-2:")) {
     const { shipped, unavailable } = await findShippedLibraryVersion(svc, projectPath, group, name);

@@ -14,7 +14,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Performance
 
 - With the default Maven repositories, the server remembers missing release sources JARs (HTTP 404 and 410) for up to six hours across restarts. To read newly published sources sooner, use a local sources JAR.
-- Dependency version lookup skips unrelated builds below filesystem and WSL drive roots and below the home directory unless it has Gradle settings. The reply explains how to select the intended project.
+- Dependency version lookup skips unrelated builds below filesystem and WSL drive roots and below the home directory unless it has Gradle settings. The reply explains how to select the intended project. The warning survives a failed download of the inferred version.
 - `source-search` can skip file path reads for nonmatching symbol names in a package-scoped `contains` search. Ranking and pagination are unchanged.
 
 ### Changed
