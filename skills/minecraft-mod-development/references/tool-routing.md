@@ -120,7 +120,10 @@ are in `references/failure-handling.md`.
 
 ## Classes, Source, and Members
 
-- `class-find` returns binary names: a nested class is `a.b.Outer$Inner` with
+- For a local `jar` target, `class-find` with `namesOnly: true` searches class
+  entries without Java, including bundled JARs in a shell. Omit `mapping`.
+  Each match has `className` and `binaryOnly: true`. Reuse the original target.
+- By default `class-find` returns binary names: a nested class is `a.b.Outer$Inner` with
   `nested: true` and `enclosingClass`, the spelling `source-read`,
   `source-export`, and `member-list` accept. `status` is `ok` for one class,
   `ambiguous` for several (even when `limit` shows one), else `not_found`.

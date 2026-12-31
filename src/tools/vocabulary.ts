@@ -33,6 +33,7 @@ export const CATALOG_PROPERTY_VOCABULARY: ReadonlySet<string> = new Set([
   "symbols",
   "kinds",
   "nameMode",
+  "namesOnly",
   "signatureMode",
   "maxCandidates",
   "exact",

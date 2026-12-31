@@ -7,6 +7,7 @@ import {
   resolveBinaryBackedClass,
   type InspectMinecraftDeps
 } from "../../entry-tools/inspect-minecraft/internal.js";
+import { findJarClassNames } from "../../source/nested-jars.js";
 import { READ_THROUGH_MAX_BYTES } from "../../source/file-access.js";
 import { isQualifiedNonVanillaClassName, type FindClassRequest } from "../../source/class-source.js";
 import {
@@ -40,7 +41,7 @@ import type {
 /**
  * Resolution family: listing versions, resolving and indexing artifacts,
  * listing and reading the files inside an artifact, and finding classes by
- * name. Every target-taking tool returns `result.artifact` so the caller can
+ * name. Except for namesOnly, each target-taking tool returns `result.artifact` so the caller can
  * reuse `{ kind: "artifact", artifactId }`.
  */
 
@@ -422,12 +423,19 @@ const classFindInput = z
   .strictObject({
     target: targetSchema(ALL_TARGET_KINDS),
     className: nonEmptyString.describe('Simple ("Blocks") or fully qualified class name.'),
+    namesOnly: z.boolean().optional().describe("Search local jar entries without Java, mapping or source locations."),
     mapping: mappingSchema
       .optional()
       .describe("Namespace the target is resolved in, of className and the classes returned; not with an artifact target."),
     limit: numericInput(z.number().int().min(1).max(200)).default(20).describe("Default 20.")
   })
   .superRefine((value, ctx) => {
+    if (value.namesOnly && value.target.kind !== "jar") {
+      ctx.addIssue({ code: "custom", path: ["namesOnly"], message: 'namesOnly requires a "jar" target.' });
+    }
+    if (value.namesOnly && value.mapping !== undefined && value.target.kind !== "artifact") {
+      ctx.addIssue({ code: "custom", path: ["mapping"], message: "Omit mapping to search the jar's own names." });
+    }
     // A stored artifact keeps its namespace, and the class lookup translates no name.
     if (value.mapping !== undefined && value.target.kind === "artifact") {
       ctx.addIssue({
@@ -526,7 +534,8 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   description:
     "Find classes by simple or qualified name, including nested jars. Returns binary names (a.b.Outer$Inner) " +
     "for source and member tools. status: ok, ambiguous or not_found. " +
-    "To list a local jar's own class names without decompiling it, use mod-inspect withClasses:true. " +
+    "For a local jar use namesOnly:true to search without Java or source locations. " +
+    "To list its own classes use mod-inspect withClasses:true. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"className":"Blocks"}',
   annotations: { readOnlyHint: true },
   inputSchema: classFindInput,
@@ -534,6 +543,17 @@ export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   statuses: ["ok", "ambiguous", "not_found"],
   primaryKey: "classes",
   handler: async (input, call) => {
+    if (input.namesOnly) {
+      const jar = input.target as CatalogTarget;
+      const names = await findJarClassNames(call.config.cacheDir, jar.jarPath!, input.className, input.limit + 1);
+      return {
+        result: {
+          status: classStatus(names.length),
+          classes: names.slice(0, input.limit).map((className) => ({ className, binaryOnly: true }))
+        },
+        truncation: names.length > input.limit ? [{ field: "classes", limitedBy: "limit" }] : []
+      };
+    }
     const target = await resolveCatalogTarget(
       call.services,
       input.target as CatalogTarget,

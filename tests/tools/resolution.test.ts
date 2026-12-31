@@ -342,6 +342,98 @@ test("target locators are trimmed, and a whitespace-only locator fails naming it
   assert.ok(blank.envelope.error?.fieldErrors?.some((entry) => entry.path === "target.jarPath"));
 });
 
+test("class-find namesOnly reads the selected binary jar and bundled classes without resolving sources", async () => {
+  const dir = mkdtempSync(join(root, "names-only-"));
+  const jarPath = join(dir, "shell.jar");
+  const target = { kind: "jar", jarPath };
+  const entry = "META-INF/jars/lib.jar";
+  await createShellJar(jarPath, { "META-INF/jars/broken.jar": Buffer.from([1]), [entry]: await buildInnerJarBytes({
+    "lib/Api.class": Buffer.from([1]),
+    "own/Api.class": Buffer.from([1]),
+    "lib/Outer$Inner.class": Buffer.from([1]),
+    "lib/Outer$1Local.class": Buffer.from([1]),
+    "META-INF/versions/17/other/Api.class": Buffer.from([1]),
+    "lib/$Types.class": Buffer.from([1]),
+    "a$b/C.class": Buffer.from([1]),
+    "BOOT-INF/classes/lib/Boot.class": Buffer.from([1]),
+    "WEB-INF/classes/lib/Web.class": Buffer.from([1]),
+    "lib/Outer/Inner.class": Buffer.from([1]),
+    "module-info.class": Buffer.from([1])
+  }) }, { extraEntries: { "own/Api.class": Buffer.from([1]) } });
+  await createJar(join(dir, "shell-sources.jar"), { "other/Api.java": "package other; public class Api {}" });
+  const runtime = {
+    ...injectedRuntime({ resolveArtifact: () => assert.fail("should bypass artifact resolution") } as unknown as CatalogServices),
+    config: buildTestConfig(dir)
+  };
+  const find = async (className: string, limit = 20) => (await runCatalogTool(specOf("class-find"), {
+    target, className, namesOnly: true, limit
+  }, runtime)).structuredContent as Envelope;
+  const found = await find("Api");
+  assert.deepEqual(found.result, {
+    status: "ambiguous", classes: [
+      { className: "own.Api", binaryOnly: true },
+      { className: "lib.Api", binaryOnly: true }
+    ]
+  });
+  assert.equal(found.meta.truncation, undefined);
+  const cut = await find("Api", 1);
+  assert.equal(cut.result!.status, "ambiguous");
+  assert.equal(cut.result!.classes.length, 1);
+  assert.deepEqual(cut.meta.truncation, [{ field: "classes", limitedBy: "limit" }]);
+  for (const query of ["Outer$Inner", "lib.Outer$Inner"]) {
+    assert.deepEqual((await find(query)).result, {
+      status: "ok", classes: [{ className: "lib.Outer$Inner", binaryOnly: true }]
+    });
+  }
+  assert.equal((await find("$Types")).result!.classes[0].className, "lib.$Types");
+  assert.equal((await find("a$b.C")).result!.status, "ok");
+  for (const query of ["Inner", "lib.Outer.Inner"]) {
+    assert.deepEqual((await find(query)).result!.classes.map((c: { className: string }) => c.className).sort(),
+      ["lib.Outer$Inner", "lib.Outer.Inner"]);
+  }
+  for (const query of ["Boot", "Web", "Types", "a.b.C", "1Local", "module-info", "other.Api"]) {
+    assert.equal((await find(query)).result!.status, "not_found");
+  }
+});
+
+test("class-find namesOnly is a strict local jar option without mapping", async () => {
+  const target = { kind: "artifact", artifactId: "unused" };
+  for (const [args, field] of [
+    [{ target, namesOnly: true }, "namesOnly"],
+    [{ target, namesOnly: "true" }, "namesOnly"],
+    [{ target: { kind: "jar", jarPath: "unused.jar" }, namesOnly: true, mapping: "mojang" }, "mapping"]
+  ] as const) {
+    const { envelope } = await catalog("class-find", { ...args, className: "FixtureGadget" });
+    assert.equal(envelope.error?.code, ERROR_CODES.INVALID_INPUT);
+    assert.ok(envelope.error?.fieldErrors?.some((item) => item.path === field));
+  }
+  const { envelope } = await catalog("class-find", {
+    target: { kind: "jar", jarPath }, className: "FixtureGadget", namesOnly: false
+  });
+  assert.ok(envelope.result!.artifact.artifactId);
+  assert.ok(envelope.result!.classes[0].filePath);
+});
+
+test("class-find namesOnly skips Java on a cold ordinary jar and reports exact truncation at the cap", async () => {
+  const dir = mkdtempSync(join(root, "names-cold-"));
+  const jarPath = join(dir, "many.jar");
+  const target = { kind: "jar", jarPath };
+  const runs = mockJavaRunner(async () => assert.fail("Java should not run"));
+  const entries = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`pkg${i}/Item.class`, Buffer.from([1])]));
+  await createJar(jarPath, entries);
+  const find = async () => (await catalog("class-find", { target, className: "Item", namesOnly: true, limit: 200 })).envelope;
+  const full = await find();
+  assert.equal(full.result?.classes.length, 200);
+  assert.equal(full.meta.truncation, undefined);
+  await createJar(jarPath, { ...entries, "extra/Item.class": Buffer.from([1]) });
+  const cut = await find();
+  assert.equal(cut.result?.classes.length, 200);
+  assert.deepEqual(cut.meta.truncation, [{ field: "classes", limitedBy: "limit" }]);
+  assert.equal(runs.calls.length, 0);
+  writeFileSync(jarPath, "invalid archive");
+  assert.equal((await find()).error?.code, ERROR_CODES.JAR_NOT_FOUND);
+});
+
 test("class-find matches find-class and reports ok, ambiguous and not_found", async () => {
   const target = { kind: "artifact", artifactId: jarArtifactId };
   const cases: Array<[string, string]> = [

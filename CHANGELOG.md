@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Added
+
+- `class-find` accepts `namesOnly: true` for local JARs. It finds binary class names without Java, including classes in bundled JARs of a Jar-in-Jar shell. Omit this option for source locations.
+
 ### Performance
 
 - With the default Maven repositories, the server remembers missing release sources JARs (HTTP 404 and 410) for up to six hours across restarts. To read newly published sources sooner, use a local sources JAR.

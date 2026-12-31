@@ -2,13 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { jarArtifactIdentity } from "../artifact-identity.js";
 import { buildSuggestedCall } from "../build-suggested-call.js";
 import { readJarEntryWithinCall, shareWithinCall } from "../call-scope.js";
 import { ERROR_CODES, createError } from "../errors.js";
 import { LruList } from "../lru-list.js";
 import { log } from "../logger.js";
 import { collectNestedJars, readModMetadataEntry } from "../mod-analyzer.js";
-import { isSecureJarEntryPath } from "../path-resolver.js";
+import { isSecureJarEntryPath, normalizeJarPath } from "../path-resolver.js";
 import type { ArtifactRow } from "../types.js";
 import { EntryTooLargeError, listJarEntries } from "../source-jar-reader.js";
 
@@ -192,6 +193,57 @@ export function binaryClassEntries(jarPath: string): Promise<Set<string> | undef
   });
 }
 
+/** Search only the requested archive. A sibling sources jar can describe different classes. */
+export async function findJarClassNames(
+  cacheDir: string, jarPath: string, className: string, limit: number
+): Promise<string[]> {
+  const outerJarPath = normalizeJarPath(jarPath);
+  const unreadable = (): never => {
+    throw createError({
+      code: ERROR_CODES.JAR_NOT_FOUND,
+      message: `The jar "${outerJarPath}" is missing or cannot be read.`,
+      details: { jarPath }
+    });
+  };
+  const entries = await listJarEntries(outerJarPath).catch(unreadable);
+  const query = className.replaceAll("/", ".");
+  const matches = new Set<string>();
+  const collect = (paths: Iterable<string>) => {
+    for (const path of paths) {
+      if (!path.endsWith(".class") || !isSecureJarEntryPath(path)) continue;
+      if (/^(META|BOOT|WEB)-INF\//.test(path)) continue;
+      const name = path.slice(0, -".class".length);
+      const start = name.lastIndexOf("/") + 1;
+      const simple = name.slice(start);
+      if (!simple || simple === "module-info" || simple === "package-info") continue;
+      // A dollar in the package or at the start of an identifier is literal.
+      // The binary name remains the key even when two names share a dotted spelling.
+      const nested = simple.indexOf("$") > 0;
+      if (nested && /\$\d/.test(simple)) continue;
+      const binary = name.replaceAll("/", ".");
+      if (query === simple || query === binary || (nested && (
+        query === simple.slice(simple.lastIndexOf("$") + 1) ||
+        query === binary.slice(0, start) + simple.replaceAll("$", ".")
+      ))) {
+        matches.add(binary);
+        if (matches.size >= limit) return true;
+      }
+    }
+    return false;
+  };
+
+  if (collect(entries)) return [...matches];
+  const inventory = await detectShellJarInventory(outerJarPath, entries);
+  if (inventory) {
+    const { artifactId: outerSignature } = await jarArtifactIdentity(outerJarPath).catch(unreadable);
+    for (const entryName of inventory) {
+      const loaded = await loadNestedJarClassSet({ cacheDir, outerJarPath, outerSignature, entryName });
+      if (loaded && collect(loaded.classSet)) break;
+    }
+  }
+  return [...matches];
+}
+
 /** Only classes that can be named in a shell lookup need source. */
 export async function shellClassEntries({ binaryJarPath: jarPath, qualityFlags }: ArtifactRow): Promise<Set<string>> {
   if (!jarPath || qualityFlags.includes("binary-jar-no-classes")) return new Set();
@@ -270,12 +322,13 @@ export async function findNestedJarClasses(args: {
  * declarations that really exist in the archive). Returns the inventory for
  * shells and undefined for every regular jar.
  */
-export async function detectShellJarInventory(jarPath: string): Promise<string[] | undefined> {
-  let entries: string[];
-  try {
-    entries = await listJarEntries(jarPath);
-  } catch {
-    return undefined;
+export async function detectShellJarInventory(jarPath: string, entries?: string[]): Promise<string[] | undefined> {
+  if (!entries) {
+    try {
+      entries = await listJarEntries(jarPath);
+    } catch {
+      return undefined;
+    }
   }
 
   let ownClassCount = 0;

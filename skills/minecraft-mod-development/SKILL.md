@@ -149,9 +149,10 @@ with verified names, or report which classes remain missing in the artifact.
   The server resolves `.` in its own working directory. When a host returns
   a resource reply as a JSON string, parse it once before reading
   `contents[0].text`. Use an object reply directly.
-- **Local binary JARs.** To find a class name without decompiling the JAR,
-  filter `result.mod.classes` from `mod-inspect` with `withClasses: true`.
-  Use `class-find` for source locations or classes in bundled jars.
+- **Local binary JARs.** Use `class-find` with `namesOnly: true` and no
+  `mapping` to search without Java. Reuse the JAR path for the next call.
+  To list the JAR's own classes, filter `result.mod.classes` from
+  `mod-inspect` with `withClasses: true`. Omit `namesOnly` for source locations.
 - **Namespace exceptions.** Read the served namespace from
   `result.artifact.mappingApplied`, or an item's own `mappingApplied`, before
   trusting returned names. The first resolve of a pre-26.1 `version` target
