@@ -216,6 +216,13 @@ export type ServerConfig = Config & {
   deprecatedToolsEnabled: boolean;
 };
 
+/** Custom repository settings opt out even if they name a public repository. */
+export function usesDefaultSourceRepos(config: Config): boolean {
+  return config.minecraftLibraryRepo === DEFAULTS.minecraftLibraryRepo &&
+    config.sourceRepos.length === DEFAULTS.sourceRepos.length &&
+    config.sourceRepos.every((repo, index) => repo === DEFAULTS.sourceRepos[index]);
+}
+
 export function loadConfig(): ServerConfig {
   const cacheDir = parseRequiredPath(process.env.MCP_CACHE_DIR, DEFAULTS.cacheDir, "MCP_CACHE_DIR");
   const localM2Path = parseRequiredPath(process.env.MCP_LOCAL_M2, DEFAULTS.localM2Path, "MCP_LOCAL_M2");

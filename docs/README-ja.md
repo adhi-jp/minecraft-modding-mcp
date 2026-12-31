@@ -155,6 +155,8 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 }
 ```
 
+既定の Maven リポジトリでリリース版のソース JAR が見つからなかった場合（HTTP 404 または 410）、再起動後も最長6時間はその結果を再利用します。新たに公開されたソースをすぐ読むには、手元のソース JAR を `jar` ターゲットに指定してください。
+
 ビルドが既定以外の Gradle User Home を使っている場合は、`artifact-resolve` に `gradleUserHome` を指定し、返された `artifactId` を再利用してください（非推奨の 8.x ツールは、キャッシュを使う呼び出しごとに受け取ります）。呼び出し単位の Gradle User Home として扱われ、MCP プロセスの Gradle User Home の代わりに `<gradleUserHome>/loom-cache` と `<gradleUserHome>/caches/fabric-loom` を検索します。`projectPath` 配下のプロジェクトローカルなキャッシュは引き続き検索対象です。
 
 ## まずここから

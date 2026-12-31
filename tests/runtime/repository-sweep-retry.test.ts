@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import {
   clearRememberedRejections,
+  isDownloadSidecarPath,
   resolveCachedDownload
 } from "../../src/repo-downloader.ts";
+import { loadConfig } from "../../src/config.ts";
 import { resolveSourceTarget } from "../../src/source-resolver.ts";
-import { withGlobalFetch, withGradleUserHome } from "../helpers/env.ts";
+import { withEnv, withGlobalFetch, withGradleUserHome } from "../helpers/env.ts";
 import { buildTestConfig } from "../helpers/test-config.ts";
 import { createJar } from "../helpers/zip.ts";
 
@@ -318,6 +320,89 @@ test("resolveCachedDownload keeps a remembered rejection to the cache slot that 
 // ---------------------------------------------------------------------------
 // What it buys the repository sweep.
 // ---------------------------------------------------------------------------
+
+for (const status of [404, 410]) {
+  test(`a fresh worker reuses only default repository source ${status} until the original expiry`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "sweep-persist-"));
+    const target = { kind: "coordinate", value: "com.example:api:1" } as const;
+    await createJar(join(root, "m2/com/example/api/1/api-1.jar"), { "pkg/T.class": Buffer.from([1]) });
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const { fetchFn, urls } = countingFetch((url) => new Response(null, {
+      status: url.includes("fabricmc") ? status : 403
+    }));
+    await withEnv({ GRADLE_USER_HOME: join(root, "gradle"), MCP_SOURCE_REPOS: undefined }, async () => {
+      const { sourceRepos, minecraftLibraryRepo } = loadConfig();
+      const config = buildTestConfig(root, { sourceRepos, minecraftLibraryRepo });
+      const lookup = async () => {
+        clearRememberedRejections();
+        urls.length = 0;
+        return resolveSourceTarget(target, { allowDecompile: true }, config);
+      };
+      await withGlobalFetch(fetchFn, async () => {
+        const first = await lookup();
+        assert.equal(urls.length, sourceRepos.length);
+        const retry = urls.filter((url) => !url.includes("fabricmc"));
+        assert.equal(retry.length, sourceRepos.length - 1);
+        now += 6 * 60 * 60_000 - 1;
+        assert.equal((await lookup()).artifactId, first.artifactId);
+        assert.deepEqual(urls, retry);
+        now++;
+        await lookup();
+        assert.equal(urls.length, sourceRepos.length);
+        config.sourceRepos = ["https://private.example.test"];
+        await lookup();
+        await lookup();
+        assert.equal(urls.length, 1);
+      });
+    });
+  });
+}
+
+test("persistent source absences ignore invalid records, prefer bytes and forget successful binary retries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "absence-"));
+  const path = join(root, "a.jar");
+  const url = "https://repo.example.test/a.jar";
+  let status = 404;
+  const { fetchFn, urls } = countingFetch(() => new Response("body", { status }));
+  const lookup = (artifactKind: "sources" | "binary" = "sources", freshness: "immutable" | "revalidate" = "immutable") => {
+    clearRememberedRejections();
+    return resolveCachedDownload(url, path, { artifactKind, freshness, persistSourceAbsence: true, fetchFn, retries: 0 });
+  };
+  await writeFile(path, "");
+  await lookup();
+  await lookup();
+  assert.equal(urls.length, 1);
+  await unlink(path);
+  const files = await readdir(root);
+  assert.equal(files.length, 1);
+  assert.ok(isDownloadSidecarPath(files[0]));
+  const slot = join(root, files[0]);
+  const record = JSON.parse(await readFile(slot, "utf8"));
+  assert.deepEqual(Object.keys(record).sort(), ["key", "recordedAt", "statusCode", "version"]);
+  for (const data of ["{", JSON.stringify({ ...record, key: "other" }),
+    JSON.stringify({ ...record, recordedAt: Date.now() + 60000 }), JSON.stringify({ ...record, statusCode: 503 })]) {
+    await writeFile(slot, data);
+    const count = urls.length;
+    await lookup();
+    assert.equal(urls.length, count + 1);
+  }
+  await writeFile(path, "local");
+  assert.equal((await lookup()).ok, true);
+  await unlink(path);
+  await lookup();
+  const count = urls.length;
+  await lookup("sources", "revalidate");
+  assert.equal(urls.length, count + 1);
+  // A clock rollback makes the record temporarily unreadable. A successful
+  // binary transfer must retire it before the clock catches up.
+  await writeFile(slot, JSON.stringify({ ...record, recordedAt: Date.now() + 60000 }));
+  status = 200;
+  assert.equal((await lookup("binary")).ok, true);
+  assert.ok(!(await readdir(root)).includes(files[0]));
+  await unlink(path);
+  assert.equal((await lookup()).ok, true);
+});
 
 test("resolveSourceTarget(targetKind=coordinate) repeats a binary-only resolve without re-sweeping the repositories", async () => {
   isolateRememberedRejections();

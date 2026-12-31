@@ -165,6 +165,8 @@ Pass environment variables to override defaults:
 }
 ```
 
+With default repositories, a missing release sources JAR (HTTP 404 or 410) can stay cached for up to six hours across restarts. To read newly published sources sooner, point a `jar` target at a local copy.
+
 When a build used a non-default Gradle User Home, pass `gradleUserHome` to `artifact-resolve` and reuse the returned `artifactId` (the deprecated 8.x tools take it on their cache-backed calls). The server treats it as a per-call Gradle User Home and searches `<gradleUserHome>/loom-cache` and `<gradleUserHome>/caches/fabric-loom` instead of the MCP process's Gradle User Home; project-local roots under `projectPath` still apply. It does not accept arbitrary Loom cache directories.
 
 ## Start Here

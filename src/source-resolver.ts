@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve as resolvePath, sep } from "node:path"
 
 import fastGlob from "fast-glob";
 
+import { usesDefaultSourceRepos } from "./config.js";
 import { recordCallWarnings } from "./call-scope.js";
 import { createError, ERROR_CODES, isAppError } from "./errors.js";
 import { resolveGradleUserHomePath } from "./gradle-paths.js";
@@ -1346,6 +1347,7 @@ export async function resolveSourceTarget(
       const download = await resolveCachedDownload(sourceUrl, sourceDestinationPath, {
         freshness: downloadFreshness,
         artifactKind: "sources",
+        persistSourceAbsence: !options.preferredRepos?.length && usesDefaultSourceRepos(explicitConfig),
         retries: explicitConfig.fetchRetries,
         timeoutMs: explicitConfig.fetchTimeoutMs,
         timeoutSetting: "MCP_FETCH_TIMEOUT_MS"

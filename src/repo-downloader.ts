@@ -1,8 +1,11 @@
 import {
+  closeSync,
   createReadStream,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   statSync,
@@ -11,7 +14,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { stat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -224,9 +227,8 @@ export function isDefinitiveRejection(statusCode: number | undefined): boolean {
  * for six hours: a long-lived session otherwise re-pays the whole sweep after
  * every short pause. Every other answer keeps five minutes. A binary jar that
  * 404s may simply not have reached the repository yet (a sync delay), and a 403
- * can be a temporary access restriction that later lifts. Records live in
- * memory only, so the whole set dies with the process, and an artifact published
- * after its rejection was recorded is reachable again once the record expires.
+ * can be a temporary access restriction that later lifts. Only a release
+ * sources absence at a default Maven repository can outlive the worker.
  */
 const REMEMBERED_SOURCES_ABSENCE_TTL_MS = 6 * 60 * 60_000;
 const REMEMBERED_REJECTION_TTL_MS = 5 * 60_000;
@@ -249,6 +251,56 @@ const rememberedRejections = new Map<string, RememberedRejection>();
 
 function rememberedRejectionKey(url: string, destinationPath: string): string {
   return `${destinationPath}\u0000${url}`;
+}
+
+// Fixed slots bound disk use. A collision loses a hit, never the identity check.
+// Store no URL, coordinates, headers or paths in the record.
+function absenceSlot(url: string, destinationPath: string) {
+  const key = createHash("sha256").update(rememberedRejectionKey(url, destinationPath)).digest("hex");
+  const slot = parseInt(key.slice(0, 8), 16) % REMEMBERED_REJECTION_MAX_ENTRIES;
+  return { key, base: join(dirname(destinationPath), `.sources-absence-${slot}`) };
+}
+
+function readSourceAbsence(url: string, destinationPath: string): { recordedAt: number; statusCode: number } | undefined {
+  try {
+    const { key, base } = absenceSlot(url, destinationPath);
+    const path = downloadSidecarPath(base);
+    const info = lstatSync(path);
+    if (!info.isFile() || info.size > 512) return undefined;
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    if (record.version !== 1 || record.key !== key || !Number.isSafeInteger(record.recordedAt) ||
+        (record.statusCode !== 404 && record.statusCode !== 410)) return undefined;
+    return { recordedAt: record.recordedAt, statusCode: record.statusCode };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeSourceAbsence(url: string, destinationPath: string, statusCode: number, recordedAt: number): void {
+  const { key, base } = absenceSlot(url, destinationPath);
+  const temp = downloadSidecarTempPath(base);
+  let created = false;
+  try {
+    const fd = openSync(temp, "wx", 0o600);
+    created = true;
+    try {
+      writeFileSync(fd, JSON.stringify({ version: 1, key, statusCode, recordedAt }));
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, downloadSidecarPath(base));
+  } catch {
+    // Best effort only. The worker still has its in-memory record.
+    if (created) {
+      try { unlinkSync(temp); } catch { /* already gone or inaccessible */ }
+    }
+  }
+}
+
+function forgetSourceAbsence(url: string, destinationPath: string): void {
+  if (readSourceAbsence(url, destinationPath)) {
+    retireDownloadSidecar(absenceSlot(url, destinationPath).base);
+  }
 }
 
 /** The unexpired rejection recorded for this url in this slot, if there is one. */
@@ -1185,15 +1237,26 @@ export async function resolveCachedDownload(
   options: Omit<DownloadOptions, "requestHeaders" | "expectedSha256" | "expectedSha1"> & {
     freshness: CacheFreshness;
     artifactKind?: DownloadArtifactKind;
+    persistSourceAbsence?: boolean;
   }
 ): Promise<CachedDownloadResult> {
   requireHttpUrl(url);
 
-  const { freshness, artifactKind = "binary", ...downloadOptions } = options;
+  const { freshness, artifactKind = "binary", persistSourceAbsence, ...downloadOptions } = options;
+  const persist = persistSourceAbsence && artifactKind === "sources" && freshness === "immutable";
   if (freshness === "immutable") {
     const known = await recallImmutableDownload(url, destinationPath, artifactKind);
     if (known !== undefined) {
       return known;
+    }
+    if (persist) {
+      const absent = readSourceAbsence(url, destinationPath);
+      if (absent) {
+        const age = Date.now() - absent.recordedAt;
+        if (age >= 0 && age < REMEMBERED_SOURCES_ABSENCE_TTL_MS) {
+          return { ok: false, statusCode: absent.statusCode };
+        }
+      }
     }
   }
   const hasCachedBytes = cachedByteCount(destinationPath) > 0;
@@ -1390,7 +1453,13 @@ export async function resolveCachedDownload(
       // -SNAPSHOT is republished under the same name, so its 404 can be a
       // publish in progress rather than an answer that will hold.
       if (freshness === "immutable") {
-        rememberRejection(url, destinationPath, rejection, artifactKind, Date.now());
+        const now = Date.now();
+        if (!persist || cachedByteCount(destinationPath) === 0) {
+          rememberRejection(url, destinationPath, rejection, artifactKind, now);
+          if (persist && (rejection.statusCode === 404 || rejection.statusCode === 410)) {
+            writeSourceAbsence(url, destinationPath, rejection.statusCode, now);
+          }
+        }
       }
       return rejection;
     }
@@ -1460,6 +1529,7 @@ export async function resolveCachedDownload(
   // A binary retry can succeed while a sources probe's rejection is still
   // cached for this URL. Forget that rejection so pruning cannot revive it.
   rememberedRejections.delete(rememberedRejectionKey(url, destinationPath));
+  forgetSourceAbsence(url, destinationPath);
   writeDownloadSidecar(downloaded.path, {
     version: DOWNLOAD_SIDECAR_VERSION,
     url,
