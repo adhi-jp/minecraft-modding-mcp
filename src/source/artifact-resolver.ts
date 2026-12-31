@@ -1937,7 +1937,8 @@ function decompileDeclinedError(input: {
 
 export async function resolveArtifact(svc: SourceService, input: ResolveArtifactInput, purpose?: "members" | "resource" | "jar-entries"): Promise<ResolveArtifactOutput> {
   const binaryRead = purpose === "jar-entries" ||
-    ((purpose === "members" || purpose === "resource") && input.target.kind === "jar");
+    (purpose === "members" && input.target.kind === "jar") ||
+    (purpose === "resource" && ["jar", "coordinate", "dependency"].includes(input.target.kind));
   let workspaceProvenance: WorkspaceResolutionProvenance | undefined;
   let dependencyProvenance: DependencyResolutionProvenance | undefined;
   let dependencyOrigin = false;

@@ -1813,6 +1813,27 @@ test("a version target with mapping mojang that cannot be remapped offers the sa
   );
 });
 
+for (const kind of ["coordinate", "dependency"] as const) {
+  test(`file-read opens a resource-only Maven jar by ${kind} before any listing`, async () => {
+    const name = `resources-${kind}`;
+    const dir = join(root, "m2", "example", name, "1.0");
+    mkdirSync(dir, { recursive: true });
+    const filePath = "fabric.mod.json";
+    const content = JSON.stringify({ id: name });
+    await createJar(join(dir, `${name}-1.0.jar`), { [filePath]: content });
+    const target = kind === "coordinate"
+      ? { kind, coordinate: `example:${name}:1.0` }
+      : { kind, group: "example", name, dependencyVersion: "1.0" };
+    const { envelope } = await catalog("file-read", { target, filePath });
+    assert.equal(envelope.result?.content, content, JSON.stringify(envelope.error));
+    assert.equal(envelope.result!.deliveryMode, "jar-read-through");
+    const stored = { kind: "artifact", artifactId: envelope.result!.artifact.artifactId };
+    assert.equal((await catalog("file-read", { target: stored, filePath })).envelope.result?.content, content);
+    const miss = await catalog("file-read", { target, filePath: "missing.json" });
+    assert.equal(miss.envelope.error?.code, "ERR_FILE_NOT_FOUND");
+  });
+}
+
 test("file-list opens a binary-only Maven artifact by coordinate and dependency without Java", async () => {
   for (const kind of ["coordinate", "dependency"] as const) {
     const dir = join(root, "m2", "example", kind, "1.0");

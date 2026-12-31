@@ -274,7 +274,7 @@ When a fully qualified class name matches an indexed file path, `source-read` an
 
 For a library's sources JAR, `source-read` and `source-export` on a `dependency` or `coordinate` target use the class names as written in that JAR, even if an earlier call indexed it with a different `mapping`.
 
-To read a resource such as `fabric.mod.json` directly from a binary JAR, use `file-read` with a `jar` target. You can reuse the artifact ID for Java source later. For an artifact with a backing JAR, the `source-search` warning `resource_not_indexed` suggests using `file-list` with `entries: "jar"` and an optional `prefix` to find the exact path for `file-read`.
+To read a resource such as `fabric.mod.json` directly from a binary JAR, use `file-read` with a `jar`, `coordinate` or `dependency` target. Reading a resource works even if the JAR contains no classes. You can reuse the artifact ID for Java source later. For an artifact with a backing JAR, the `source-search` warning `resource_not_indexed` suggests using `file-list` with `entries: "jar"` and an optional `prefix` to find the exact path for `file-read`.
 
 `source-search` checks all indexed candidates in scope before choosing a page. For a common word, narrow the files with `packagePrefix` or `fileGlob` to reduce the work on each page. A scan that reaches its byte budget returns `status: "partial"`. When reading a hit, `file-read` cuts UTF-8 text at a character boundary and `source-read` skips completed lines in its continuation.
 

@@ -110,7 +110,7 @@ If a first-page `prefix` matches only jar files, the source listing warns that o
 
 ### `file-read`
 
-Read one file inside an artifact: a source file, or a resource or data file of the backing jar. For a binary `jar` target without companion sources, reading a non-Java entry can defer decompilation until an operation on the returned artifact ID needs indexed Java source.
+Read one file inside an artifact: a source file, or a resource or data file of the backing jar. When a `jar`, `coordinate` or `dependency` target resolves to a binary JAR without companion sources, `file-read` can read non-Java entries even if the JAR contains no classes. Decompilation can wait until a call on the returned artifact ID needs indexed Java source.
 
 Use `file-list` with `entries: "jar"` to find the exact path. A direct jar read (`deliveryMode: "jar-read-through"`) returns at most 512 KiB of text. When that cap cuts the file, `meta.warnings` explains why raising `maxBytes` cannot return more, even if you set it to exactly 512 KiB. Binary entries report their size and `contentOmittedReason`. On a `workspace` miss, `ERR_FILE_NOT_FOUND` includes a hint about where to read the mod's own files.
 

@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- `file-read` can now read resources such as `fabric.mod.json` from binary JARs selected by `dependency` or `coordinate` without first decompiling them. Previously a JAR containing only resources could fail with `ERR_DECOMPILER_FAILED`.
+
 ## [9.2.0] - 2026-12-29
 
 ### Changed
