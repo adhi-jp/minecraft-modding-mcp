@@ -258,6 +258,8 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 
 `projectPath` には絶対パスを推奨します。相対パスの基準はサーバーの作業ディレクトリです。ローカル JAR 自体のクラス名だけを調べるなら、`mod-inspect` に `withClasses: true` を指定すると逆コンパイルを省けます。署名を調べるには、`member-list` で取得に成功した各項目の `members` にある `constructors`、`fields`、`methods` の各配列を参照します。
 
+名前の一部で絞り込むには `memberPattern: "set|move"` のように指定します。正規表現に似た指定が複数のクラスで一致しなかった場合、`member-list` は使い方を一度だけ説明し、一致しなかった文字列をクラスごとに示します。
+
 `source-read` の `result.items` では、`status` が `ok` の項目だけに `sourceText` があります。成功した項目を残し、失敗した項目の `error` を確認してください。`meta.nextActions` に `source-search` のテンプレートがあれば、クラス名の先頭部分で再検索できます。
 
 完全修飾クラス名が索引のファイルパスと一致すると、`source-read` と `source-export` は他の候補を探さずにそのファイルを読み取ります。一致しない場合は候補の検索範囲を絞り、デコンパイル済みの JAR に変更がなければ Java ソースの有無を調べる再走査を省けます。ソースが一部しかない場合、どちらのツールも `allowDecompile: false` でキャッシュ済みのデコンパイル結果を利用できます。

@@ -1023,6 +1023,7 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
     const artifact = withMappingApplied(shared.artifact, firstOutput(outcomes)?.mappingApplied);
     const summary = input.detail === "summary";
     let pagination: { hasMore: boolean; nextCursor?: string } | undefined;
+    let firstPatternMiss: string | undefined;
     const items = outcomes.map((outcome, index) => {
       if (!("output" in outcome)) return outcome;
       const output = outcome.output;
@@ -1085,14 +1086,17 @@ export const memberListSpec: CatalogToolSpec<MemberListInput> = {
           return !shown.some((name) => name.includes(needle));
         });
         if (unmatched.length > 0) {
+          const miss = `No member in this listing of ${outcome.className} contains ${unmatched.map((alternative) => `"${alternative}"`).join(", ")}.`;
+          // Repeated classes need identical messages for catalog warning deduplication.
+          firstPatternMiss ??= miss;
           warnings.push({
             code: "member-pattern-not-regex",
             severity: "warning",
-            message:
-              "memberPattern is not a regular expression: it is a case-insensitive substring of member names, split at \"|\" into alternatives, " +
-              "and characters such as ^ $ ( ) [ ] \\ * + ? { } are compared as written. " +
-              `No member in this listing of ${outcome.className} contains ${unmatched.map((alternative) => `"${alternative}"`).join(", ")}. ` +
-              'If you meant a regex, use plain name text (for example "get" for "^get$").'
+            message: miss === firstPatternMiss
+              ? "memberPattern is not a regular expression: it is a case-insensitive substring of member names, split at \"|\" into alternatives, " +
+                "and characters such as ^ $ ( ) [ ] \\ * + ? { } are compared as written. " +
+                miss + ' If you meant a regex, use plain name text (for example "get" for "^get$").'
+              : miss
           });
         }
       }

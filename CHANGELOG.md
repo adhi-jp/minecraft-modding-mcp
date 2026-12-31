@@ -10,6 +10,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 ### Changed
 
 - The server now tells agents when to parse a skill resource reply as JSON and recommends absolute project paths. The tool descriptions and bundled mod development guide show how to list local JAR classes without decompilation, read member arrays and choose a namespace for Fabric API lookups.
+- When several classes miss a regex-like `memberPattern`, `member-list` explains the filter once per reply. Each warning still names the class and its unmatched alternatives.
 
 ### Fixed
 

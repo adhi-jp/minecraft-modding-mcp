@@ -1768,6 +1768,33 @@ test("member-list names a memberPattern alternative with regex characters that m
   assert.equal(none.envelope.meta.warnings?.some((entry) => entry.code === "member-pattern-not-regex") ?? false, false);
 });
 
+test("member-list explains memberPattern once and keeps distinct misses in class order", async () => {
+  const jarPath = join(mkdtempSync(join(root, "member-pattern-batch-")), "batch.jar");
+  const binary = (name: string, method: string) => buildClassFile({
+    internalName: `com/example/${name}`,
+    methods: [{ name: method, descriptor: "()V", accessFlags: 0x0001 }]
+  });
+  await createJar(jarPath, {
+    "com/example/A.class": binary("A", "access$000"),
+    "com/example/B.class": binary("B", "other$000")
+  });
+  await createJar(jarPath.replace(/\.jar$/, "-sources.jar"), {
+    "com/example/A.java": "package com.example;\n\npublic class A {}\n",
+    "com/example/B.java": "package com.example;\n\npublic class B {}\n"
+  });
+  const { envelope } = await catalog("member-list", {
+    target: { kind: "jar", jarPath },
+    classes: ["com.example.Missing", "com.example.A", "com.example.A", "com.example.B"],
+    memberPattern: "access$|other$"
+  });
+  assert.deepEqual(envelope.result?.items?.map((item) => item.status), ["not_found", "ok", "ok", "ok"]);
+  const warnings = envelope.meta.warnings?.filter((entry) => entry.code === "member-pattern-not-regex") ?? [];
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0]!.message, /memberPattern is not a regular expression/);
+  assert.match(warnings[0]!.message, /No member in this listing of com\.example\.A contains "other\$"\./);
+  assert.equal(warnings[1]!.message, 'No member in this listing of com.example.B contains "access$".');
+});
+
 test("member-list names no unmatched memberPattern alternative on a page of a paged listing", async () => {
   const pagedJar = join(mkdtempSync(join(root, "member-pattern-pages-")), "paged.jar");
   await createJar(pagedJar, {
