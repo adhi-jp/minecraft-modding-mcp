@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { expectAppErrorCode } from "../helpers/expect-app-error.ts";
-import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import test from "node:test";
 
 import { CallScope, runInCallScope } from "../../src/call-scope.ts";
@@ -12,6 +12,7 @@ import { ERROR_CODES } from "../../src/errors.ts";
 import { parseCoordinate } from "../../src/maven-resolver.ts";
 import { OptionalLookup } from "../../src/optional-lookup.ts";
 import { SourceService } from "../../src/source-service.ts";
+import { isDependencyDriveRoot } from "../../src/workspace-mapping-service.ts";
 import { createWorkspaceContextCache } from "../../src/workspace-context-cache.ts";
 import { buildClassFile } from "../helpers/classfile.ts";
 import { withEnv, withGradleUserHome } from "../helpers/env.ts";
@@ -32,6 +33,55 @@ async function makeHost(): Promise<string> {
   await mkdir(join(root, "cache"), { recursive: true });
   return root;
 }
+
+test("drive roots include WSL mounts only in WSL", () => {
+  assert.equal(isDependencyDriveRoot(parse(tmpdir()).root, false), true);
+  assert.equal(isDependencyDriveRoot("/mnt/c", false), false);
+  assert.equal(isDependencyDriveRoot("/mnt/c", true), true);
+  assert.equal(isDependencyDriveRoot("/mnt/Z", true), true);
+  assert.equal(isDependencyDriveRoot("/mnt/c/project", true), false);
+});
+
+test("dependency inference skips unrelated home projects through a directory alias and explains recovery", async (t) => {
+  const host = await makeHost();
+  t.after(() => rm(host, { recursive: true, force: true }));
+  const home = join(host, "home");
+  const alias = join(host, "alias");
+  const gradle = join(host, "gradle");
+  await mkdir(join(home, "other"), { recursive: true });
+  await symlink(home, alias, "junction");
+  await writeFile(join(home, "other/build.gradle"), 'dependencies { implementation "org.demo:lib:9" }');
+  await withEnv({ HOME: home, USERPROFILE: home, GRADLE_USER_HOME: gradle }, async () => {
+    const service = new SourceService(buildTestConfig(host)) as unknown as AnySourceService;
+    const target = { kind: "dependency", group: "org.demo", name: "lib" };
+    const lookup = (projectPath = alias) => service.synthesizeDependencyTarget({ target, projectPath }, target);
+    const cwd = t.mock.method(process, "cwd", () => home);
+    try {
+      await assert.rejects(lookup("."), /absolute projectPath/);
+    } finally {
+      cwd.mock.restore();
+    }
+    await assert.rejects(lookup(), (error: any) => {
+      assert.equal(error.code, ERROR_CODES.DEPENDENCY_VERSION_UNRESOLVED);
+      assert.ok(error.message.includes(alias));
+      assert.match(error.message, /absolute projectPath/);
+      return true;
+    });
+    await mkdir(join(gradle, "caches/modules-2/files-2.1/org.demo/lib/1"), { recursive: true });
+    for (const path of [home, alias]) {
+      const found = await lookup(path);
+      assert.equal(found.target.value, "org.demo:lib:1");
+      assert.match(found.warnings.join(" "), /absolute projectPath/);
+    }
+    await writeFile(join(home, "build.gradle"), 'dependencies { implementation "org.demo:lib:2" }');
+    assert.equal((await lookup()).target.value, "org.demo:lib:2");
+    await rm(join(home, "build.gradle"));
+    await writeFile(join(home, "settings.gradle.kts"), 'include("other")');
+    assert.equal((await lookup()).target.value, "org.demo:lib:9");
+    await rm(join(home, "settings.gradle.kts"));
+    assert.equal((await lookup()).target.value, "org.demo:lib:1");
+  });
+});
 
 test("synthesizeDependencyTarget resolves explicit version directly", async () => {
   const host = await makeHost();

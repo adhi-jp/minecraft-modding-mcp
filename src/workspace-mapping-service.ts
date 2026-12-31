@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
-import { access, readdir, readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, relative, resolve } from "node:path";
 
 import fastGlob from "fast-glob";
 
@@ -11,6 +12,7 @@ import {
 } from "./gradle-dependency-version.js";
 import { resolveGradleUserHomePath } from "./gradle-paths.js";
 import { isSafeMavenSegment, isSafeMavenVersionToken } from "./maven-token.js";
+import { detectPathRuntime } from "./path-converter.js";
 import { PROJECT_TREE_GLOB_OPTIONS } from "./source/shared-utils.js";
 import type { SourceMapping } from "./types.js";
 
@@ -74,7 +76,29 @@ type DependencyVersionOptions = {
   includeSnapshots?: boolean;
   /** Record the inputs actually consulted before each asynchronous read. */
   onProbe?: (path: string) => void;
+  onRestrictedRoot?: (root: string) => void;
 };
+
+export function isDependencyDriveRoot(path: string, isWsl: boolean): boolean {
+  return dirname(path) === path || (isWsl && /^\/mnt\/[A-Za-z]$/.test(path));
+}
+
+async function restrictDependencyScan(root: string, opts?: DependencyVersionOptions): Promise<boolean> {
+  const home = homedir();
+  const canonical = (path: string) => realpath(path).catch(() => path);
+  const [actual, actualHome] = await Promise.all([canonical(root), canonical(home)]);
+  const { isWsl } = detectPathRuntime();
+  if (isDependencyDriveRoot(root, isWsl) || isDependencyDriveRoot(actual, isWsl)) return true;
+  if (relative(home, root) && relative(actualHome, actual)) return false;
+
+  // A user may deliberately keep a Gradle multi-project build in their home.
+  for (const file of ["settings.gradle", "settings.gradle.kts"]) {
+    const path = resolve(root, file);
+    opts?.onProbe?.(path);
+    if (await stat(path).then((info) => info.isFile(), () => false)) return false;
+  }
+  return true;
+}
 
 type MappingDetection = {
   mapping: SourceMapping;
@@ -785,7 +809,10 @@ export class WorkspaceMappingService {
     const properties = scriptProperties(propsContent ?? "");
     const rootScripts = ["build.gradle", "build.gradle.kts"];
     for (const file of rootScripts) opts?.onProbe?.(resolve(root, file));
-    const files = (await fastGlob.glob(["**/build.gradle", "**/build.gradle.kts", "**/gradle.properties"], {
+    const restricted = await restrictDependencyScan(root, opts);
+    if (restricted) opts?.onRestrictedRoot?.(root);
+    const patterns = restricted ? rootScripts : ["**/build.gradle", "**/build.gradle.kts", "**/gradle.properties"];
+    const files = (await fastGlob.glob(patterns, {
       ...PROJECT_TREE_GLOB_OPTIONS,
       cwd: root,
       ignore: [...GRADLE_PROJECT_GLOB_IGNORE, "**/buildSrc/**", "**/src/**"]

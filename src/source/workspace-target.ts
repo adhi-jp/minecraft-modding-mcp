@@ -452,14 +452,19 @@ export async function synthesizeDependencyTarget(
   }
 
   const inputs: Fingerprint = [];
+  let scopeWarning = "";
   const result = await svc.workspaceMappingService.detectDependencyVersion(projectPath, group, name, {
+    onRestrictedRoot: (root) => {
+      scopeWarning = `Skipped subdirectories of "${root}" because projectPath points to a home or drive root. ` +
+        "Pass the absolute projectPath of the Gradle project or an explicit dependency version.";
+    },
     onProbe: (path) => inputs.push(...computeWorkspaceContextFingerprint([path]))
   });
   if (!result.resolved) {
     const ambiguous = result.candidatesSeen.length > 1;
-    const message = ambiguous
+    const message = (scopeWarning ? scopeWarning + " " : "") + (ambiguous
       ? `Multiple cached versions for ${group}:${name} in the modules-2 cache (${result.candidatesSeen.join(", ")}). Neither gradle.properties nor build.gradle(.kts) identified a single version.`
-      : `Could not resolve a version for dependency ${group}:${name} from gradle.properties, build.gradle(.kts), or the modules-2 cache.`;
+      : `Could not resolve a version for dependency ${group}:${name} from gradle.properties, build.gradle(.kts), or the modules-2 cache.`);
     const { umbrella } = result;
     const shipped = umbrella ? undefined : (await findShippedLibraryVersion(svc, projectPath, group, name)).shipped;
     const nextAction = umbrella
@@ -526,7 +531,7 @@ export async function synthesizeDependencyTarget(
     });
   }
 
-  const warnings: string[] = [];
+  const warnings = scopeWarning ? [scopeWarning] : [];
   let mayLackWarning = false;
   if (result.source.startsWith("modules-2:")) {
     const { shipped, unavailable } = await findShippedLibraryVersion(svc, projectPath, group, name);

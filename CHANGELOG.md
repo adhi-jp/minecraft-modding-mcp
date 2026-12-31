@@ -9,6 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Performance
 
+- Dependency version lookup skips unrelated builds below filesystem and WSL drive roots and below the home directory unless it has Gradle settings. The reply explains how to select the intended project.
 - `source-search` can skip file path reads for nonmatching symbol names in a package-scoped `contains` search. Ranking and pagination are unchanged.
 
 ### Changed

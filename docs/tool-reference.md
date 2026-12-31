@@ -16,6 +16,8 @@ The server also sends AI agents a short primer as its MCP `instructions`, in bot
 
 Use an absolute `projectPath` when possible. A relative path such as `.` is resolved from the server's working directory, which can differ from the client's project root.
 
+When inferring a dependency version, the server checks only the top-level Gradle files at a filesystem root, a WSL drive root such as `/mnt/c`, or the home directory. A home directory with `settings.gradle` or `settings.gradle.kts` still counts as a multi-project build unless it is also a filesystem or drive root. Gradle cache and POM fallbacks still apply. To select a subproject, pass its absolute `projectPath` or set `target.dependencyVersion`.
+
 **`target`** says where to look: a `kind` plus the fields of that kind. A field the kind does not take is rejected. Each tool lists the kinds it accepts, and a tool whose work has no use for an optional field of a kind leaves it out (its entry says which).
 
 | `kind` | Required | Optional |
