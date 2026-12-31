@@ -127,7 +127,8 @@ with verified names, or report which classes remain missing in the artifact.
 
 | Need | Start with | Then, only if needed |
 | --- | --- | --- |
-| FQCN from a simple name | `class-find` | `source-search` (`intent: "symbol"`) |
+| Class present or full name needed in a local binary JAR | `class-find` with `namesOnly: true` on the `jar` target | For the JAR's own class list, use `mod-inspect` with `withClasses: true` |
+| Source location on any target, or FQCN outside a local binary JAR | `class-find` | `source-search` (`intent: "symbol"`) |
 | A class's code | `source-read` (outline, then a line window) | `source-search` `intent: "text"` to locate lines |
 | Members, descriptors, access | `member-list` (`access: "all"` for non-public members, `withDescriptors: true` for field descriptors) | `source-read` window |
 | Does a name exist in a version | `symbol-check` | `symbol-map`, `class-mappings` |
@@ -137,7 +138,7 @@ with verified names, or report which classes remain missing in the artifact.
 | Vanilla registry IDs | `registry-read` with `registry` and `withData: true` (without it, names and counts only) | a tag: `file-read` of `data/<namespace>/tags/<registry>/<name>.json` |
 | Vanilla resource or data JSON | `file-read` by exact path; find it with `file-list` and `entries: "jar"` (`source-search` indexes Java source only) | on a miss, the hints name same-named entries elsewhere in the jar |
 | Loader or library API | `class-find`, `source-read`, `member-list` with a `dependency` target | [dependency jars](references/dependency-jars.md) |
-| A mod jar | `mod-inspect` | `mod-search`; `source-read` or `member-list` with a `jar` target; `mod-remap` preview |
+| Mod JAR metadata | `mod-inspect` | `mod-search`; `source-read` or `member-list` with a `jar` target; `mod-remap` preview |
 | One Mixin target member | `mixin-verify-target` | `mixin-validate` |
 | Workspace Mixins, wideners, transformers | `project-validate` with `discover` naming every kind the loader uses | `mixin-validate`, `access-validate` |
 | Stale cache or index | `server-metrics`, then `cache-manage` `action: "verify"` (it can back up and recreate a corrupt cache database) | [failure handling](references/failure-handling.md) |
@@ -149,10 +150,11 @@ with verified names, or report which classes remain missing in the artifact.
   The server resolves `.` in its own working directory. When a host returns
   a resource reply as a JSON string, parse it once before reading
   `contents[0].text`. Use an object reply directly.
-- **Local binary JARs.** Use `class-find` with `namesOnly: true` and no
-  `mapping` to search without Java. Reuse the JAR path for the next call.
-  To list the JAR's own classes, filter `result.mod.classes` from
-  `mod-inspect` with `withClasses: true`. Omit `namesOnly` for source locations.
+- **Local binary JARs.** Even when Java is installed, prefer `namesOnly: true`
+  for existence checks and full names. Call `class-find` directly with
+  `target: { kind: "jar", jarPath }` and omit `mapping`. This skips decompilation.
+  Skip `artifact-resolve` and reuse the JAR path for follow-ups.
+  If you need a source file or line number, omit `namesOnly` on the first call.
 - **Namespace exceptions.** Read the served namespace from
   `result.artifact.mappingApplied`, or an item's own `mappingApplied`, before
   trusting returned names. The first resolve of a pre-26.1 `version` target

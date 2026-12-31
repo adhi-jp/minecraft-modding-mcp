@@ -260,7 +260,9 @@ ln -s "$(npm root -g)/@adhisang/minecraft-modding-mcp/skills/minecraft-mod-devel
 
 `projectPath` には絶対パスを推奨します。相対パスの基準はサーバーの作業ディレクトリです。依存関係のバージョン推定では、ドライブのルートや Gradle の設定ファイルがないホームディレクトリの下を再帰探索しません。
 
-Java を起動せずにローカル JAR のクラス名を検索するには、`class-find` に `namesOnly: true` を指定し、`mapping` を省略します。続けて調べるときも同じ JAR パスを指定してください。ローカル JAR 自体のクラス名を一覧するなら、`mod-inspect` に `withClasses: true` を指定すると逆コンパイルを省けます。署名を調べるには、`member-list` で取得に成功した各項目の `members` にある `constructors`、`fields`、`methods` の各配列を参照します。
+ローカルのバイナリ JAR にクラスがあるか、完全修飾名が何かを調べるだけなら、`class-find` に `namesOnly: true` を指定し、`mapping` を省略します。Java が使える環境でも逆コンパイルを省けます。事前の `artifact-resolve` は不要です。続けて調べるときも同じ JAR パスを指定してください。ソースのパスや宣言行が必要なら、最初から `namesOnly` を省略します。
+
+ローカル JAR 自体のクラス名を一覧するなら、`mod-inspect` に `withClasses: true` を指定すると逆コンパイルを省けます。署名を調べるには、`member-list` で取得に成功した各項目の `members` にある `constructors`、`fields`、`methods` の各配列を参照します。
 
 宣言名の部分一致検索では、`source-search` に `intent: "symbol"`、`match: "contains"` と `packagePrefix` を指定すると、検索範囲を絞れます。
 

@@ -272,7 +272,9 @@ The catalog is a flat set of focused tools, listed ahead of the 8.x tools when t
 
 Prefer an absolute `projectPath`. The server resolves relative paths from its own working directory. Dependency version lookup skips subdirectories at drive roots and at a home directory without Gradle settings.
 
-To search a local JAR without Java, call `class-find` with `namesOnly: true` and omit `mapping`. Reuse the JAR path for follow-up calls. Use `mod-inspect` with `withClasses: true` to list the JAR’s own class names without decompiling it. To inspect signatures, read the `constructors`, `fields` and `methods` arrays in each successful `member-list` item's `members` object.
+To check whether a class exists or find its full name in a local binary JAR, call `class-find` directly with `namesOnly: true` and omit `mapping`. This skips decompilation even when Java is installed. Reuse the JAR path for follow-up calls. If you need a source path or line number, omit `namesOnly` from the first call.
+
+Use `mod-inspect` with `withClasses: true` to list the JAR’s own class names without decompiling it. To inspect signatures, read the `constructors`, `fields` and `methods` arrays in each successful `member-list` item's `members` object.
 
 For a substring search on declaration names, use `source-search` with `intent: "symbol"`, `match: "contains"` and a `packagePrefix` to narrow the search.
 

@@ -9,7 +9,7 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Added
 
-- `class-find` accepts `namesOnly: true` for local JARs. It finds binary class names without Java, including classes in bundled JARs of a Jar-in-Jar shell. Omit this option for source locations.
+- `class-find` accepts `namesOnly: true` for local JARs. Use it to check whether a class exists or find its full binary name without decompilation, even when Java is installed. It also searches bundled JARs in a Jar-in-Jar shell. Omit this option for source locations.
 
 ### Performance
 

@@ -288,7 +288,14 @@ function assertFindings(findings: string[], expected: RegExp[]): void {
 
 test("the catalog shows how to inspect a binary jar and read a member result", () => {
   const description = (name: string) => productionList.find((tool) => tool.name === name)!.description!;
-  assert.match(description("class-find"), /mod-inspect.*withClasses/);
+  const find = description("class-find");
+  assert.match(find, /namesOnly.*decompil/i);
+  assert.match(find, /omit .*source locations/i);
+  assert.match(find, /mod-inspect.*withClasses/);
+  const lookup = JSON.parse(/Example: (\{.*\})$/.exec(find)![1]);
+  assert.equal(lookup.target.kind, "jar");
+  assert.equal(lookup.namesOnly, true);
+  assert.ok(CATALOG_TOOL_SPECS.find((spec) => spec.name === "class-find")!.inputSchema.safeParse(lookup).success);
   assert.match(description("member-list"), /members.*constructors.*fields.*methods/);
   assert.match(description("file-read"), /(?:no|omit|without|does not take) .?mapping/i);
   const example = JSON.parse(/Example: (\{.*\})$/.exec(description("artifact-resolve"))![1]);

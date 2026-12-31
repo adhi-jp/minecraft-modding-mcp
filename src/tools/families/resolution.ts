@@ -422,8 +422,8 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
 const classFindInput = z
   .strictObject({
     target: targetSchema(ALL_TARGET_KINDS),
-    className: nonEmptyString.describe('Simple ("Blocks") or fully qualified class name.'),
-    namesOnly: z.boolean().optional().describe("Search local jar entries without Java, mapping or source locations."),
+    className: nonEmptyString.describe('Simple ("Blocks") or fully qualified class name. Nested classes return binary names (a.b.Outer$Inner).'),
+    namesOnly: z.boolean().optional().describe("Use only with a binary jar target. Omit mapping. Reads class entries without Java and returns no artifact or source locations."),
     mapping: mappingSchema
       .optional()
       .describe("Namespace the target is resolved in, of className and the classes returned; not with an artifact target."),
@@ -532,14 +532,16 @@ function classStatus(count: number): CatalogStatus {
 export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   name: "class-find",
   description:
-    "Find classes by simple or qualified name, including nested jars. Returns binary names (a.b.Outer$Inner) " +
-    "for source and member tools. status: ok, ambiguous or not_found. " +
-    "For a local jar use namesOnly:true to search without Java or source locations. " +
-    "To list its own classes use mod-inspect withClasses:true. " +
-    'Example: {"target":{"kind":"version","version":"1.21.10"},"className":"Blocks"}',
+    "Find classes by name, including nested jars. Returns binary names. Status is ok, ambiguous or not_found. " +
+    "For a local binary jar, use namesOnly:true to check for a class or get its full name without decompiling. " +
+    "Omit it for source locations. List the jar's own classes with mod-inspect withClasses:true. " +
+    'Example: {"target":{"kind":"jar","jarPath":"/mods/a.jar"},"className":"Widget","namesOnly":true}',
   annotations: { readOnlyHint: true },
   inputSchema: classFindInput,
-  examples: [{ target: { kind: "version", version: "1.21.10" }, className: "Blocks" }],
+  examples: [
+    { target: { kind: "version", version: "1.21.10" }, className: "Blocks" },
+    { target: { kind: "jar", jarPath: "/mods/a.jar" }, className: "Widget", namesOnly: true }
+  ],
   statuses: ["ok", "ambiguous", "not_found"],
   primaryKey: "classes",
   handler: async (input, call) => {

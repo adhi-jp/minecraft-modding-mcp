@@ -120,9 +120,23 @@ are in `references/failure-handling.md`.
 
 ## Classes, Source, and Members
 
-- For a local `jar` target, `class-find` with `namesOnly: true` searches class
-  entries without Java, including bundled JARs in a shell. Omit `mapping`.
-  Each match has `className` and `binaryOnly: true`. Reuse the original target.
+For a presence check or a fully qualified name in a local binary JAR, call
+`class-find` directly. Even with Java installed, a source lookup can decompile
+the entire archive. This example reads class entries without starting Java.
+
+```json
+{"target":{"kind":"jar","jarPath":"/mods/a.jar"},"className":"Widget","namesOnly":true}
+```
+
+- Use `namesOnly: true` only with a `jar` target and omit `mapping`. The search
+  includes readable bundled JARs in a shell. If you need the JAR's own class
+  inventory, use `mod-inspect` with `withClasses: true` and read `result.mod.classes`.
+- Read `result.classes[].className`. Each match has `binaryOnly: true`. For
+  `ambiguous`, check the package before choosing a class. The reply has no
+  `artifact`, so reuse the original `jar` target. For signatures, pass the
+  chosen binary name in the `classes` array of `member-list`.
+- For a source path or line number, omit `namesOnly` from the first lookup.
+  Use the default lookup for a sources JAR or any other target kind.
 - By default `class-find` returns binary names: a nested class is `a.b.Outer$Inner` with
   `nested: true` and `enclosingClass`, the spelling `source-read`,
   `source-export`, and `member-list` accept. `status` is `ok` for one class,
