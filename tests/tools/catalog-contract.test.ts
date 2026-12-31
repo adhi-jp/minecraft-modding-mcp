@@ -286,6 +286,16 @@ function assertFindings(findings: string[], expected: RegExp[]): void {
   }
 }
 
+test("the catalog shows how to inspect a binary jar and read a member result", () => {
+  const description = (name: string) => productionList.find((tool) => tool.name === name)!.description!;
+  assert.match(description("class-find"), /mod-inspect.*withClasses/);
+  assert.match(description("member-list"), /members.*constructors.*fields.*methods/);
+  assert.match(description("file-read"), /(?:no|omit|without|does not take) .?mapping/i);
+  const example = JSON.parse(/Example: (\{.*\})$/.exec(description("artifact-resolve"))![1]);
+  assert.ok(example.mapping);
+  assert.ok(CATALOG_TOOL_SPECS.find((spec) => spec.name === "artifact-resolve")!.inputSchema.safeParse(example).success);
+});
+
 test("the shared target description lists each kind's fields and names the Fabric API artifact only with the dependency kind", () => {
   const withDependency = targetSchema(["version", "jar", "dependency"]).description ?? "";
   assert.match(withDependency, /^version:version,projectPath\?,scope\?; jar:jarPath; dependency:/, "kinds in order, ? marks an optional field");

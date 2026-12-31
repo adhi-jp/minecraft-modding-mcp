@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Changed
+
+- The server now tells agents when to parse a skill resource reply as JSON and recommends absolute project paths. The tool descriptions and bundled mod development guide show how to list local JAR classes without decompilation, read member arrays and choose a namespace for Fabric API lookups.
+
 ### Fixed
 
 - `file-read` can now read resources such as `fabric.mod.json` from binary JARs selected by `dependency` or `coordinate` without first decompiling them. Previously a JAR containing only resources could fail with `ERR_DECOMPILER_FAILED`.

@@ -117,12 +117,14 @@ test("server/discover advertises the complete approved contents (versions, capab
   assert.ok(instructions.startsWith(`${SKILLS_SENTENCE} `), "the skills sentence opens the primer");
   assert.equal(instructions.split(SKILLS_SENTENCE).length, 2, "the skills sentence appears exactly once");
   const opening = instructions.slice(0, OPENING_LENGTH);
-  assert.match(opening, /Minecraft classes: `version` target \(26\.1\+ ship Mojang names\)/, "the opening names the target for Minecraft classes");
+  assert.match(opening, /Minecraft.*`version`.*26\.1\+.*Mojang names/, "the opening names the target for Minecraft classes");
   assert.match(
     opening,
-    /Fabric API, loader and library classes: `dependency` with `projectPath`\./,
+    /Fabric API.*loader.*librar.*`dependency`.*`projectPath`/,
     "the opening names the target for loader and library classes"
   );
+  assert.match(opening, /JSON\.parse.*string.*resource/i, "string resource replies need parsing before use");
+  assert.match(instructions, /absolute .projectPath./i);
   assert.ok(
     instructions.length - SKILLS_SENTENCE.length - instructions.match(ALIAS_SENTENCE)![0].length <= 600,
     "the tool vocabulary stays short"
@@ -151,7 +153,7 @@ test("the primer names the coordinate target when dependency targets are disable
       const frame = await session.request({
         jsonrpc: "2.0", id: "coordinate-primer", method: "server/discover", params: { _meta: MODERN_META }
       });
-      assert.match(String(frame.result?.instructions).slice(0, OPENING_LENGTH), /library classes: `coordinate`/);
+      assert.match(String(frame.result?.instructions).slice(0, OPENING_LENGTH), /Fabric API.*loader.*librar.*`coordinate`/);
     } finally {
       await session.close();
     }

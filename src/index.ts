@@ -715,10 +715,11 @@ async function runTool<TInput, TResult extends Record<string, unknown>>(
  */
 const CATALOG_PRIMER = [
   "Before 26.1, a `version` target without `projectPath` defaults to vanilla in Mojang names.",
-  "`mapping` names the namespace of a call's names; tools that assume none require it.",
-  "Catalog tools reject an unknown argument key with `ERR_INVALID_INPUT` naming it.",
-  "Replies are `{ result, meta }` or `{ error, meta }`; read `meta.warnings`.",
-  "`meta.nextActions` holds ready follow-up calls; one with `template: true` has `<placeholder>` values to fill in first."
+  "Prefer an absolute `projectPath`.",
+  "Top-level `mapping` sets the namespace. Tools without a default require it.",
+  "`ERR_INVALID_INPUT` names unknown keys.",
+  "Check `meta.warnings` in `{ result, meta }` or `{ error, meta }`.",
+  "`meta.nextActions` suggests calls. Fill in `<placeholder>` values when `template: true`."
 ].join(" ");
 
 /** The primer's last sentence, sent only while the 8.x aliases are served. */
@@ -738,10 +739,11 @@ function serverInstructions(
   skills: SkillCatalog | null = bundledSkills
 ): string {
   const skillsSentence = skillsInstructionsSentence(skills);
-  const libraryTarget = dependencyTargetsDisabled() ? "`coordinate`" : "`dependency` with `projectPath`";
+  const libraryTarget = dependencyTargetsDisabled() ? "`coordinate`" : "`dependency` + `projectPath`";
   const sentences = [
     ...(skillsSentence ? [skillsSentence] : []),
-    `Minecraft classes: \`version\` target (26.1+ ship Mojang names); Fabric API, loader and library classes: ${libraryTarget}.`,
+    `Minecraft: \`version\` (26.1+ Mojang names). Fabric API/loaders/libraries: ${libraryTarget}.`,
+    ...(skillsSentence ? ["JSON.parse string resource replies."] : []),
     CATALOG_PRIMER
   ];
   if (deprecatedToolsEnabled) sentences.push(ALIAS_PRIMER);

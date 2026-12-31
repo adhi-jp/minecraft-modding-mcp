@@ -172,7 +172,7 @@ export const artifactResolveSpec: CatalogToolSpec<ArtifactResolveInput> = {
     "Resolve a version, jar, coordinate, workspace or dependency target to a source artifact. Reuse " +
     'result.artifact.artifactId in other tools as target {"kind":"artifact","artifactId":"..."}. ' +
     "The resolution options live only on this tool. " +
-    'Example: {"target":{"kind":"version","version":"1.21.10"}}',
+    'Example: {"target":{"kind":"version","version":"1.21.10"},"mapping":"mojang"}',
   annotations: { readOnlyHint: true },
   inputSchema: artifactResolveInput,
   examples: [
@@ -360,7 +360,7 @@ export const fileReadSpec: CatalogToolSpec<z.output<typeof fileReadInput>> = {
   name: "file-read",
   description:
     "Read one file inside an artifact by its path: a source file, or a resource or data file of the backing jar. " +
-    "maxBytes caps the returned content; a cut is reported in meta.truncation. " +
+    "Omit mapping. maxBytes caps the returned content. A cut is reported in meta.truncation. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"filePath":"net/minecraft/world/item/Item.java"}',
   annotations: { readOnlyHint: true },
   inputSchema: fileReadInput,
@@ -524,9 +524,9 @@ function classStatus(count: number): CatalogStatus {
 export const classFindSpec: CatalogToolSpec<z.output<typeof classFindInput>> = {
   name: "class-find",
   description:
-    "Find fully qualified class names by simple or qualified name in an artifact, including classes in nested " +
-    "jars. A nested class comes back as its binary name (a.b.Outer$Inner), which the source and member tools accept. " +
-    "status: ok (one class), ambiguous (several) or not_found. " +
+    "Find classes by simple or qualified name, including nested jars. Returns binary names (a.b.Outer$Inner) " +
+    "for source and member tools. status: ok, ambiguous or not_found. " +
+    "To list a local jar's own class names without decompiling it, use mod-inspect withClasses:true. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"className":"Blocks"}',
   annotations: { readOnlyHint: true },
   inputSchema: classFindInput,

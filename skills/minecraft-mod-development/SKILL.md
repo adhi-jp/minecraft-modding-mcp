@@ -145,13 +145,22 @@ with verified names, or report which classes remain missing in the artifact.
 
 ## Calling the Tools
 
+- **Paths and replies.** Use the absolute project root for `projectPath`.
+  The server resolves `.` in its own working directory. When a host returns
+  a resource reply as a JSON string, parse it once before reading
+  `contents[0].text`. Use an object reply directly.
+- **Local binary JARs.** To find a class name without decompiling the JAR,
+  filter `result.mod.classes` from `mod-inspect` with `withClasses: true`.
+  Use `class-find` for source locations or classes in bundled jars.
 - **Namespace exceptions.** Read the served namespace from
   `result.artifact.mappingApplied`, or an item's own `mappingApplied`, before
   trusting returned names. The first resolve of a pre-26.1 `version` target
   remaps and decompiles the client jar (about 40 seconds, then cached), which
   is not a hang. With `projectPath`, an omitted `mapping` is `obfuscated`;
   pass `mapping: "mojang"` to read Loom cache sources.
-- **26.1 and later ship Mojang names.** Pass `mapping: "mojang"`; `obfuscated`
+- **26.1 and later ship Mojang names.** For Minecraft classes, pass
+  `mapping: "mojang"` at the top level on tools that take it. Omit it on
+  `file-read` and `file-list`. For the game itself, `obfuscated`
   reads the same names there, and `requestedMapping: "obfuscated"` beside
   `mappingApplied: "mojang"` is an identity, not a fallback. Intermediary and
   Yarn names do not exist on these versions, and `class-mappings` returns no
@@ -177,8 +186,11 @@ with verified names, or report which classes remain missing in the artifact.
   filling the version placeholder its `meta.nextActions` template offers.
   Otherwise target the umbrella (`name: "fabric-api"`): `class-find` searches
   its nested class inventories, and `source-read` and `member-list` redirect
-  into the nested jar that holds the class. A `jar` target on the module jar
-  in the Loom or Gradle cache also works.
+  into the nested jar that holds the class. Omit `mapping` to read bundled
+  classes in their own names. For signatures, start with `member-list`.
+  For original source, prefer the owning module when known. See
+  [dependency jars](references/dependency-jars.md). You can also pass the
+  module jar in the Loom or Gradle cache as a `jar` target.
 - **Dependency coordinates use the full artifact name.** Copy `group` and
   `name` from the Gradle dependency. Some libraries publish one artifact per
   loader and Minecraft version, such as GeckoLib's Fabric build for 26.3,
@@ -206,9 +218,13 @@ with verified names, or report which classes remain missing in the artifact.
 - **Annotations above a declaration** fall outside `enclosingSymbol` and the
   `metadata` outline: start the window a few lines earlier, or use
   `member-list` `withAnnotations: true` for runtime-visible ones.
-- **`member-list` `javaSignature` comes from bytecode.** It is rebuilt from the
-  descriptor and access flags, so type arguments are erased and modifiers the
-  source omits can appear. Check generics and source text with `source-read`
+- **`member-list` groups members by kind.** For a successful item, filter
+  `item.members.methods`, `item.members.fields` or `item.members.constructors`.
+  `memberPattern` matches literal name fragments separated by `|`. Use
+  `set|move` for methods, without parentheses or regex escapes.
+  `javaSignature` is rebuilt from the descriptor and access flags, so type
+  arguments are erased and modifiers the source omits can appear. Check
+  generics and source text with `source-read`
   before writing a regex for the source.
 - **Scope searches.** Narrow a regex with `packagePrefix` or `fileGlob` and make
   it specific enough that a prefix does not also match longer identifiers;

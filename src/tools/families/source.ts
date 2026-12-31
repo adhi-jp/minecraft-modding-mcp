@@ -931,8 +931,8 @@ function fallbackCapped(output: GetClassMembersOutput): boolean {
 export const memberListSpec: CatalogToolSpec<MemberListInput> = {
   name: "member-list",
   description:
-    "List the constructors, fields and methods of 1-50 classes from an artifact's bytecode (Minecraft, dependency " +
-    "or mod jar). status: ok, partial (names from decompiled source only) or unavailable. " +
+    "List members from bytecode for 1-50 classes (Minecraft, dependency or mod jar). Each result.items[].members object has " +
+    "constructors, fields and methods arrays. status: ok, partial (names from decompiled source only) or unavailable. " +
     'Example: {"target":{"kind":"version","version":"1.21.10"},"classes":["net.minecraft.world.item.Item"]}',
   annotations: { readOnlyHint: true },
   inputSchema: memberListInput,

@@ -10,7 +10,8 @@ NeoForge, or another mod or library dependency.
      `source-search`, `file-read`, or `file-list` and
      `target: { kind: "dependency", group, name, projectPath }`; the version is
      read from the project's Gradle files. Pass `dependencyVersion` instead of
-     `projectPath` when the version is known.
+     `projectPath` when the version is known. Otherwise use the absolute
+     project root to avoid scanning an unrelated directory on the server.
    - For repeated lookups against one dependency, call `artifact-resolve` once
      and reuse the returned `artifactId` as an `artifact` target, in this task
      and in subagent prompts.
@@ -70,6 +71,14 @@ NeoForge, or another mod or library dependency.
   or qualified name. `source-read` and `member-list` redirect when exactly one
   nested jar holds a top-level class; a `source-read` item read from a nested
   jar carries that jar's own `artifactId`.
+- To inspect signatures in the umbrella, omit `mapping` and batch the class
+  names in `member-list`. A successful redirect names the nested jar in
+  `meta.warnings`. If you also need the published source, confirm the module
+  name and version from that jar and use them as `name` and
+  `dependencyVersion` on a module `dependency` target. This can avoid
+  decompiling a whole nested jar. To inspect the exact bundled code, keep
+  the umbrella target and omit `mapping` on `source-read`. An explicit
+  `mojang` request can fail with `ERR_MAPPING_NOT_APPLIED` on a binary jar.
 - A class bundled in several nested jars is an `ambiguous` item
   (`ERR_NESTED_JAR_AMBIGUOUS`) with one `artifact-resolve` call per nested jar
   in `meta.nextActions`. Pick the entry whose target and reason match the
