@@ -218,7 +218,7 @@ For a local binary JAR with no attached sources, pass a `jar` target directly to
 
 ### `source-search`
 
-Search the indexed source of one artifact: declarations by name, text inside files, or file paths. Read-only.
+Search the indexed source of one artifact for declarations by name, text inside files, or file paths. Read-only. For a substring within a known package, use `intent: "symbol"`, `match: "contains"` and `packagePrefix`. The search can discard unrelated names before reading their file paths and still ranks all matches in scope.
 
 A `workspace` search covers the project's Minecraft artifact. With no hits, an info warning points to the project folder and the built mod jar. If a Forge or NeoForge hook is missing, check `meta.warnings` for a vanilla client without the loader's patches.
 

@@ -220,11 +220,20 @@ export class SymbolsRepo {
     if (options.packagePrefix?.trim()) {
       const normalizedPrefix = options.packagePrefix.replace(/\.+/g, "/").replace(/\/+$/, "");
       packagePathLike = `${escapeLikeLiteral(normalizedPrefix)}/%`;
+    }
+
+    const filePathLike = options.filePathLike?.trim() ? options.filePathLike : undefined;
+    // SQLite can reject names from the expression index before fetching each
+    // symbol's path. Keep path-first LIKE errors for overlong escaped patterns.
+    const nameFirst = !useLimit && options.match === "contains" && !options.symbolKind && !symbolKinds?.length
+      && packagePathLike !== undefined && filePathLike === undefined
+      && Buffer.byteLength(packagePathLike) <= SQLITE_MAX_LIKE_PATTERN_LENGTH
+      && Buffer.byteLength(escapedLowerQuery) + 2 <= SQLITE_MAX_LIKE_PATTERN_LENGTH;
+    if (packagePathLike !== undefined && !nameFirst) {
       where.push("file_path LIKE ? ESCAPE '\\'");
       params.push(packagePathLike);
     }
 
-    const filePathLike = options.filePathLike?.trim() ? options.filePathLike : undefined;
     if (filePathLike !== undefined) {
       where.push("file_path LIKE ? ESCAPE '\\'");
       params.push(filePathLike);
@@ -265,6 +274,10 @@ export class SymbolsRepo {
       params.push(`%${escapedLowerQuery}%`);
     }
 
+    if (nameFirst) {
+      where.push("file_path LIKE ? ESCAPE '\\'");
+      params.push(packagePathLike);
+    }
     if (useLimit) {
       params.push(Math.max(1, options.limit ?? 5000));
     }

@@ -7,6 +7,10 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Performance
+
+- `source-search` can skip file path reads for nonmatching symbol names in a package-scoped `contains` search. Ranking and pagination are unchanged.
+
 ### Changed
 
 - The server now tells agents when to parse a skill resource reply as JSON and recommends absolute project paths. The tool descriptions and bundled mod development guide show how to list local JAR classes without decompilation, read member arrays and choose a namespace for Fabric API lookups.

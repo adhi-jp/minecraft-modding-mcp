@@ -211,6 +211,24 @@ test("findScopedSymbols treats LIKE wildcards in the query as literal characters
   );
 });
 
+test("streamed package substring searches test indexed names before reading file paths", async (t) => {
+  const repos = await createRepos();
+  const artifactId = "scoped-substring";
+  seedArtifact(repos.artifacts, artifactId);
+  seedDupSymbols(repos, artifactId);
+  const recorded = t.mock.method(repos.db, "prepare");
+  const search = (query: string, packagePrefix: string) =>
+    [...repos.symbols.iterateScopedSymbols({ artifactId, query, packagePrefix, match: "contains" })];
+
+  assert.deepEqual(search("uP", "A").map((row) => row.filePath), ["a/A.java", "a/B.java", "a/C.java"]);
+  const sql = recorded.mock.calls.at(-1)?.arguments[0];
+  assert.match(sql, /lower\(symbol_name\) LIKE .*file_path LIKE/s);
+  assert.deepEqual(search("up", "other"), []);
+  // An oversized path pattern must still fail even if the name matches nothing.
+  assert.throws(() => search("missing", "_".repeat(25_000)), /LIKE or GLOB pattern too complex/);
+  assert.throws(() => search("_".repeat(25_000), "a"), /LIKE or GLOB pattern too complex/);
+});
+
 test("findScopedSymbols seeks within the name index for an ASCII prefix", async (t) => {
   const repos = await createRepos();
   const artifactId = "artifact-scoped-prefix-seek";

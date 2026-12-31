@@ -270,6 +270,8 @@ The catalog is a flat set of focused tools, listed ahead of the 8.x tools when t
 
 Prefer an absolute `projectPath`. The server resolves relative paths from its own working directory. For a local JAR, `mod-inspect` with `withClasses: true` lists its own class names without decompiling the archive. To inspect signatures, read the `constructors`, `fields` and `methods` arrays in each successful `member-list` item's `members` object.
 
+For a substring search on declaration names, use `source-search` with `intent: "symbol"`, `match: "contains"` and a `packagePrefix` to narrow the search.
+
 Use `memberPattern: "set|move"` to match literal name fragments. If a regex-like fragment misses several classes, `member-list` explains the filter once and reports the misses by class.
 
 Check each `source-read` item before using it. Only items with `status: "ok"` have `sourceText`. Keep those results and inspect `error` on the others. If the name may have changed, look for the `source-search` template in `meta.nextActions` and try a shorter class name prefix.
